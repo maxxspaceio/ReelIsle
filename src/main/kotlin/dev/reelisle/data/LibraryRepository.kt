@@ -1,0 +1,74 @@
+package dev.reelisle.data
+
+import dev.reelisle.model.*
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.nio.file.Path
+
+/**
+ * Single source of truth for the library. All methods are blocking (SQLite / file IO);
+ * callers must invoke them off the UI thread. Implementations emit [events] and bump
+ * [version] after every mutation so UI and LAN clients can refresh.
+ */
+interface LibraryRepository : AutoCloseable {
+    val events: SharedFlow<LibraryEvent>
+    val version: StateFlow<Long>
+    val dataDir: Path
+
+    // Roots & scanning
+    fun roots(): List<RootFolder>
+    fun addRoot(path: Path): RootFolder
+    fun removeRoot(rootId: Long)
+    fun setRootPinned(rootId: Long, pinned: Boolean)
+    fun scanRoot(rootId: Long, onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }): ScanReport
+    fun scanAll(onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }): ScanReport
+    fun startWatching()
+    fun stopWatching()
+
+    // Assets & search
+    fun assets(filter: AssetFilter = AssetFilter()): List<Asset>
+    fun asset(id: Long): Asset?
+    fun assetMeta(id: Long): AssetMeta?
+    fun assetCount(): Int
+    fun folderCounts(): Map<String, Int>
+
+    // Organisation
+    fun tags(): List<TagInfo>
+    fun setTags(assetIds: Collection<Long>, add: Collection<String>, remove: Collection<String>, actor: String = "desktop")
+    fun setFavorite(assetIds: Collection<Long>, favorite: Boolean, actor: String = "desktop")
+    fun setRating(assetIds: Collection<Long>, rating: Int, actor: String = "desktop")
+    fun setColorLabel(assetIds: Collection<Long>, color: String?, actor: String = "desktop")
+
+    // Smart folders
+    fun smartFolders(): List<SmartFolder>
+    fun saveSmartFolder(name: String, rule: SmartRule): SmartFolder
+    fun deleteSmartFolder(id: Long)
+    fun smartFolderAssets(id: Long): List<Asset>
+
+    // File operations (recorded, undoable where possible)
+    fun trashAssets(assetIds: Collection<Long>, actor: String = "desktop"): OperationRecord
+    fun moveAssets(assetIds: Collection<Long>, targetDir: Path, actor: String = "desktop"): OperationRecord
+    fun renameAssets(newNames: Map<Long, String>, actor: String = "desktop"): OperationRecord
+    fun operations(limit: Int = 100): List<OperationRecord>
+    fun undoOperation(operationId: Long): Boolean
+
+    // Duplicates
+    fun computeHashes(onProgress: (done: Int, total: Int) -> Unit = { _, _ -> })
+    fun duplicateGroups(kind: String, phashThreshold: Int = 5): List<DupGroup>
+
+    // Thumbnails / previews (generated on demand into disk cache; null = placeholder)
+    fun thumbnailPath(asset: Asset, size: Int = 256): Path?
+    fun previewPath(asset: Asset): Path?
+
+    // Devices & pairing
+    fun createPairingCode(): String
+    fun pair(code: String, deviceName: String, userAgent: String?): PairResult?
+    fun deviceByToken(token: String): DeviceInfo?
+    fun devices(): List<DeviceInfo>
+    fun setDeviceCanDelete(deviceId: Long, canDelete: Boolean)
+    fun revokeDevice(deviceId: Long)
+
+    // Backup / export
+    fun exportMetadataJson(): String
+    fun importMetadataJson(json: String): ImportReport
+}

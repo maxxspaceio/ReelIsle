@@ -1,0 +1,27 @@
+# Build outputs
+build/
+out/
+target/
+*.class
+# Gradle
+.gradle/
+gradle/wrapper/gradle-wrapper.jar
+# IDE
+.idea/
+*.iml
+.vscode/
+# Local data
+*.db
+*.db-wal
+*.db-shm
+/data/
+/thumbs/
+transcode-cache/
+# Sample media
+/samples/
+*.mp4
+*.mov
+*.mkv
+# OS
+.DS_Store
+Thumbs.db
