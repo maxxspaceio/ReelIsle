@@ -1,0 +1,822 @@
+package dev.reelisle.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import coil3.compose.AsyncImage
+import dev.reelisle.data.LibraryRepository
+import dev.reelisle.lan.LanController
+import dev.reelisle.model.Asset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@Composable
+fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
+    val scope = rememberCoroutineScope()
+    val state = remember { AppState(repo, lan, scope) }
+    val version by repo.version.collectAsState()
+    val tab = state.tab
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) { state.refresh(); focusRequester.requestFocus() }
+    LaunchedEffect(version) { if (version > 0) state.refresh() }
+    // Re-query when the active tab's filter changes (debounced for typing).
+    LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page) {
+        delay(180)
+        state.refresh()
+    }
+    LaunchedEffect(state.message) {
+        if (state.message != null) { delay(4200); state.message = null }
+    }
+
+    ReelIsleTheme {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(
+                Modifier.fillMaxSize()
+                    .focusRequester(focusRequester)
+                    .focusable()
+                    .onPreviewKeyEvent { event -> handleCtrlKey(state, event) }
+                    .onKeyEvent { event -> handleKey(state, event) }
+            ) {
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    Sidebar(state)
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(Line))
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        TabBar(state)
+                        when (tab.page) {
+                            Page.Library -> LibraryPage(state, Modifier.weight(1f))
+                            Page.Lan -> LanPage(state, Modifier.weight(1f))
+                            Page.Duplicates -> DuplicatesPage(state, Modifier.weight(1f))
+                            Page.Operations -> OperationsPage(state, Modifier.weight(1f))
+                            Page.Settings -> SettingsPage(state, Modifier.weight(1f))
+                        }
+                    }
+                    if (tab.page == Page.Library) {
+                        val focused = state.focusedAsset()
+                        if (focused != null && tab.selection.size <= 1) {
+                            Box(Modifier.width(1.dp).fillMaxHeight().background(Line))
+                            DetailPanel(state, focused)
+                        }
+                    }
+                }
+                StatusBar(state)
+            }
+        }
+        Dialogs(state)
+    }
+}
+
+private fun handleCtrlKey(state: AppState, event: androidx.compose.ui.input.key.KeyEvent): Boolean {
+    state.ctrlDown = event.isCtrlPressed
+    state.shiftDown = event.isShiftPressed
+    if (event.type != KeyEventType.KeyDown || !event.isCtrlPressed) return false
+    return when (event.key) {
+        Key.K -> { state.showCommandPalette = true; true }
+        Key.T -> { state.newTab(); true }
+        Key.W -> { state.closeTab(state.tab.id); true }
+        Key.Z -> { state.undoLatest(); true }
+        else -> false
+    }
+}
+
+/** Bubble-phase keys: text fields consume their own input first, so typing is unaffected. */
+private fun handleKey(state: AppState, event: androidx.compose.ui.input.key.KeyEvent): Boolean {
+    if (event.type != KeyEventType.KeyDown || event.isCtrlPressed) return false
+    val tab = state.tab
+    val focused = state.focusedAsset()
+    val ratingKeys = listOf(Key.One, Key.Two, Key.Three, Key.Four, Key.Five)
+    return when {
+        event.key == Key.F && focused != null -> {
+            state.setFavorite(listOf(focused.id), !focused.favorite); true
+        }
+        event.key == Key.Delete -> {
+            val ids = if (tab.selection.isNotEmpty()) tab.selection else focused?.let { setOf(it.id) } ?: emptySet()
+            if (ids.isNotEmpty()) { state.askDelete(ids); true } else false
+        }
+        focused != null && event.key in ratingKeys -> {
+            state.setRating(listOf(focused.id), ratingKeys.indexOf(event.key) + 1); true
+        }
+        focused != null && event.key == Key.Zero -> { state.setRating(listOf(focused.id), 0); true }
+        else -> false
+    }
+}
+
+// ---------------------------------------------------------------- sidebar
+
+@Composable
+private fun Sidebar(state: AppState) {
+    val tab = state.tab
+    Column(Modifier.width(232.dp).fillMaxHeight().background(Panel)) {
+        Row(Modifier.padding(start = 16.dp, top = 18.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(Brand),
+                contentAlignment = Alignment.Center,
+            ) { Text("屿", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Text("映屿", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("ReelIsle", color = Faint, fontSize = 11.sp)
+            }
+        }
+
+        LazyColumn(Modifier.weight(1f)) {
+            item {
+                SectionLabel("库")
+                NavRow(Icons.Filled.PhotoLibrary, "全部素材", state.totalCount,
+                    tab.page == Page.Library && tab.tag == null && tab.rootId == null && tab.smartId == null && tab.chip == "all") {
+                    state.openLibrary("全部素材")
+                }
+                NavRow(Icons.Filled.PhotoLibrary, "图片", null, tab.page == Page.Library && tab.chip == "image") {
+                    state.openLibrary("图片", chip = "image")
+                }
+                NavRow(Icons.Filled.Movie, "视频", null, tab.page == Page.Library && tab.chip == "video") {
+                    state.openLibrary("视频", chip = "video")
+                }
+                NavRow(Icons.Filled.Favorite, "收藏", null, tab.page == Page.Library && tab.chip == "favorite") {
+                    state.openLibrary("收藏", chip = "favorite")
+                }
+                NavRow(Icons.Filled.ContentCopy, "重复", null, tab.page == Page.Duplicates) {
+                    state.openPage(Page.Duplicates, "重复")
+                }
+                NavRow(Icons.Filled.Devices, "局域网", null, tab.page == Page.Lan) {
+                    state.openPage(Page.Lan, "局域网")
+                }
+            }
+            if (state.smartFolders.isNotEmpty()) {
+                item { SectionLabel("智能文件夹") }
+                items(state.smartFolders, key = { "smart-${it.id}" }) { folder ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (tab.smartId == folder.id && tab.page == Page.Library) Panel3 else Color.Transparent)
+                            .clickable { state.openLibrary(folder.name, smartId = folder.id) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("◆", color = BrandBright, fontSize = 11.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(folder.name, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Filled.Close, "删除智能文件夹", tint = Faint,
+                            modifier = Modifier.size(14.dp).clickable { state.deleteSmartFolder(folder) })
+                    }
+                }
+            }
+            if (state.tags.isNotEmpty()) {
+                item { SectionLabel("标签") }
+                items(state.tags, key = { "tag-${it.id}" }) { tag ->
+                    NavRow(Icons.Filled.Label, tag.name, tag.count, tab.page == Page.Library && tab.tag == tag.name) {
+                        state.openLibrary("标签 · ${tag.name}", tag = tag.name)
+                    }
+                }
+            }
+            item { SectionLabel("根目录") }
+            items(state.roots.sortedWith(compareByDescending<dev.reelisle.model.RootFolder> { it.pinned }.thenBy { it.displayName }),
+                key = { "root-${it.id}" }) { root ->
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (tab.rootId == root.id && tab.page == Page.Library) Panel3 else Color.Transparent)
+                        .clickable { state.openLibrary(root.displayName, rootId = root.id) }
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Folder, null, tint = if (root.status == "offline") Faint else BrandBright,
+                            modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(root.displayName, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = if (root.status == "offline") Muted else MaterialTheme.colorScheme.onSurface)
+                        if (root.pinned) Text("📌", fontSize = 10.sp)
+                        Text("${root.assetCount}", color = Faint, fontSize = 11.sp)
+                    }
+                    Row(Modifier.padding(start = 24.dp, top = 2.dp)) {
+                        Text(
+                            when (root.status) {
+                                "offline" -> "离线"
+                                "scanning" -> "扫描中"
+                                "error" -> "异常"
+                                else -> "在线"
+                            },
+                            color = if (root.status == "offline") Color(0xFFF2C94C) else Faint, fontSize = 10.sp,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(if (root.pinned) "取消固定" else "固定", color = Muted, fontSize = 10.sp,
+                            modifier = Modifier.clickable { state.togglePinned(root) })
+                        Spacer(Modifier.width(10.dp))
+                        Text("重扫", color = Muted, fontSize = 10.sp,
+                            modifier = Modifier.clickable { state.scanRoot(root) })
+                        Spacer(Modifier.width(10.dp))
+                        Text("移除", color = Muted, fontSize = 10.sp,
+                            modifier = Modifier.clickable { state.removeRoot(root) })
+                    }
+                }
+            }
+            item {
+                SectionLabel("管理")
+                NavRow(Icons.Filled.History, "操作记录", null, tab.page == Page.Operations) {
+                    state.openPage(Page.Operations, "操作记录")
+                }
+                NavRow(Icons.Filled.Settings, "设置", null, tab.page == Page.Settings) {
+                    state.openPage(Page.Settings, "设置")
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+
+        Button(
+            onClick = { state.addFolder() },
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Icon(Icons.Filled.Add, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("添加文件夹")
+        }
+    }
+}
+
+@Composable
+private fun NavRow(icon: ImageVector, label: String, count: Int?, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) Panel3 else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = if (selected) BrandBright else Muted, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.width(9.dp))
+        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f),
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (count != null) Text("$count", color = Faint, fontSize = 11.sp)
+    }
+}
+
+// ---------------------------------------------------------------- tabs / toolbar
+
+@Composable
+private fun TabBar(state: AppState) {
+    Row(
+        Modifier.fillMaxWidth().background(Panel).padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        state.tabs.forEach { t ->
+            val active = t.id == state.activeTabId
+            Row(
+                Modifier.clip(RoundedCornerShape(topStart = 9.dp, topEnd = 9.dp))
+                    .background(if (active) MaterialTheme.colorScheme.background else Color.Transparent)
+                    .clickable { state.activeTabId = t.id; state.refresh() }
+                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(t.title, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = if (active) MaterialTheme.colorScheme.onSurface else Muted,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+                if (state.tabs.size > 1) {
+                    Icon(Icons.Filled.Close, "关闭标签页", tint = Faint,
+                        modifier = Modifier.size(15.dp).clickable { state.closeTab(t.id) })
+                }
+            }
+            Spacer(Modifier.width(2.dp))
+        }
+        IconButton(onClick = { state.newTab() }, modifier = Modifier.size(30.dp)) {
+            Icon(Icons.Filled.Add, "新建标签页", tint = Muted, modifier = Modifier.size(17.dp))
+        }
+        Spacer(Modifier.weight(1f))
+        Text("Ctrl+K 命令面板", color = Faint, fontSize = 11.sp,
+            modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Panel2)
+                .clickable { state.showCommandPalette = true }
+                .padding(horizontal = 9.dp, vertical = 5.dp))
+    }
+}
+
+@Composable
+private fun LibraryPage(state: AppState, modifier: Modifier) {
+    val tab = state.tab
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(tab.title, style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${state.assets.size} 个素材", color = Muted, fontSize = 12.sp)
+            }
+            OutlinedTextField(
+                value = tab.query,
+                onValueChange = { tab.query = it },
+                placeholder = { Text("搜索文件名、标签、路径", fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(17.dp)) },
+                singleLine = true,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.width(300.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Pill("瀑布流", tab.masonry) { tab.masonry = true }
+            Spacer(Modifier.width(6.dp))
+            Pill("网格", !tab.masonry) { tab.masonry = false }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Pill("全部", tab.chip == "all") { tab.chip = "all" }
+            Pill("图片", tab.chip == "image") { tab.chip = "image" }
+            Pill("视频", tab.chip == "video") { tab.chip = "video" }
+            Pill("收藏", tab.chip == "favorite") { tab.chip = "favorite" }
+            Pill("4 星以上", tab.chip == "rating4") { tab.chip = "rating4" }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { state.showSaveSmart = true }) { Text("保存为智能文件夹", fontSize = 12.sp) }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        if (state.roots.isEmpty()) {
+            EmptyLibrary(state, Modifier.weight(1f))
+        } else if (state.assets.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("这里还没有素材", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("换个筛选条件，或重新扫描根目录。", color = Muted, fontSize = 13.sp)
+                    Spacer(Modifier.height(14.dp))
+                    OutlinedButton(onClick = { state.rescanAll() }) {
+                        Icon(Icons.Filled.Refresh, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text("重新扫描")
+                    }
+                }
+            }
+        } else if (tab.masonry) {
+            LazyVerticalStaggeredGrid(
+                columns = StaggeredGridCells.Adaptive(210.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalItemSpacing = 12.dp,
+                modifier = Modifier.weight(1f),
+            ) {
+                staggeredItems(state.assets, key = { it.id }) { asset -> AssetCard(state, asset, masonry = true) }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(190.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                gridItems(state.assets, key = { it.id }) { asset -> AssetCard(state, asset, masonry = false) }
+            }
+        }
+
+        if (tab.selection.size >= 2) BatchBar(state)
+    }
+}
+
+@Composable
+private fun EmptyLibrary(state: AppState, modifier: Modifier) {
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(430.dp)) {
+            Box(
+                Modifier.size(72.dp).clip(RoundedCornerShape(20.dp)).background(Brand),
+                contentAlignment = Alignment.Center,
+            ) { Text("屿", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold) }
+            Spacer(Modifier.height(18.dp))
+            Text("把素材收进你的岛", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "添加一个或多个文件夹，映屿只建立索引、不复制原文件。之后就能浏览、打标、查重，手机也能在局域网里看。",
+                color = Muted, fontSize = 13.sp,
+            )
+            Spacer(Modifier.height(20.dp))
+            Button(onClick = { state.addFolder() }, shape = RoundedCornerShape(10.dp)) {
+                Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("添加文件夹")
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchBar(state: AppState) {
+    val tab = state.tab
+    val ids = tab.selection.toList()
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(12.dp)).background(Panel2)
+            .border(1.dp, Line, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("已选 ${ids.size} 个", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+        TextButton(onClick = { state.setFavorite(ids, true) }) { Text("收藏") }
+        TextButton(onClick = { state.showBatchTag = true }) { Text("加标签") }
+        TextButton(onClick = { state.batchMove(ids) }) { Text("移动") }
+        TextButton(onClick = { state.showBatchRename = true }) { Text("重命名") }
+        TextButton(onClick = { state.askDelete(ids) }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = { tab.selection = emptySet() }) { Text("取消选择") }
+    }
+}
+
+// ---------------------------------------------------------------- cards
+
+@Composable
+private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
+    val tab = state.tab
+    val selected = asset.id in tab.selection
+    val focused = tab.focusedId == asset.id
+    var thumb by remember(asset.id, asset.mtimeMs) { mutableStateOf<File?>(null) }
+    LaunchedEffect(asset.id, asset.mtimeMs) {
+        thumb = withContext(Dispatchers.IO) {
+            try { state.repo.thumbnailPath(asset, 512)?.toFile() } catch (e: Exception) { null }
+        }
+    }
+    val imageFile = thumb ?: if (asset.mediaType != "video") File(asset.absolutePath) else null
+
+    Column(
+        Modifier.clip(RoundedCornerShape(12.dp))
+            .background(Panel)
+            .border(
+                width = if (selected || focused) 2.dp else 1.dp,
+                color = if (selected || focused) BrandBright else Line,
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable { onCardClick(state, asset) }
+    ) {
+        Box(
+            Modifier.fillMaxWidth()
+                .then(if (masonry) Modifier.aspectRatio(asset.aspect()) else Modifier.aspectRatio(1.25f))
+                .background(Panel3)
+        ) {
+            if (imageFile != null) {
+                AsyncImage(
+                    model = imageFile,
+                    contentDescription = asset.fileName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.Movie, null, tint = Faint, modifier = Modifier.size(34.dp))
+                }
+            }
+            // select checkbox
+            Box(
+                Modifier.align(Alignment.TopStart).padding(8.dp).size(22.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) Brand else Color.Black.copy(alpha = 0.45f))
+                    .border(1.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+                    .clickable { toggleSelect(state, asset) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) Icon(Icons.Filled.Check, null, tint = Color.White, modifier = Modifier.size(14.dp))
+            }
+            if (asset.mediaType == "video") {
+                Text(
+                    "▶ ${fmtDuration(asset.durationMs)}",
+                    color = Color.White, fontSize = 11.sp,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
+                        .clip(RoundedCornerShape(5.dp)).background(Color.Black.copy(alpha = 0.62f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            val labelColor = colorLabelColor(asset.colorLabel)
+            if (labelColor != null) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(8.dp).size(11.dp)
+                        .clip(CircleShape).background(labelColor)
+                        .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                )
+            }
+        }
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(asset.fileName, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f))
+                Icon(
+                    if (asset.favorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                    "收藏",
+                    tint = if (asset.favorite) Color(0xFFFF6B81) else Faint,
+                    modifier = Modifier.size(16.dp).clickable { state.setFavorite(listOf(asset.id), !asset.favorite) },
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (asset.rating > 0) {
+                    Icon(Icons.Filled.Star, null, tint = Color(0xFFF2C94C), modifier = Modifier.size(12.dp))
+                    Text("${asset.rating}", color = Muted, fontSize = 11.sp)
+                    Spacer(Modifier.width(7.dp))
+                }
+                Text(
+                    if (asset.tags.isNotEmpty()) asset.tags.take(3).joinToString(" · ") { "#$it" } else asset.folderName(),
+                    color = Faint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private fun toggleSelect(state: AppState, asset: Asset) {
+    val tab = state.tab
+    tab.selection = if (asset.id in tab.selection) tab.selection - asset.id else tab.selection + asset.id
+    tab.focusedId = asset.id
+    tab.anchorId = asset.id
+}
+
+private fun onCardClick(state: AppState, asset: Asset) {
+    val tab = state.tab
+    when {
+        state.shiftDown && tab.anchorId != null -> {
+            val ids = state.assets.map { it.id }
+            val a = ids.indexOf(tab.anchorId)
+            val b = ids.indexOf(asset.id)
+            if (a >= 0 && b >= 0) {
+                val range = ids.subList(minOf(a, b), maxOf(a, b) + 1).toSet()
+                tab.selection = tab.selection + range
+            }
+            tab.focusedId = asset.id
+        }
+        state.ctrlDown -> toggleSelect(state, asset)
+        else -> {
+            tab.focusedId = asset.id
+            tab.anchorId = asset.id
+            if (tab.selection.size <= 1) tab.selection = setOf(asset.id)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- status bar
+
+@Composable
+private fun StatusBar(state: AppState) {
+    Column(Modifier.fillMaxWidth().background(Panel)) {
+        val fraction = state.progressFraction
+        if (state.progressLabel != null) {
+            if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().height(3.dp))
+            else LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("素材 ${state.totalCount}", color = Muted, fontSize = 12.sp)
+            if (state.tab.selection.isNotEmpty()) {
+                Spacer(Modifier.width(14.dp))
+                Text("已选 ${state.tab.selection.size}", color = BrandBright, fontSize = 12.sp)
+            }
+            Spacer(Modifier.width(14.dp))
+            Text(
+                state.progressLabel ?: state.message ?: "就绪",
+                color = if (state.progressLabel != null) BrandBright else Muted,
+                fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                Modifier.size(8.dp).clip(CircleShape)
+                    .background(if (state.lanRunning) Color(0xFF4CAF7D) else Faint)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (state.lanRunning) "局域网已开启 · 端口 ${state.lanPort}" else "局域网未开启",
+                color = Muted, fontSize = 12.sp,
+                modifier = Modifier.clickable { state.openPage(Page.Lan, "局域网") },
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dialogs
+
+@Composable
+private fun Dialogs(state: AppState) {
+    state.confirm?.let { req ->
+        AlertDialog(
+            onDismissRequest = { state.confirm = null },
+            title = { Text(req.title) },
+            text = { Text(req.body) },
+            confirmButton = {
+                Button(onClick = { state.confirm = null; req.action() }) { Text(req.confirmLabel) }
+            },
+            dismissButton = { TextButton(onClick = { state.confirm = null }) { Text("取消") } },
+        )
+    }
+    if (state.showBatchTag) {
+        var tag by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { state.showBatchTag = false },
+            title = { Text("为 ${state.tab.selection.size} 个素材加标签") },
+            text = {
+                OutlinedTextField(tag, { tag = it }, label = { Text("标签名") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth())
+            },
+            confirmButton = {
+                Button(onClick = {
+                    state.addTag(state.tab.selection.toList(), tag)
+                    state.showBatchTag = false
+                }) { Text("添加") }
+            },
+            dismissButton = { TextButton(onClick = { state.showBatchTag = false }) { Text("取消") } },
+        )
+    }
+    if (state.showBatchRename) {
+        var template by remember { mutableStateOf("映屿-{n}") }
+        AlertDialog(
+            onDismissRequest = { state.showBatchRename = false },
+            title = { Text("批量重命名 ${state.tab.selection.size} 个素材") },
+            text = {
+                Column {
+                    OutlinedTextField(template, { template = it }, label = { Text("命名模板") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    Text("{n} 为序号（001 起），{name} 为原文件名；扩展名自动保留。", color = Muted, fontSize = 12.sp)
+                    val preview = state.selectedAssets().take(3)
+                    preview.forEachIndexed { i, a ->
+                        val ext = a.fileName.substringAfterLast('.', "")
+                        val base = template.replace("{name}", a.fileName.substringBeforeLast('.', a.fileName))
+                            .replace("{n}", (i + 1).toString().padStart(3, '0'))
+                        Text("${a.fileName} → $base${if (ext.isNotBlank()) ".$ext" else ""}",
+                            color = Faint, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    state.batchRename(state.tab.selection.toList(), template)
+                    state.showBatchRename = false
+                }) { Text("重命名") }
+            },
+            dismissButton = { TextButton(onClick = { state.showBatchRename = false }) { Text("取消") } },
+        )
+    }
+    if (state.showSaveSmart) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { state.showSaveSmart = false },
+            title = { Text("保存为智能文件夹") },
+            text = {
+                Column {
+                    OutlinedTextField(name, { name = it }, label = { Text("名称") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    Text("将保存当前搜索与筛选条件，打开时实时查询，不复制文件。", color = Muted, fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                Button(onClick = { state.saveSmartFolder(name); state.showSaveSmart = false }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { state.showSaveSmart = false }) { Text("取消") } },
+        )
+    }
+    if (state.showCommandPalette) CommandPalette(state)
+    state.viewerAsset?.let { ImageViewer(state, it) }
+    state.playerAsset?.let { VideoPlayer(state, it) }
+}
+
+private data class Command(val title: String, val hint: String, val run: (AppState) -> Unit)
+
+@Composable
+private fun CommandPalette(state: AppState) {
+    var query by remember { mutableStateOf("") }
+    val commands = remember(state.tags, state.smartFolders) {
+        buildList {
+            add(Command("切换到瀑布流", "视图") { it.tab.masonry = true; it.tab.page = Page.Library })
+            add(Command("切换到网格", "视图") { it.tab.masonry = false; it.tab.page = Page.Library })
+            add(Command("打开全部素材", "库") { it.openLibrary("全部素材") })
+            add(Command("打开收藏", "库") { it.openLibrary("收藏", chip = "favorite") })
+            add(Command("打开视频", "库") { it.openLibrary("视频", chip = "video") })
+            add(Command("打开重复", "查重") { it.openPage(Page.Duplicates, "重复") })
+            add(Command("开始查重（计算哈希）", "查重") { it.openPage(Page.Duplicates, "重复"); it.computeHashesAndLoad() })
+            add(Command("打开局域网配对", "设备") { it.openPage(Page.Lan, "局域网") })
+            add(Command("添加文件夹", "库") { it.addFolder() })
+            add(Command("重新扫描全部", "库") { it.rescanAll() })
+            add(Command("打开操作记录", "管理") { it.openPage(Page.Operations, "操作记录") })
+            add(Command("撤销最近操作", "管理") { it.undoLatest() })
+            add(Command("导出元数据 JSON", "备份") { it.exportMetadata() })
+            add(Command("导入元数据 JSON", "备份") { it.importMetadata() })
+            add(Command("打开设置", "管理") { it.openPage(Page.Settings, "设置") })
+            add(Command("新建标签页", "标签页") { it.newTab() })
+            state.tags.forEach { tag -> add(Command("标签 · ${tag.name}", "标签") { it.openLibrary("标签 · ${tag.name}", tag = tag.name) }) }
+            state.smartFolders.forEach { f -> add(Command("智能文件夹 · ${f.name}", "智能文件夹") { it.openLibrary(f.name, smartId = f.id) }) }
+        }
+    }
+    val filtered = if (query.isBlank()) commands
+        else commands.filter { it.title.contains(query, ignoreCase = true) || it.hint.contains(query, ignoreCase = true) }
+
+    Dialog(onDismissRequest = { state.showCommandPalette = false }) {
+        Surface(shape = RoundedCornerShape(16.dp), color = Panel2, modifier = Modifier.width(560.dp)) {
+            Column(Modifier.padding(14.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("输入命令…") },
+                    leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(17.dp)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(Modifier.height(380.dp)) {
+                    items(filtered, key = { it.title }) { cmd ->
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                .clickable { state.showCommandPalette = false; cmd.run(state) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(cmd.title, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            Text(cmd.hint, color = Faint, fontSize = 11.sp)
+                        }
+                    }
+                    if (filtered.isEmpty()) {
+                        item { Text("没有匹配的命令", color = Muted, modifier = Modifier.padding(12.dp)) }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,412 @@
+package dev.reelisle.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import dev.reelisle.data.LibraryRepository
+import dev.reelisle.lan.LanController
+import dev.reelisle.model.Asset
+import dev.reelisle.model.AssetFilter
+import dev.reelisle.model.DeviceInfo
+import dev.reelisle.model.DupGroup
+import dev.reelisle.model.OperationRecord
+import dev.reelisle.model.RootFolder
+import dev.reelisle.model.SmartFolder
+import dev.reelisle.model.SmartRule
+import dev.reelisle.model.TagInfo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+enum class Page { Library, Lan, Duplicates, Operations, Settings }
+
+class TabState(val id: Long, title: String) {
+    var title by mutableStateOf(title)
+    var page by mutableStateOf(Page.Library)
+    var query by mutableStateOf("")
+    var chip by mutableStateOf("all") // all|image|video|favorite|rating4
+    var tag by mutableStateOf<String?>(null)
+    var rootId by mutableStateOf<Long?>(null)
+    var smartId by mutableStateOf<Long?>(null)
+    var masonry by mutableStateOf(true)
+    var selection by mutableStateOf<Set<Long>>(emptySet())
+    var focusedId by mutableStateOf<Long?>(null)
+    var anchorId: Long? = null
+}
+
+data class ConfirmReq(val title: String, val body: String, val confirmLabel: String, val action: () -> Unit)
+
+class AppState(
+    val repo: LibraryRepository,
+    val lan: LanController,
+    val scope: CoroutineScope,
+) {
+    private var nextTabId = 2L
+    val tabs: SnapshotStateList<TabState> = mutableStateListOf(TabState(1L, "全部素材"))
+    var activeTabId by mutableStateOf(1L)
+    val tab: TabState get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+
+    var roots by mutableStateOf<List<RootFolder>>(emptyList())
+    var tags by mutableStateOf<List<TagInfo>>(emptyList())
+    var smartFolders by mutableStateOf<List<SmartFolder>>(emptyList())
+    var devices by mutableStateOf<List<DeviceInfo>>(emptyList())
+    var operations by mutableStateOf<List<OperationRecord>>(emptyList())
+    var assets by mutableStateOf<List<Asset>>(emptyList())
+    var totalCount by mutableStateOf(0)
+    var loading by mutableStateOf(false)
+    var message by mutableStateOf<String?>(null)
+    var progressLabel by mutableStateOf<String?>(null)
+    var progressFraction by mutableStateOf<Float?>(null)
+
+    var confirm by mutableStateOf<ConfirmReq?>(null)
+    var showCommandPalette by mutableStateOf(false)
+    var viewerAsset by mutableStateOf<Asset?>(null)
+    var playerAsset by mutableStateOf<Asset?>(null)
+    var showBatchTag by mutableStateOf(false)
+    var showBatchRename by mutableStateOf(false)
+    var showSaveSmart by mutableStateOf(false)
+
+    var dupExact by mutableStateOf<List<DupGroup>>(emptyList())
+    var dupApprox by mutableStateOf<List<DupGroup>>(emptyList())
+    var dupChecked by mutableStateOf<Set<Long>>(emptySet())
+    var dupLoaded by mutableStateOf(false)
+
+    var lanRunning by mutableStateOf(lan.running)
+    var lanPort by mutableStateOf(lan.port)
+    var pairingCode by mutableStateOf<String?>(null)
+    var pairingUrl by mutableStateOf<String?>(null)
+
+    var ctrlDown = false
+    var shiftDown = false
+
+    fun newTab(title: String = "全部素材") {
+        val t = TabState(nextTabId++, title)
+        tabs.add(t)
+        activeTabId = t.id
+        refresh()
+    }
+
+    fun closeTab(id: Long) {
+        if (tabs.size <= 1) return
+        val idx = tabs.indexOfFirst { it.id == id }
+        tabs.removeAll { it.id == id }
+        if (activeTabId == id) activeTabId = tabs[(idx - 1).coerceAtLeast(0)].id
+        refresh()
+    }
+
+    fun openPage(page: Page, title: String) {
+        tab.page = page
+        tab.title = title
+        refresh()
+    }
+
+    fun openLibrary(title: String, chip: String = "all", tag: String? = null, rootId: Long? = null, smartId: Long? = null) {
+        val t = tab
+        t.page = Page.Library
+        t.title = title
+        t.chip = chip
+        t.tag = tag
+        t.rootId = rootId
+        t.smartId = smartId
+        t.selection = emptySet()
+        t.focusedId = null
+        refresh()
+    }
+
+    private fun io(block: suspend () -> Unit) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                block()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { message = "操作失败：${e.message ?: e.javaClass.simpleName}" }
+            }
+        }
+    }
+
+    /** Reload sidebar data + active tab assets. Safe to call on every repo.version bump. */
+    fun refresh() {
+        val t = tab
+        scope.launch(Dispatchers.IO) {
+            try {
+                val newRoots = repo.roots()
+                val newTags = repo.tags()
+                val newSmart = repo.smartFolders()
+                val newDevices = repo.devices()
+                val newOps = repo.operations(100)
+                val count = repo.assetCount()
+                val list = loadAssets(t)
+                withContext(Dispatchers.Main) {
+                    roots = newRoots; tags = newTags; smartFolders = newSmart
+                    devices = newDevices; operations = newOps; totalCount = count
+                    if (tab.id == t.id) assets = list
+                    lanRunning = lan.running; lanPort = lan.port
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { message = "加载失败：${e.message ?: e.javaClass.simpleName}" }
+            }
+        }
+    }
+
+    private fun loadAssets(t: TabState): List<Asset> {
+        val smart = t.smartId
+        if (smart != null) {
+            var list = repo.smartFolderAssets(smart)
+            if (t.query.isNotBlank()) {
+                val q = t.query.lowercase()
+                list = list.filter { it.fileName.lowercase().contains(q) || it.tags.any { tag -> tag.lowercase().contains(q) } }
+            }
+            return when (t.chip) {
+                "image" -> list.filter { it.mediaType == "image" || it.mediaType == "gif" }
+                "video" -> list.filter { it.mediaType == "video" }
+                "favorite" -> list.filter { it.favorite }
+                "rating4" -> list.filter { it.rating >= 4 }
+                else -> list
+            }
+        }
+        return repo.assets(
+            AssetFilter(
+                query = t.query,
+                mediaType = when (t.chip) { "image" -> "image"; "video" -> "video"; else -> null },
+                favoriteOnly = t.chip == "favorite",
+                minRating = if (t.chip == "rating4") 4 else 0,
+                tag = t.tag,
+                rootId = t.rootId,
+            )
+        )
+    }
+
+    fun addFolder() = io {
+        val dir = chooseDirectory("选择要添加的文件夹") ?: return@io
+        val root = repo.addRoot(dir.toPath())
+        withContext(Dispatchers.Main) { progressLabel = "正在扫描 ${root.displayName}…"; progressFraction = null }
+        val report = repo.scanRoot(root.id) { done, total ->
+            scope.launch(Dispatchers.Main) {
+                progressLabel = "扫描中 $done / $total"
+                progressFraction = if (total > 0) done.toFloat() / total else null
+            }
+        }
+        withContext(Dispatchers.Main) {
+            progressLabel = null; progressFraction = null
+            message = "已添加「${root.displayName}」：新增 ${report.added}，更新 ${report.updated}，跳过 ${report.skipped}"
+        }
+        refresh()
+    }
+
+    fun scanRoot(root: RootFolder) = io {
+        withContext(Dispatchers.Main) { progressLabel = "正在扫描 ${root.displayName}…" }
+        val report = repo.scanRoot(root.id) { done, total ->
+            scope.launch(Dispatchers.Main) {
+                progressLabel = "扫描中 $done / $total"
+                progressFraction = if (total > 0) done.toFloat() / total else null
+            }
+        }
+        withContext(Dispatchers.Main) {
+            progressLabel = null; progressFraction = null
+            message = "扫描完成：新增 ${report.added}，更新 ${report.updated}，消失 ${report.missing}"
+        }
+        refresh()
+    }
+
+    fun rescanAll() = io {
+        withContext(Dispatchers.Main) { progressLabel = "正在重新扫描全部根目录…" }
+        val report = repo.scanAll { done, total ->
+            scope.launch(Dispatchers.Main) {
+                progressLabel = "扫描中 $done / $total"
+                progressFraction = if (total > 0) done.toFloat() / total else null
+            }
+        }
+        withContext(Dispatchers.Main) {
+            progressLabel = null; progressFraction = null
+            message = "重新扫描完成：新增 ${report.added}，更新 ${report.updated}，消失 ${report.missing}"
+        }
+        refresh()
+    }
+
+    fun togglePinned(root: RootFolder) = io { repo.setRootPinned(root.id, !root.pinned); refresh() }
+
+    fun removeRoot(root: RootFolder) {
+        confirm = ConfirmReq(
+            "移除根目录",
+            "将「${root.displayName}」移出映屿？只删除索引，不删除原文件；其标签等整理数据会一并移除。",
+            "移除",
+        ) { io { repo.removeRoot(root.id); withContext(Dispatchers.Main) { message = "已移除根目录「${root.displayName}」" }; refresh() } }
+    }
+
+    fun setFavorite(ids: Collection<Long>, favorite: Boolean) = io { repo.setFavorite(ids, favorite); refresh() }
+    fun setRating(ids: Collection<Long>, rating: Int) = io { repo.setRating(ids, rating); refresh() }
+    fun setColor(ids: Collection<Long>, color: String?) = io { repo.setColorLabel(ids, color); refresh() }
+    fun addTag(ids: Collection<Long>, tag: String) {
+        if (tag.isBlank()) return
+        io { repo.setTags(ids, listOf(tag.trim()), emptyList()); refresh() }
+    }
+    fun removeTag(ids: Collection<Long>, tag: String) = io { repo.setTags(ids, emptyList(), listOf(tag)); refresh() }
+
+    fun askDelete(ids: Collection<Long>, label: String = "") {
+        if (ids.isEmpty()) return
+        val idSet = ids.toSet()
+        confirm = ConfirmReq(
+            "删除素材",
+            "将 ${idSet.size} 个素材移入回收站？$label 可在操作记录中撤销（回收站被清空后无法恢复）。",
+            "移入回收站",
+        ) {
+            io {
+                repo.trashAssets(idSet)
+                withContext(Dispatchers.Main) {
+                    tab.selection = tab.selection - idSet
+                    if (tab.focusedId in idSet) tab.focusedId = null
+                    dupChecked = dupChecked - idSet
+                    message = "已将 ${idSet.size} 个素材移入回收站"
+                }
+                refresh()
+                if (dupLoaded) loadDuplicates()
+            }
+        }
+    }
+
+    fun batchMove(ids: Collection<Long>) = io {
+        val dir = chooseDirectory("选择移动目标文件夹") ?: return@io
+        val op = repo.moveAssets(ids, dir.toPath())
+        withContext(Dispatchers.Main) { message = op.summary; tab.selection = emptySet() }
+        refresh()
+    }
+
+    fun batchRename(ids: List<Long>, template: String) = io {
+        val byId = assets.associateBy { it.id }
+        val names = LinkedHashMap<Long, String>()
+        ids.forEachIndexed { i, id ->
+            val asset = byId[id] ?: return@forEachIndexed
+            val base = asset.fileName.substringBeforeLast('.', asset.fileName)
+            val ext = asset.fileName.substringAfterLast('.', "")
+            var name = template
+                .replace("{name}", base)
+                .replace("{n}", (i + 1).toString().padStart(3, '0'))
+                .trim()
+            if (name.isBlank()) name = base
+            if (ext.isNotBlank() && !name.endsWith(".$ext", ignoreCase = true)) name = "$name.$ext"
+            names[id] = name
+        }
+        val op = repo.renameAssets(names)
+        withContext(Dispatchers.Main) { message = op.summary; tab.selection = emptySet() }
+        refresh()
+    }
+
+    fun undo(op: OperationRecord) = io {
+        val ok = repo.undoOperation(op.id)
+        withContext(Dispatchers.Main) { message = if (ok) "已撤销：${op.summary}" else "撤销失败（文件可能已被外部改动）" }
+        refresh()
+    }
+
+    fun undoLatest() {
+        val op = operations.firstOrNull { it.status == "done" || it.status == "partial" }
+        if (op == null) message = "没有可撤销的操作" else undo(op)
+    }
+
+    fun saveSmartFolder(name: String) {
+        val t = tab
+        val rule = SmartRule(
+            query = t.query,
+            mediaType = when (t.chip) { "image" -> "image"; "video" -> "video"; else -> null },
+            favoriteOnly = t.chip == "favorite",
+            minRating = if (t.chip == "rating4") 4 else 0,
+            tag = t.tag,
+        )
+        io {
+            repo.saveSmartFolder(name.ifBlank { "智能文件夹" }, rule)
+            withContext(Dispatchers.Main) { message = "已保存智能文件夹" }
+            refresh()
+        }
+    }
+
+    fun deleteSmartFolder(folder: SmartFolder) = io { repo.deleteSmartFolder(folder.id); refresh() }
+
+    fun exportMetadata() = io {
+        val file = chooseSaveFile("导出元数据 JSON", "reelisle-metadata.json") ?: return@io
+        val json = repo.exportMetadataJson()
+        file.writeText(json)
+        withContext(Dispatchers.Main) { message = "元数据已导出到 ${file.name}" }
+    }
+
+    fun importMetadata() = io {
+        val file = chooseOpenFile("导入元数据 JSON", "json") ?: return@io
+        val report = repo.importMetadataJson(file.readText())
+        withContext(Dispatchers.Main) {
+            message = "导入完成：匹配 ${report.matched}，未匹配 ${report.unmatched}，应用标签 ${report.tagsApplied}"
+        }
+        refresh()
+    }
+
+    fun computeHashesAndLoad() = io {
+        withContext(Dispatchers.Main) { progressLabel = "正在计算哈希…"; progressFraction = null }
+        repo.computeHashes { done, total ->
+            scope.launch(Dispatchers.Main) {
+                progressLabel = "计算哈希 $done / $total"
+                progressFraction = if (total > 0) done.toFloat() / total else null
+            }
+        }
+        withContext(Dispatchers.Main) { progressLabel = null; progressFraction = null }
+        loadDuplicates()
+    }
+
+    fun loadDuplicates() = io {
+        val exact = repo.duplicateGroups("sha256")
+        val approx = repo.duplicateGroups("phash", 5)
+        withContext(Dispatchers.Main) {
+            dupExact = exact; dupApprox = approx; dupLoaded = true
+            message = "精确重复 ${exact.size} 组，近似重复 ${approx.size} 组"
+        }
+    }
+
+    fun toggleLan() = io {
+        if (lan.running) {
+            lan.stop()
+            withContext(Dispatchers.Main) {
+                lanRunning = false; pairingCode = null; pairingUrl = null
+                message = "局域网服务已停止"
+            }
+        } else {
+            val port = lan.start()
+            withContext(Dispatchers.Main) {
+                lanRunning = lan.running; lanPort = port
+                message = if (lan.running) "局域网服务已启动（端口 $port）" else "局域网服务启动失败"
+            }
+        }
+        refresh()
+    }
+
+    fun newPairingCode() = io {
+        if (!lan.running) lan.start()
+        val code = repo.createPairingCode()
+        val addr = lan.lanAddress()
+        val port = lan.port
+        withContext(Dispatchers.Main) {
+            lanRunning = lan.running; lanPort = port
+            pairingCode = code
+            pairingUrl = if (addr != null) "http://$addr:$port/?code=$code" else null
+        }
+    }
+
+    fun setDeviceCanDelete(device: DeviceInfo, canDelete: Boolean) = io {
+        repo.setDeviceCanDelete(device.id, canDelete); refresh()
+    }
+
+    fun revokeDevice(device: DeviceInfo) {
+        confirm = ConfirmReq("吊销设备", "吊销「${device.name}」后，该手机将立即失去访问权限，需要重新配对。", "吊销") {
+            io { repo.revokeDevice(device.id); refresh() }
+        }
+    }
+
+    fun focusedAsset(): Asset? = assets.firstOrNull { it.id == tab.focusedId }
+    fun selectedAssets(): List<Asset> = assets.filter { it.id in tab.selection }
+
+    fun cacheStats(): Pair<Long, Long> {
+        var bytes = 0L
+        var files = 0L
+        val dir = repo.dataDir.toFile()
+        if (dir.exists()) dir.walkTopDown().forEach { f: File -> if (f.isFile) { bytes += f.length(); files++ } }
+        return bytes to files
+    }
+}
