@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0E7C86">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>映屿 ReelIsle</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<!-- 配对 -->
+<section id="pairView" class="pair" hidden>
+  <img class="pair-logo" src="/icon.svg" alt="">
+  <h1>映屿</h1>
+  <p class="pair-sub">在电脑的「设备」页打开配对二维码扫码，或手动输入配对码。</p>
+  <label class="field">
+    <span>配对码</span>
+    <input id="pairCode" inputmode="numeric" autocomplete="one-time-code" placeholder="输入电脑上显示的配对码">
+  </label>
+  <label class="field">
+    <span>这台手机的名称</span>
+    <input id="pairName" autocomplete="off" placeholder="例如：我的手机">
+  </label>
+  <button id="pairButton" class="primary-btn" type="button">配对</button>
+  <p id="pairError" class="error-text" role="alert" hidden></p>
+  <p class="pair-note">仅在同一局域网内可用。配对后可浏览、看图、播视频、改标签与收藏；删除需在电脑上为这台设备单独开启。</p>
+</section>
+
+<!-- 主界面 -->
+<div id="appView" hidden>
+  <header class="topbar">
+    <div class="brand"><img src="/icon.svg" alt=""><span>映屿</span></div>
+    <div id="connState" class="conn" title="连接状态"><span class="conn-dot"></span><span id="connText">已连接</span></div>
+  </header>
+
+  <div id="offlineBanner" class="offline-banner" hidden>无法连接电脑，正在重试…请确认手机与电脑在同一 Wi-Fi，且电脑上的映屿正在运行。</div>
+
+  <main id="mainScroll">
+    <!-- 浏览 -->
+    <section id="tab-home" class="tab-page">
+      <div class="search-row">
+        <input id="searchInput" type="search" placeholder="搜索文件名 / 标签" autocomplete="off">
+      </div>
+      <div class="chip-row" id="typeChips" role="tablist" aria-label="类型筛选">
+        <button type="button" class="chip active" data-type="">全部</button>
+        <button type="button" class="chip" data-type="image">图片</button>
+        <button type="button" class="chip" data-type="video">视频</button>
+        <button type="button" class="chip" data-favorite="1">收藏</button>
+      </div>
+      <div id="filterBanner" class="filter-banner" hidden>
+        <span id="filterBannerText"></span>
+        <button id="filterClear" type="button">清除筛选</button>
+      </div>
+      <div id="grid" class="grid" aria-live="polite"></div>
+      <p id="gridEmpty" class="empty" hidden>没有符合条件的素材。</p>
+      <div id="gridSentinel" class="sentinel"></div>
+      <p id="gridLoading" class="loading" hidden>加载中…</p>
+    </section>
+
+    <!-- 文件夹 -->
+    <section id="tab-folders" class="tab-page" hidden>
+      <h2 class="section-title">文件夹</h2>
+      <ul id="folderList" class="list"></ul>
+      <h2 class="section-title">智能文件夹</h2>
+      <ul id="smartList" class="list"></ul>
+      <p id="foldersEmpty" class="empty" hidden>电脑上还没有添加文件夹。</p>
+    </section>
+
+    <!-- 标签 -->
+    <section id="tab-tags" class="tab-page" hidden>
+      <h2 class="section-title">标签</h2>
+      <div id="tagCloud" class="tag-cloud"></div>
+      <p id="tagsEmpty" class="empty" hidden>还没有标签。在素材详情里可以添加。</p>
+    </section>
+
+    <!-- 我的 -->
+    <section id="tab-me" class="tab-page" hidden>
+      <h2 class="section-title">我的</h2>
+      <div class="card">
+        <div class="kv"><span>这台设备</span><strong id="meDeviceName">—</strong></div>
+        <div class="kv"><span>库中素材</span><strong id="meTotal">—</strong></div>
+        <div class="kv"><span>收藏</span><strong id="meFavorites">—</strong></div>
+        <div class="kv"><span>删除权限</span><strong id="meCanDelete">—</strong></div>
+        <div class="kv"><span>连接状态</span><strong id="meConn">—</strong></div>
+      </div>
+      <p class="hint">删除权限由电脑端按设备单独开启，默认关闭。删除的素材会进入电脑回收站，可在电脑上撤销。</p>
+      <button id="disconnectButton" class="danger-btn" type="button">断开配对</button>
+    </section>
+  </main>
+
+  <nav class="tabbar" aria-label="主导航">
+    <button type="button" class="tab active" data-tab="home">浏览</button>
+    <button type="button" class="tab" data-tab="folders">文件夹</button>
+    <button type="button" class="tab" data-tab="tags">标签</button>
+    <button type="button" class="tab" data-tab="me">我的</button>
+  </nav>
+</div>
+
+<!-- 详情 -->
+<div id="detailView" class="detail" hidden>
+  <div class="detail-top">
+    <button id="detailClose" class="icon-btn" type="button" aria-label="返回">‹</button>
+    <span id="detailName" class="detail-name"></span>
+    <button id="detailFavorite" class="icon-btn" type="button" aria-label="收藏">♡</button>
+  </div>
+  <div id="detailMedia" class="detail-media"></div>
+  <div id="transcodeBar" class="transcode-bar" hidden>
+    <span id="transcodeText">此视频编码可能无法直接播放。</span>
+    <button id="transcodeButton" type="button">转码播放</button>
+  </div>
+  <div class="detail-body">
+    <div class="detail-nav">
+      <button id="detailPrev" type="button">上一张</button>
+      <button id="detailNext" type="button">下一张</button>
+    </div>
+    <p id="detailMeta" class="detail-meta"></p>
+    <h3>标签</h3>
+    <div id="detailTags" class="tag-cloud"></div>
+    <div class="tag-add-row">
+      <input id="tagInput" placeholder="新标签" autocomplete="off">
+      <button id="tagAddButton" type="button">添加</button>
+    </div>
+    <button id="detailDelete" class="danger-btn" type="button" hidden>删除（移入电脑回收站）</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

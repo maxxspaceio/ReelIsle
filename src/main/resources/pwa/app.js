@@ -1,0 +1,691 @@
+'use strict';
+
+/* 映屿 ReelIsle 手机 PWA：同源访问电脑上的局域网服务。
+   令牌存 localStorage 并以 Bearer 头发送；<img>/<video>/EventSource 无法带头，
+   依赖配对时服务端下发的 HttpOnly cookie（同源自动携带）。 */
+
+var TOKEN_KEY = 'reelisle.token';
+var DEVICE_KEY = 'reelisle.device';
+
+var state = {
+  token: localStorage.getItem(TOKEN_KEY) || '',
+  device: null,
+  canDelete: false,
+  summary: null,
+  assets: [],
+  offset: 0,
+  hasMore: false,
+  loading: false,
+  filter: { query: '', type: '', favorite: false, tag: '', rootId: null, smartFolderId: null, label: '' },
+  detailIndex: -1,
+  detailAsset: null,
+  events: null,
+  connected: false,
+  lastAuthCheck: 0,
+  refreshTimer: null,
+  transcodeTimer: null
+};
+try { state.device = JSON.parse(localStorage.getItem(DEVICE_KEY) || 'null'); } catch (e) { state.device = null; }
+
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+var toastTimer = null;
+function toast(msg) {
+  var el = $('toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { el.hidden = true; }, 2600);
+}
+function fmtDuration(ms) {
+  if (!ms && ms !== 0) return '';
+  var s = Math.round(ms / 1000);
+  var m = Math.floor(s / 60);
+  var h = Math.floor(m / 60);
+  var ss = String(s % 60).padStart(2, '0');
+  if (h > 0) return h + ':' + String(m % 60).padStart(2, '0') + ':' + ss;
+  return m + ':' + ss;
+}
+function fmtSize(bytes) {
+  if (!bytes && bytes !== 0) return '';
+  var units = ['B', 'KB', 'MB', 'GB'];
+  var v = bytes, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
+}
+function fmtDate(ms) {
+  if (!ms) return '';
+  var d = new Date(ms);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+    String(d.getDate()).padStart(2, '0');
+}
+
+/* ---------------- API ---------------- */
+
+function api(path, options) {
+  options = options || {};
+  var headers = { 'Accept': 'application/json' };
+  if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+  var init = { method: options.method || 'GET', headers: headers, credentials: 'same-origin' };
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(options.body);
+  }
+  return fetch(path, init).then(function (resp) {
+    return resp.json().catch(function () { return null; }).then(function (json) {
+      if (resp.status === 401 && path !== '/api/v1/pair') {
+        onUnauthorized();
+      }
+      if (!resp.ok) {
+        var message = (json && json.error && json.error.message) || ('请求失败（' + resp.status + '）');
+        var err = new Error(message);
+        err.status = resp.status;
+        throw err;
+      }
+      setConnected(true);
+      return json ? json.data : null;
+    });
+  }, function (networkErr) {
+    setConnected(false);
+    throw networkErr;
+  });
+}
+
+function onUnauthorized() {
+  state.token = '';
+  state.device = null;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(DEVICE_KEY);
+  stopEvents();
+  showPair('配对已失效，请重新扫码或输入配对码。');
+}
+
+function setConnected(ok) {
+  state.connected = ok;
+  $('connState').classList.toggle('offline', !ok);
+  $('connText').textContent = ok ? '已连接' : '未连接';
+  $('offlineBanner').hidden = ok || !state.token;
+  $('meConn').textContent = ok ? '已连接' : '无法连接电脑';
+}
+
+/* ---------------- Pairing ---------------- */
+
+function defaultDeviceName() {
+  var ua = navigator.userAgent || '';
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua)) return 'iPad';
+  if (/Android/.test(ua)) return 'Android 手机';
+  return '手机';
+}
+
+function showPair(errorMessage) {
+  $('appView').hidden = true;
+  $('detailView').hidden = true;
+  $('pairView').hidden = false;
+  if (!$('pairName').value) $('pairName').value = defaultDeviceName();
+  var err = $('pairError');
+  if (errorMessage) { err.textContent = errorMessage; err.hidden = false; }
+  else err.hidden = true;
+}
+
+function doPair(code) {
+  var name = $('pairName').value.trim() || defaultDeviceName();
+  $('pairButton').disabled = true;
+  $('pairError').hidden = true;
+  return api('/api/v1/pair', { method: 'POST', body: { code: code, deviceName: name } })
+    .then(function (data) {
+      state.token = data.token;
+      state.device = data.device;
+      localStorage.setItem(TOKEN_KEY, state.token);
+      localStorage.setItem(DEVICE_KEY, JSON.stringify(state.device));
+      // 配对码不要留在地址栏 / 历史里。
+      if (location.search) history.replaceState(null, '', location.pathname);
+      toast('配对成功');
+      enterApp();
+    })
+    .catch(function (err) {
+      showPair(err && err.status === 401 ? '配对码无效或已过期，请在电脑上重新生成。'
+        : '无法连接电脑，请确认在同一局域网内。');
+    })
+    .then(function () { $('pairButton').disabled = false; });
+}
+
+/* ---------------- App entry / summary ---------------- */
+
+function enterApp() {
+  $('pairView').hidden = true;
+  $('appView').hidden = false;
+  loadSummary();
+  reloadAssets();
+  loadFolders();
+  loadTags();
+  startEvents();
+}
+
+function loadSummary() {
+  return api('/api/v1/library/summary').then(function (data) {
+    state.summary = data;
+    state.canDelete = !!data.canDelete;
+    if (data.device) {
+      state.device = data.device;
+      localStorage.setItem(DEVICE_KEY, JSON.stringify(state.device));
+    }
+    $('meDeviceName').textContent = state.device ? state.device.name : '—';
+    $('meTotal').textContent = data.total;
+    $('meFavorites').textContent = data.favoriteCount;
+    $('meCanDelete').textContent = state.canDelete ? '已开启' : '未开启（电脑端设置）';
+    if (state.detailAsset) $('detailDelete').hidden = !state.canDelete;
+  }).catch(function () { /* 断线提示由 setConnected 处理 */ });
+}
+
+/* ---------------- Browse ---------------- */
+
+function assetsUrl(offset, limit) {
+  var f = state.filter;
+  var params = new URLSearchParams();
+  params.set('limit', String(limit));
+  params.set('offset', String(offset));
+  if (f.query) params.set('query', f.query);
+  if (f.type) params.set('type', f.type);
+  if (f.favorite) params.set('favorite', 'true');
+  if (f.tag) params.set('tag', f.tag);
+  if (f.rootId != null) params.set('rootId', String(f.rootId));
+  if (f.smartFolderId != null) params.set('smartFolderId', String(f.smartFolderId));
+  return '/api/v1/assets?' + params.toString();
+}
+
+function reloadAssets() {
+  state.assets = [];
+  state.offset = 0;
+  state.hasMore = true;
+  renderGrid();
+  return loadMore();
+}
+
+function loadMore() {
+  if (state.loading || !state.hasMore || !state.token) return Promise.resolve();
+  state.loading = true;
+  $('gridLoading').hidden = false;
+  return api(assetsUrl(state.offset, 90)).then(function (data) {
+    state.assets = state.assets.concat(data.items || []);
+    state.offset = data.nextOffset != null ? data.nextOffset : state.assets.length;
+    state.hasMore = !!data.hasMore;
+    renderGrid();
+  }).catch(function () {
+    $('gridEmpty').hidden = state.assets.length > 0;
+    if (!state.assets.length) $('gridEmpty').textContent = '无法连接电脑，恢复后会自动刷新。';
+  }).then(function () {
+    state.loading = false;
+    $('gridLoading').hidden = true;
+  });
+}
+
+function renderGrid() {
+  var grid = $('grid');
+  var html = state.assets.map(function (a, i) {
+    var badge = a.mediaType === 'video'
+      ? '<span class="badge">▶ ' + esc(fmtDuration(a.durationMs)) + '</span>' : '';
+    var fav = a.favorite ? '<span class="fav-badge">♥</span>' : '';
+    return '<button type="button" class="tile" data-index="' + i + '" aria-label="' + esc(a.fileName) + '">' +
+      '<img loading="lazy" src="/api/v1/assets/' + a.id + '/thumb?size=256" alt="">' + fav + badge + '</button>';
+  }).join('');
+  grid.innerHTML = html;
+  $('gridEmpty').hidden = state.assets.length > 0;
+  if (!state.assets.length) $('gridEmpty').textContent = '没有符合条件的素材。';
+  updateFilterBanner();
+}
+
+function updateFilterBanner() {
+  var f = state.filter;
+  var label = f.label || (f.tag ? '标签：' + f.tag : '');
+  $('filterBanner').hidden = !label;
+  $('filterBannerText').textContent = label;
+}
+
+function setFilter(patch, label) {
+  state.filter = { query: state.filter.query, type: '', favorite: false, tag: '', rootId: null, smartFolderId: null, label: label || '' };
+  Object.assign(state.filter, patch);
+  syncTypeChips();
+  switchTab('home');
+  reloadAssets();
+}
+
+function syncTypeChips() {
+  var chips = $('typeChips').querySelectorAll('.chip');
+  chips.forEach(function (chip) {
+    var active = chip.dataset.favorite
+      ? state.filter.favorite
+      : (!state.filter.favorite && (chip.dataset.type || '') === state.filter.type);
+    chip.classList.toggle('active', active);
+  });
+}
+
+/* ---------------- Folders / tags ---------------- */
+
+function loadFolders() {
+  return api('/api/v1/folders').then(function (data) {
+    var roots = data.roots || data.items || [];
+    $('folderList').innerHTML = roots.map(function (r) {
+      var offline = r.status && r.status !== 'online'
+        ? '<span class="offline-tag">' + esc(r.status) + '</span>' : '';
+      return '<li><button type="button" data-root="' + r.id + '" data-name="' + esc(r.displayName) + '">' +
+        '<span>' + esc(r.displayName) + offline + '</span>' +
+        '<span class="count">' + (r.assetCount || 0) + '</span></button></li>';
+    }).join('');
+    $('foldersEmpty').hidden = roots.length > 0;
+    return api('/api/v1/smart-folders');
+  }).then(function (data) {
+    var folders = (data && (data.items || data.smartFolders)) || [];
+    $('smartList').innerHTML = folders.map(function (s) {
+      return '<li><button type="button" data-smart="' + s.id + '" data-name="' + esc(s.name) + '">' +
+        '<span>' + esc(s.name) + '</span><span class="count">›</span></button></li>';
+    }).join('') || '<li><button type="button" disabled><span>暂无智能文件夹</span></button></li>';
+  }).catch(function () { /* ignore */ });
+}
+
+function loadTags() {
+  return api('/api/v1/tags').then(function (data) {
+    var tags = data.items || data.tags || [];
+    $('tagCloud').innerHTML = tags.map(function (t) {
+      return '<button type="button" class="tag-chip" data-tag="' + esc(t.name) + '">' +
+        esc(t.name) + '<span class="count">' + (t.count || 0) + '</span></button>';
+    }).join('');
+    $('tagsEmpty').hidden = tags.length > 0;
+  }).catch(function () { /* ignore */ });
+}
+
+/* ---------------- Detail ---------------- */
+
+function openDetail(index) {
+  if (index < 0 || index >= state.assets.length) return;
+  state.detailIndex = index;
+  var asset = state.assets[index];
+  state.detailAsset = asset;
+  $('detailView').hidden = false;
+  document.body.style.overflow = 'hidden';
+  renderDetail(asset);
+  api('/api/v1/assets/' + asset.id).then(function (data) {
+    if (state.detailAsset && state.detailAsset.id === data.id) {
+      state.detailAsset = data;
+      state.assets[state.detailIndex] = data;
+      renderDetail(data, true);
+    }
+  }).catch(function () { /* 列表数据已足够展示 */ });
+}
+
+function closeDetail() {
+  stopTranscodePolling();
+  var video = $('detailMedia').querySelector('video');
+  if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
+  $('detailMedia').innerHTML = '';
+  $('detailView').hidden = true;
+  document.body.style.overflow = '';
+  state.detailAsset = null;
+  state.detailIndex = -1;
+}
+
+function renderDetail(asset, keepMedia) {
+  $('detailName').textContent = asset.fileName;
+  var favBtn = $('detailFavorite');
+  favBtn.textContent = asset.favorite ? '♥' : '♡';
+  favBtn.classList.toggle('on', !!asset.favorite);
+  $('detailDelete').hidden = !state.canDelete;
+  $('detailPrev').disabled = state.detailIndex <= 0;
+  $('detailNext').disabled = state.detailIndex >= state.assets.length - 1 && !state.hasMore;
+
+  if (!keepMedia) {
+    stopTranscodePolling();
+    var media = $('detailMedia');
+    if (asset.mediaType === 'video') {
+      media.innerHTML = '<video controls playsinline preload="metadata" ' +
+        'poster="/api/v1/assets/' + asset.id + '/thumb?size=512" ' +
+        'src="/api/v1/assets/' + asset.id + '/stream"></video>';
+      $('transcodeBar').hidden = false;
+      $('transcodeText').textContent = '若无法播放，可由电脑转码后播放。';
+      $('transcodeButton').disabled = false;
+      $('transcodeButton').textContent = '转码播放';
+      var video = media.querySelector('video');
+      video.addEventListener('error', function () {
+        $('transcodeText').textContent = '此视频编码无法直接播放，可由电脑转码。';
+      }, true);
+    } else {
+      media.innerHTML = '<img src="/api/v1/assets/' + asset.id + '/preview" alt="' + esc(asset.fileName) + '">';
+      $('transcodeBar').hidden = true;
+    }
+  }
+
+  var lines = [];
+  if (asset.width && asset.height) lines.push(asset.width + ' × ' + asset.height);
+  if (asset.durationMs) lines.push('时长 ' + fmtDuration(asset.durationMs));
+  lines.push(fmtSize(asset.sizeBytes));
+  if (asset.mtimeMs) lines.push(fmtDate(asset.mtimeMs));
+  var meta = asset.meta;
+  if (meta) {
+    if (meta.cameraMake || meta.cameraModel) lines.push([meta.cameraMake, meta.cameraModel].filter(Boolean).join(' '));
+    if (meta.takenAtMs) lines.push('拍摄 ' + fmtDate(meta.takenAtMs));
+    if (meta.videoCodec) lines.push('视频编码 ' + meta.videoCodec);
+    if (meta.audioCodec) lines.push('音频编码 ' + meta.audioCodec);
+  }
+  if (asset.relPath) lines.push(asset.relPath);
+  $('detailMeta').textContent = lines.filter(Boolean).join(' · ');
+
+  var tags = asset.tags || [];
+  $('detailTags').innerHTML = tags.length ? tags.map(function (t) {
+    return '<span class="tag-chip">' + esc(t) +
+      '<button type="button" class="remove" data-remove-tag="' + esc(t) + '" aria-label="移除标签">×</button></span>';
+  }).join('') : '<span class="hint">暂无标签</span>';
+}
+
+function updateDetailAsset(updated) {
+  if (!updated) return;
+  state.detailAsset = updated;
+  if (state.detailIndex >= 0) state.assets[state.detailIndex] = updated;
+  renderDetail(updated, true);
+  renderGrid();
+}
+
+function toggleFavorite() {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  api('/api/v1/assets/' + asset.id + '/favorite', {
+    method: 'PUT', body: { favorite: !asset.favorite }
+  }).then(updateDetailAsset).catch(function (err) { toast(err.message || '操作失败'); });
+}
+
+function changeTags(add, remove) {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  api('/api/v1/assets/' + asset.id + '/tags', {
+    method: 'PUT', body: { add: add, remove: remove }
+  }).then(function (updated) {
+    updateDetailAsset(updated);
+    loadTags();
+  }).catch(function (err) { toast(err.message || '操作失败'); });
+}
+
+function deleteCurrent() {
+  var asset = state.detailAsset;
+  if (!asset || !state.canDelete) return;
+  if (!confirm('将「' + asset.fileName + '」移入电脑回收站？可在电脑上撤销。')) return;
+  api('/api/v1/assets/' + asset.id, { method: 'DELETE' }).then(function () {
+    state.assets.splice(state.detailIndex, 1);
+    toast('已移入电脑回收站，可在电脑上撤销');
+    closeDetail();
+    renderGrid();
+    loadSummary();
+  }).catch(function (err) {
+    toast(err.status === 403 ? '该设备未开启删除权限' : (err.message || '删除失败'));
+    if (err.status === 403) { state.canDelete = false; $('detailDelete').hidden = true; }
+  });
+}
+
+/* ---------------- Transcode ---------------- */
+
+function stopTranscodePolling() {
+  if (state.transcodeTimer) { clearInterval(state.transcodeTimer); state.transcodeTimer = null; }
+}
+
+function startTranscode() {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  stopTranscodePolling();
+  $('transcodeButton').disabled = true;
+  $('transcodeText').textContent = '正在请求电脑转码…';
+  api('/api/v1/assets/' + asset.id + '/transcode', { method: 'POST' }).then(function (job) {
+    pollTranscode(asset.id, job);
+  }).catch(function (err) {
+    $('transcodeButton').disabled = false;
+    $('transcodeText').textContent = err.message || '转码请求失败';
+  });
+}
+
+function pollTranscode(assetId, job) {
+  function apply(j) {
+    if (!state.detailAsset || state.detailAsset.id !== assetId) { stopTranscodePolling(); return; }
+    if (j.status === 'done') {
+      stopTranscodePolling();
+      $('transcodeText').textContent = '转码完成，正在播放转码版本。';
+      $('transcodeButton').disabled = false;
+      var video = $('detailMedia').querySelector('video');
+      if (video) {
+        video.src = '/api/v1/assets/' + assetId + '/stream?transcoded=1';
+        video.play().catch(function () { /* 等待用户点击播放 */ });
+      }
+    } else if (j.status === 'failed') {
+      stopTranscodePolling();
+      $('transcodeButton').disabled = false;
+      $('transcodeText').textContent = '转码失败' + (j.error ? '：' + j.error : '');
+    } else {
+      var pct = Math.round((j.progress || 0) * 100);
+      $('transcodeText').textContent = (j.status === 'queued' ? '排队转码中…' : '转码中 ' + pct + '%…');
+    }
+  }
+  apply(job);
+  if (job.status === 'done' || job.status === 'failed') return;
+  state.transcodeTimer = setInterval(function () {
+    api('/api/v1/transcode/' + encodeURIComponent(job.jobId)).then(apply).catch(function () {
+      stopTranscodePolling();
+      $('transcodeButton').disabled = false;
+      $('transcodeText').textContent = '转码状态查询失败，请重试。';
+    });
+  }, 1500);
+}
+
+/* ---------------- Realtime (SSE) ---------------- */
+
+function startEvents() {
+  stopEvents();
+  if (!state.token || typeof EventSource === 'undefined') return;
+  var source = new EventSource('/api/v1/events');
+  state.events = source;
+  source.onopen = function () { setConnected(true); };
+  source.onerror = function () {
+    setConnected(false);
+    // EventSource 会自动重连；若是令牌被吊销，借 summary 检查确认并回到配对页。
+    var now = Date.now();
+    if (now - state.lastAuthCheck > 10000) {
+      state.lastAuthCheck = now;
+      loadSummary();
+    }
+  };
+  ['asset.updated', 'asset.added', 'asset.deleted', 'library.changed'].forEach(function (name) {
+    source.addEventListener(name, function (event) {
+      var payload = {};
+      try { payload = JSON.parse(event.data || '{}'); } catch (e) { /* ignore */ }
+      scheduleRefresh(name, payload);
+    });
+  });
+  source.addEventListener('device.revoked', function (event) {
+    var payload = {};
+    try { payload = JSON.parse(event.data || '{}'); } catch (e) { /* ignore */ }
+    if (state.device && payload.deviceId === state.device.id) onUnauthorized();
+  });
+}
+
+function stopEvents() {
+  if (state.events) { state.events.close(); state.events = null; }
+}
+
+function scheduleRefresh(name, payload) {
+  if (name === 'asset.deleted' && payload.assetId != null) {
+    var idx = state.assets.findIndex(function (a) { return a.id === payload.assetId; });
+    if (idx >= 0) state.assets.splice(idx, 1);
+    if (state.detailAsset && state.detailAsset.id === payload.assetId) {
+      toast('该素材已在电脑上删除');
+      closeDetail();
+    }
+    renderGrid();
+  }
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(function () {
+    if (!state.token) return;
+    var keep = Math.max(90, state.assets.length);
+    api(assetsUrl(0, Math.min(keep, 500))).then(function (data) {
+      state.assets = data.items || [];
+      state.offset = data.nextOffset != null ? data.nextOffset : state.assets.length;
+      state.hasMore = !!data.hasMore;
+      renderGrid();
+      if (state.detailAsset) {
+        var current = state.assets.find(function (a) { return a.id === state.detailAsset.id; });
+        if (current) {
+          state.detailIndex = state.assets.indexOf(current);
+          state.detailAsset = Object.assign({}, state.detailAsset, current);
+          renderDetail(state.detailAsset, true);
+        }
+      }
+    }).catch(function () { /* 断线横幅已提示 */ });
+    loadSummary();
+    loadTags();
+  }, 600);
+}
+
+/* ---------------- Navigation / wiring ---------------- */
+
+function switchTab(name) {
+  document.querySelectorAll('.tabbar .tab').forEach(function (tab) {
+    tab.classList.toggle('active', tab.dataset.tab === name);
+  });
+  ['home', 'folders', 'tags', 'me'].forEach(function (n) {
+    $('tab-' + n).hidden = n !== name;
+  });
+  if (name === 'folders') loadFolders();
+  if (name === 'tags') loadTags();
+  if (name === 'me') loadSummary();
+  window.scrollTo(0, 0);
+}
+
+function init() {
+  $('pairButton').addEventListener('click', function () {
+    var code = $('pairCode').value.trim();
+    if (!code) { showPair('请输入配对码。'); return; }
+    doPair(code);
+  });
+  $('pairCode').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') $('pairButton').click();
+  });
+
+  document.querySelectorAll('.tabbar .tab').forEach(function (tab) {
+    tab.addEventListener('click', function () { switchTab(tab.dataset.tab); });
+  });
+
+  var searchTimer = null;
+  $('searchInput').addEventListener('input', function (e) {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () {
+      state.filter.query = e.target.value.trim();
+      reloadAssets();
+    }, 350);
+  });
+
+  $('typeChips').addEventListener('click', function (e) {
+    var chip = e.target.closest('.chip');
+    if (!chip) return;
+    if (chip.dataset.favorite) {
+      state.filter.favorite = true;
+      state.filter.type = '';
+    } else {
+      state.filter.favorite = false;
+      state.filter.type = chip.dataset.type || '';
+    }
+    syncTypeChips();
+    reloadAssets();
+  });
+
+  $('filterClear').addEventListener('click', function () {
+    setFilter({}, '');
+  });
+
+  $('grid').addEventListener('click', function (e) {
+    var tile = e.target.closest('.tile');
+    if (tile) openDetail(Number(tile.dataset.index));
+  });
+
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver(function (entries) {
+      if (entries.some(function (en) { return en.isIntersecting; })) loadMore();
+    }, { rootMargin: '600px' }).observe($('gridSentinel'));
+  }
+
+  $('folderList').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-root]');
+    if (btn) setFilter({ rootId: Number(btn.dataset.root) }, '文件夹：' + btn.dataset.name);
+  });
+  $('smartList').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-smart]');
+    if (btn) setFilter({ smartFolderId: Number(btn.dataset.smart) }, '智能文件夹：' + btn.dataset.name);
+  });
+  $('tagCloud').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-tag]');
+    if (btn) setFilter({ tag: btn.dataset.tag }, '标签：' + btn.dataset.tag);
+  });
+
+  $('detailClose').addEventListener('click', closeDetail);
+  $('detailFavorite').addEventListener('click', toggleFavorite);
+  $('detailDelete').addEventListener('click', deleteCurrent);
+  $('detailPrev').addEventListener('click', function () { openDetail(state.detailIndex - 1); });
+  $('detailNext').addEventListener('click', function () {
+    if (state.detailIndex + 1 < state.assets.length) openDetail(state.detailIndex + 1);
+    else if (state.hasMore) loadMore().then(function () { openDetail(state.detailIndex + 1); });
+  });
+  $('detailTags').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-remove-tag]');
+    if (btn) changeTags([], [btn.dataset.removeTag]);
+  });
+  function addTagFromInput() {
+    var value = $('tagInput').value.trim();
+    if (!value) return;
+    $('tagInput').value = '';
+    changeTags([value], []);
+  }
+  $('tagAddButton').addEventListener('click', addTagFromInput);
+  $('tagInput').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') addTagFromInput();
+  });
+  $('transcodeButton').addEventListener('click', startTranscode);
+
+  var touchX = null;
+  $('detailMedia').addEventListener('touchstart', function (e) {
+    touchX = e.changedTouches[0].clientX;
+  }, { passive: true });
+  $('detailMedia').addEventListener('touchend', function (e) {
+    if (touchX == null) return;
+    var dx = e.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) < 60) return;
+    if (dx < 0) $('detailNext').click(); else $('detailPrev').click();
+  }, { passive: true });
+
+  $('disconnectButton').addEventListener('click', function () {
+    if (!confirm('断开与这台电脑的配对？之后需要重新扫码配对。')) return;
+    api('/api/v1/device/self', { method: 'DELETE' })
+      .catch(function () { /* 本地仍清除令牌 */ })
+      .then(function () { onUnauthorized(); toast('已断开配对'); });
+  });
+
+  window.addEventListener('online', function () {
+    if (state.token) { loadSummary(); scheduleRefresh('library.changed', {}); }
+  });
+  window.addEventListener('offline', function () { setConnected(false); });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(function () { /* HTTP 局域网下可能不可用 */ });
+  }
+
+  var codeFromUrl = new URLSearchParams(location.search).get('code');
+  if (codeFromUrl && !state.token) {
+    $('pairCode').value = codeFromUrl;
+    showPair();
+    doPair(codeFromUrl.trim());
+  } else if (state.token) {
+    if (codeFromUrl) history.replaceState(null, '', location.pathname);
+    enterApp();
+  } else {
+    showPair();
+  }
+}
+
+document.addEventListener('DOMContentLoaded', init);
