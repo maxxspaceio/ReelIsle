@@ -1,0 +1,7 @@
+ReelIsle third-party components (verify exact bundled builds before release):
+- Kotlin, Compose Multiplatform, Ktor, kotlinx-coroutines/serialization: Apache-2.0 (JetBrains)
+- MediaMP: Apache-2.0 (open-ani); bundled mpv/FFmpeg builds carry their own LGPL/GPL terms - audit the exact runtime artifacts before distribution.
+- Coil 3: Apache-2.0
+- AndroidX SQLite bundled: Apache-2.0; SQLite itself is public domain.
+- ZXing core: Apache-2.0
+- FFmpeg (system/bundled for thumbnails and transcoding): LGPL/GPL depending on build configuration.

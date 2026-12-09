@@ -1,0 +1,24 @@
+name: Windows package
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build and test
+        run: .\gradlew.bat build --console=plain
+      - name: Package MSI and EXE
+        run: .\gradlew.bat packageMsi packageExe --console=plain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reelisle-windows
+          path: |
+            build/compose/binaries/main/msi/*.msi
+            build/compose/binaries/main/exe/*.exe
