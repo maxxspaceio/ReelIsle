@@ -18,6 +18,7 @@ import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.sse.SSE
+import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
 import io.ktor.util.AttributeKey
@@ -846,21 +847,10 @@ class LanServer(private val repo: LibraryRepository) : LanController {
         server?.let { return@synchronized boundPort } // idempotent
         val service = TranscodeService(repo.dataDir)
         val lan = lanAddress()
-        val environment = applicationEngineEnvironment {
-            module { reelisleModule(repo, service) }
-            connector {
-                host = lan ?: "127.0.0.1"
-                this.port = port
-            }
-            if (lan != null) {
-                connector {
-                    host = "127.0.0.1"
-                    this.port = port
-                }
-            }
-        }
         val started = try {
-            embeddedServer(Netty, environment).start(wait = false)
+            embeddedServer(Netty, port = port, host = lan ?: "127.0.0.1") {
+                reelisleModule(repo, service)
+            }.start(wait = false)
         } catch (e: Exception) {
             service.close()
             throw e

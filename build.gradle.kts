@@ -22,9 +22,11 @@ dependencies {
     implementation(libs.ktor.server.content.negotiation)
     implementation(libs.ktor.serialization.json)
     implementation(libs.kotlinx.coroutines)
+    implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.zxing.core)
     testImplementation(libs.junit.jupiter)
+    testImplementation(libs.ktor.server.test.host)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

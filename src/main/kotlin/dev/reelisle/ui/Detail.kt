@@ -70,6 +70,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openani.mediamp.compose.MediampPlayerSurface
+import org.openani.mediamp.playUri
+import org.openani.mediamp.togglePlayWhenReady
 import org.openani.mediamp.compose.rememberMediampPlayer
 import org.openani.mediamp.features.PlaybackSpeed
 import java.io.File
