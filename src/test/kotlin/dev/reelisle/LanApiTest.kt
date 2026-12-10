@@ -26,11 +26,15 @@ class LanApiTest {
         val g = img.createGraphics(); g.color = Color.CYAN; g.fillRect(0, 0, 64, 48); g.dispose()
         ImageIO.write(img, "jpg", media.resolve("sea.jpg").toFile())
         val video = media.resolve("clip.mp4")
-        val proc = ProcessBuilder(
-            "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=128x96:rate=10",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", video.toString()
-        ).redirectErrorStream(true).start()
-        proc.inputStream.readAllBytes(); proc.waitFor()
+        try {
+            val proc = ProcessBuilder(
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=128x96:rate=10",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", video.toString()
+            ).redirectErrorStream(true).start()
+            proc.inputStream.readAllBytes(); proc.waitFor()
+        } catch (e: java.io.IOException) {
+            // ffmpeg not installed (e.g. Windows CI): range checks below are skipped
+        }
 
         val repo = createRepository(tmp.resolve("data"))
         val root = repo.addRoot(media); repo.scanRoot(root.id)

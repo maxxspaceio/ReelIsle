@@ -25,10 +25,14 @@ class RepositoryTest {
     private fun writeVideo(dir: Path, name: String): Path? {
         Files.createDirectories(dir)
         val p = dir.resolve(name)
-        val proc = ProcessBuilder(
-            "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=128x96:rate=10",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", p.toString()
-        ).redirectErrorStream(true).start()
+        val proc = try {
+            ProcessBuilder(
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=128x96:rate=10",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", p.toString()
+            ).redirectErrorStream(true).start()
+        } catch (e: java.io.IOException) {
+            return null // ffmpeg not installed (e.g. Windows CI): video fixture is optional
+        }
         proc.inputStream.readAllBytes()
         return if (proc.waitFor() == 0 && Files.exists(p)) p else null
     }

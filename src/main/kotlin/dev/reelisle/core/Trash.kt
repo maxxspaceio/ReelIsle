@@ -167,9 +167,10 @@ object Trash {
             ${'$'}bin = ${'$'}shell.NameSpace(10)
             ${'$'}targetDir = Split-Path ${'$'}env:REELISLE_RESTORE_PATH -Parent
             ${'$'}targetName = Split-Path ${'$'}env:REELISLE_RESTORE_PATH -Leaf
+            ${'$'}targetBase = [System.IO.Path]::GetFileNameWithoutExtension(${'$'}targetName)
             foreach (${'$'}item in ${'$'}bin.Items()) {
                 ${'$'}from = ${'$'}item.ExtendedProperty('System.Recycle.DeletedFrom')
-                if (${'$'}from -eq ${'$'}targetDir -and ${'$'}item.Name -eq ${'$'}targetName) {
+                if (${'$'}from -eq ${'$'}targetDir -and (${'$'}item.Name -eq ${'$'}targetName -or ${'$'}item.Name -eq ${'$'}targetBase)) {
                     ${'$'}item.InvokeVerb('undelete')
                     exit 0
                 }
@@ -180,7 +181,13 @@ object Trash {
             script,
             mapOf("REELISLE_RESTORE_PATH" to originalPath.toAbsolutePath().toString()),
         )
-        return ok && Files.exists(originalPath)
+        if (!ok) return false
+        // Shell restore is asynchronous; give it a few seconds to land.
+        repeat(50) {
+            if (Files.exists(originalPath)) return true
+            Thread.sleep(100)
+        }
+        return Files.exists(originalPath)
     }
 
     private fun runPowerShell(script: String, env: Map<String, String>): Boolean {
