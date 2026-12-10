@@ -50,7 +50,7 @@ object Trash {
      */
     fun restoreFile(originalPath: Path, result: TrashResult): Boolean {
         return when (result.mechanism) {
-            "windows-recycle-bin" -> restoreWindows(originalPath)
+            "windows-recycle-bin" -> restoreWindows(originalPath, result)
             else -> {
                 val trashed = result.trashedPath?.let { Path.of(it) } ?: return false
                 if (!Files.exists(trashed)) return false
@@ -149,28 +149,85 @@ object Trash {
                 [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
                 [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
         """.trimIndent()
-        val ok = runPowerShell(script, mapOf("REELISLE_TRASH_PATH" to source.toAbsolutePath().toString()))
-        return if (ok && !Files.exists(source)) {
-            TrashResult(trashedPath = null, infoPath = null, mechanism = "windows-recycle-bin")
-        } else {
-            null
-        }
+        val abs = source.toAbsolutePath()
+        val ok = runPowerShell(script, mapOf("REELISLE_TRASH_PATH" to abs.toString()))
+        if (!ok || Files.exists(source)) return null
+        // Locate the $R payload via its $I metadata (which records the original
+        // path) so undo can move it back deterministically instead of relying
+        // on Shell COM display names / DeletedFrom formatting.
+        val payload = findRecyclePayload(abs)
+        return TrashResult(
+            trashedPath = payload?.toString(),
+            infoPath = null,
+            mechanism = "windows-recycle-bin",
+        )
     }
 
-    private fun restoreWindows(originalPath: Path): Boolean {
-        // Best effort: locate the recycle-bin item whose original location and
-        // name match, then invoke the restore verb. Verb names can be
-        // localized; failure is reported to the caller as undo failure.
-        // NOT verified on Windows.
+    /** Find the $Recycle.Bin $R file whose $I metadata names [originalPath]. */
+    private fun findRecyclePayload(originalPath: Path): Path? {
+        val root = originalPath.root ?: return null
+        val bin = root.resolve("\$Recycle.Bin")
+        if (!Files.isDirectory(bin)) return null
+        val target = originalPath.toString()
+        var best: Path? = null
+        var bestTime = Long.MIN_VALUE
+        try {
+            Files.walk(bin, 2).use { stream ->
+                stream.filter { Files.isRegularFile(it) && it.fileName.toString().startsWith("\$I") }
+                    .forEach { info ->
+                        try {
+                            val text = String(Files.readAllBytes(info), Charsets.UTF_16LE)
+                            if (text.contains(target, ignoreCase = true)) {
+                                val payload = info.resolveSibling(
+                                    "\$R" + info.fileName.toString().substring(2),
+                                )
+                                if (Files.exists(payload)) {
+                                    val t = Files.getLastModifiedTime(info).toMillis()
+                                    if (t >= bestTime) { bestTime = t; best = payload }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            // unreadable $I entry (other user / locked): skip
+                        }
+                    }
+            }
+        } catch (e: Exception) {
+            return null
+        }
+        return best
+    }
+
+    private fun restoreWindows(originalPath: Path, result: TrashResult): Boolean {
+        if (Files.exists(originalPath)) return false
+        // Preferred: move the recorded $R payload straight back, and remove
+        // its $I metadata so the recycle bin stays consistent.
+        val payload = result.trashedPath?.let { Path.of(it) }
+            ?: findRecyclePayload(originalPath.toAbsolutePath())
+        if (payload != null && Files.exists(payload)) {
+            return try {
+                originalPath.parent?.let { Files.createDirectories(it) }
+                moveFile(payload, originalPath)
+                val info = payload.resolveSibling("\$I" + payload.fileName.toString().substring(2))
+                Files.deleteIfExists(info)
+                Files.exists(originalPath)
+            } catch (e: Exception) {
+                false
+            }
+        }
+        // Fallback: Shell COM restore verb. Display name may omit the
+        // extension and DeletedFrom formatting varies (short vs long paths),
+        // so match on name/base plus the parent folder name.
         val script = """
             ${'$'}shell = New-Object -ComObject Shell.Application
             ${'$'}bin = ${'$'}shell.NameSpace(10)
             ${'$'}targetDir = Split-Path ${'$'}env:REELISLE_RESTORE_PATH -Parent
+            ${'$'}targetDirLeaf = Split-Path ${'$'}targetDir -Leaf
             ${'$'}targetName = Split-Path ${'$'}env:REELISLE_RESTORE_PATH -Leaf
             ${'$'}targetBase = [System.IO.Path]::GetFileNameWithoutExtension(${'$'}targetName)
             foreach (${'$'}item in ${'$'}bin.Items()) {
                 ${'$'}from = ${'$'}item.ExtendedProperty('System.Recycle.DeletedFrom')
-                if (${'$'}from -eq ${'$'}targetDir -and (${'$'}item.Name -eq ${'$'}targetName -or ${'$'}item.Name -eq ${'$'}targetBase)) {
+                ${'$'}fromLeaf = if (${'$'}from) { Split-Path ${'$'}from -Leaf } else { '' }
+                if ((${'$'}from -eq ${'$'}targetDir -or ${'$'}fromLeaf -eq ${'$'}targetDirLeaf) -and (${'$'}item.Name -eq ${'$'}targetName -or ${'$'}item.Name -eq ${'$'}targetBase)) {
                     ${'$'}item.InvokeVerb('undelete')
                     exit 0
                 }
