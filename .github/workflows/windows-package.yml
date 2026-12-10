@@ -14,9 +14,27 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Build and test
-        run: .\gradlew.bat build --console=plain
+        shell: pwsh
+        run: |
+          .\gradlew.bat build --console=plain 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content build.log -Tail 60) -join "%0A"
+            Write-Host "::error title=Gradle build failed::$tail"
+            Get-ChildItem -Recurse build/test-results -Filter *.xml -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "===== $($_.FullName)"
+              Get-Content $_.FullName
+            }
+            exit 1
+          }
       - name: Package MSI and EXE
-        run: .\gradlew.bat packageMsi packageExe --console=plain
+        shell: pwsh
+        run: |
+          .\gradlew.bat packageMsi packageExe --console=plain 2>&1 | Tee-Object -FilePath package.log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content package.log -Tail 60) -join "%0A"
+            Write-Host "::error title=Gradle package failed::$tail"
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: reelisle-windows
