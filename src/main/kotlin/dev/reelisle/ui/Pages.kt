@@ -456,6 +456,35 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
             }
             item {
                 Card(Modifier.fillMaxWidth()) {
+                    Text("窗口与托盘", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("关闭窗口时最小化到系统托盘", fontSize = 14.sp)
+                            Text(
+                                "开启后点关闭只隐藏窗口，局域网服务继续运行（未启动时自动启动），手机仍可访问；" +
+                                    "从托盘菜单可重新打开或真正退出。关闭此项则点关闭直接退出应用。",
+                                color = Muted, fontSize = 12.sp,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = UiPrefs.closeToTray,
+                            onCheckedChange = { UiPrefs.updateCloseToTray(it) },
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Text("网格密度（列宽 ${UiPrefs.densityDp.toInt()}dp，也可 Ctrl+滚轮调节）", fontSize = 14.sp)
+                    androidx.compose.material3.Slider(
+                        value = UiPrefs.densityDp,
+                        onValueChange = { UiPrefs.updateDensity(it) },
+                        valueRange = 120f..360f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
                     Text("快捷键", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     Spacer(Modifier.height(10.dp))
                     StatRow("Ctrl+K", "命令面板")
@@ -465,6 +494,13 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                     StatRow("Delete", "移入回收站（需确认）")
                     StatRow("Ctrl+Z", "撤销最近操作")
                     StatRow("Ctrl / Shift + 点击", "多选 / 范围选择")
+                    StatRow("方向键", "移动焦点（Shift 扩选）")
+                    StatRow("空格 / Enter / 双击", "打开查看器或播放器")
+                    StatRow("Ctrl+A", "全选当前视图")
+                    StatRow("Ctrl+Shift+T", "恢复最近关闭的标签页")
+                    StatRow("Ctrl+滚轮", "调节网格密度")
+                    StatRow("拖拽素材到侧栏", "打标签 / 归入智能文件夹")
+                    StatRow("拖文件夹进窗口", "导入为根目录")
                 }
             }
             item { Spacer(Modifier.height(16.dp)) }
