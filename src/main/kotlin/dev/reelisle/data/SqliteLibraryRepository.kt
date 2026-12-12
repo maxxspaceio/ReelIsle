@@ -69,6 +69,7 @@ import kotlin.concurrent.withLock
 class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     private val lock = ReentrantLock()
+    private val scanLock = ReentrantLock()
     private val conn: SQLiteConnection
     private val thumbnailer = Thumbnailer(dataDir)
     private val secureRandom = SecureRandom()
@@ -404,7 +405,12 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         val id: Long, val size: Long, val mtimeMs: Long, val status: String,
     )
 
-    override fun scanRoot(rootId: Long, onProgress: (done: Int, total: Int) -> Unit): ScanReport {
+    override fun scanRoot(rootId: Long, onProgress: (done: Int, total: Int) -> Unit): ScanReport =
+        // Serialize scans: watcher-triggered and manual scans racing on a fresh
+        // root would otherwise both see an empty index and double-insert.
+        scanLock.withLock { scanRootLocked(rootId, onProgress) }
+
+    private fun scanRootLocked(rootId: Long, onProgress: (done: Int, total: Int) -> Unit): ScanReport {
         val rootPath: Path
         val existing: Map<String, ExistingAsset>
         lock.withLock {
