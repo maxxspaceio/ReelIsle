@@ -16,6 +16,9 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.cert.X509Certificate
+import java.awt.Color
+import java.awt.image.BufferedImage
+import javax.imageio.ImageIO
 
 class LanEnhanceTest {
     @TempDir lateinit var tmp: Path
@@ -103,6 +106,43 @@ class LanEnhanceTest {
                 setBody("""{"ticket":"$ticket"}""")
             }
             assertEquals(HttpStatusCode.Unauthorized, reuse.status)
+        }
+        repo.close()
+    }
+
+    @Test fun devicePermissionsDefaultOffAndImmediate() = runBlocking {
+        val media = tmp.resolve("media3"); Files.createDirectories(media)
+        val img = BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics(); g.color = Color.CYAN; g.fillRect(0, 0, 32, 32); g.dispose()
+        ImageIO.write(img, "jpg", media.resolve("a.jpg").toFile())
+        val repo = createRepository(tmp.resolve("data3"))
+        val root = repo.addRoot(media); repo.scanRoot(root.id)
+        val code = repo.createPairingCode()
+        testApplication {
+            application { reelisleModule(repo, TranscodeService(repo)) }
+            val pairResp = client.post("/api/v1/pair") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"code":"$code","deviceName":"phone"}""")
+            }
+            val token = Regex(""""token"\s*:\s*"([^"]+)"""").find(pairResp.bodyAsText())!!.groupValues[1]
+            fun HttpRequestBuilder.auth() { header(HttpHeaders.Authorization, "Bearer $token") }
+            val device = repo.devices().single()
+            assertTrue(device.canBrowse); assertFalse(device.canDelete); assertFalse(device.canUpload)
+            assertEquals(HttpStatusCode.OK, client.get("/api/v1/assets") { auth() }.status)
+            // Browse off: assets 403 immediately, summary still reachable.
+            repo.setDevicePermissions(device.id, canBrowse = false, canDelete = false, canUpload = false)
+            assertEquals(HttpStatusCode.Forbidden, client.get("/api/v1/assets") { auth() }.status)
+            val summary = client.get("/api/v1/library/summary") { auth() }
+            assertEquals(HttpStatusCode.OK, summary.status)
+            assertTrue(summary.bodyAsText().contains("\"canBrowse\":false"))
+            // Back on + upload on: reflected in summary.
+            repo.setDevicePermissions(device.id, canBrowse = true, canDelete = false, canUpload = true)
+            assertEquals(HttpStatusCode.OK, client.get("/api/v1/assets") { auth() }.status)
+            assertTrue(client.get("/api/v1/library/summary") { auth() }.bodyAsText()
+                .contains("\"canUpload\":true"))
+            // Revoke: token dies immediately.
+            repo.revokeDevice(device.id)
+            assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/assets") { auth() }.status)
         }
         repo.close()
     }

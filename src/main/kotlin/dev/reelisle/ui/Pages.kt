@@ -85,6 +85,17 @@ private fun Card(modifier: Modifier = Modifier, content: @Composable () -> Unit)
 // ---------------------------------------------------------------- LAN
 
 @Composable
+private fun PermissionSwitch(
+    label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = Muted, fontSize = 12.sp)
+        Spacer(Modifier.width(6.dp))
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+    }
+}
+
+@Composable
 fun LanPage(state: AppState, modifier: Modifier) {
     LaunchedEffect(Unit) { state.loadCertInfo() }
     Column(modifier) {
@@ -231,24 +242,36 @@ fun LanPage(state: AppState, modifier: Modifier) {
                         Column(Modifier.weight(1f)) {
                             Text(device.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                             Text(
-                                "配对于 ${fmtDate(device.pairedAt)}" +
-                                    (device.lastSeenAt?.let { " · 最近访问 ${fmtDate(it)}" } ?: "") +
-                                    if (device.revoked) " · 已吊销" else "",
+                                "首次配对 ${fmtDate(device.pairedAt)}" +
+                                    (device.lastSeenAt?.let { " · 最近连接 ${fmtDate(it)}" } ?: " · 尚未连接") +
+                                    if (device.revoked) " · 已撤销" else "",
                                 color = Muted, fontSize = 12.sp,
                             )
                         }
-                        Text("允许删除", color = Muted, fontSize = 12.sp)
-                        Spacer(Modifier.width(8.dp))
-                        Switch(
-                            checked = device.canDelete,
-                            onCheckedChange = { state.setDeviceCanDelete(device, it) },
-                            enabled = !device.revoked,
-                        )
-                        Spacer(Modifier.width(8.dp))
                         TextButton(onClick = { state.revokeDevice(device) }, enabled = !device.revoked) {
-                            Text("吊销", color = MaterialTheme.colorScheme.error)
+                            Text("撤销配对", color = MaterialTheme.colorScheme.error)
                         }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PermissionSwitch("浏览", device.canBrowse, !device.revoked) {
+                            state.setDevicePermissions(device, it, device.canDelete, device.canUpload)
+                        }
+                        PermissionSwitch("删除（进回收站）", device.canDelete, !device.revoked) {
+                            state.setDevicePermissions(device, device.canBrowse, it, device.canUpload)
+                        }
+                        PermissionSwitch("上传到电脑", device.canUpload, !device.revoked) {
+                            state.setDevicePermissions(device, device.canBrowse, device.canDelete, it)
+                        }
+                    }
+                    Text(
+                        "权限改动即时生效；删除与上传默认关闭。撤销后该手机立即失去访问，需重新扫码配对。令牌在电脑上只存哈希。",
+                        color = Faint, fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
             }
             item { Spacer(Modifier.height(16.dp)) }

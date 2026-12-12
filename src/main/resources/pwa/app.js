@@ -11,6 +11,8 @@ var state = {
   token: localStorage.getItem(TOKEN_KEY) || '',
   device: null,
   canDelete: false,
+  canBrowse: true,
+  canUpload: false,
   summary: null,
   assets: [],
   offset: 0,
@@ -234,6 +236,8 @@ function loadSummary() {
   return api('/api/v1/library/summary').then(function (data) {
     state.summary = data;
     state.canDelete = !!data.canDelete;
+    state.canBrowse = data.canBrowse !== false;
+    state.canUpload = !!data.canUpload;
     if (data.httpsUrl) {
       state.serverInfo = {
         httpsUrl: data.httpsUrl, httpUrl: data.httpUrl,
@@ -249,6 +253,9 @@ function loadSummary() {
     $('meTotal').textContent = data.total;
     $('meFavorites').textContent = data.favoriteCount;
     $('meCanDelete').textContent = state.canDelete ? '已开启' : '未开启（电脑端设置）';
+    $('meCanBrowse').textContent = state.canBrowse ? '已开启' : '已被电脑关闭';
+    $('meCanUpload').textContent = state.canUpload ? '已开启' : '未开启（电脑端设置）';
+    if (!state.canBrowse) toast('这台设备的浏览权限已被电脑关闭');
     if (state.detailAsset) $('detailDelete').hidden = !state.canDelete;
   }).catch(function () { /* 断线提示由 setConnected 处理 */ });
 }
@@ -569,6 +576,11 @@ function startEvents() {
       try { payload = JSON.parse(event.data || '{}'); } catch (e) { /* ignore */ }
       scheduleRefresh(name, payload);
     });
+  });
+  source.addEventListener('device.updated', function (event) {
+    var payload = {};
+    try { payload = JSON.parse(event.data || '{}'); } catch (e) { /* ignore */ }
+    if (state.device && payload.deviceId === state.device.id) loadSummary();
   });
   source.addEventListener('device.revoked', function (event) {
     var payload = {};

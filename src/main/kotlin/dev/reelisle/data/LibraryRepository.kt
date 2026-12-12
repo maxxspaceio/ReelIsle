@@ -68,6 +68,11 @@ interface LibraryRepository : AutoCloseable {
     fun deviceByToken(token: String): DeviceInfo?
     fun devices(): List<DeviceInfo>
     fun setDeviceCanDelete(deviceId: Long, canDelete: Boolean)
+    /** Per-device permissions; takes effect on the device's next request. */
+    fun setDevicePermissions(deviceId: Long, canBrowse: Boolean, canDelete: Boolean, canUpload: Boolean)
+    /** Small persisted settings (schema_meta), e.g. the phone-upload inbox folder. */
+    fun getSetting(key: String): String?
+    fun setSetting(key: String, value: String?)
     fun revokeDevice(deviceId: Long)
     /** Rotates the token of an existing device (HTTP->HTTPS migration); null when revoked/unknown. */
     fun rotateDeviceToken(deviceId: Long): PairResult?

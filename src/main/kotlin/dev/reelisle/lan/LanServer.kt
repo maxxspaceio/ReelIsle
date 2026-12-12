@@ -102,6 +102,8 @@ data class SummaryDto(
     val canDelete: Boolean,
     val device: DeviceInfo,
     val recent: List<AssetDto> = emptyList(),
+    val canBrowse: Boolean = true,
+    val canUpload: Boolean = false,
     val secure: Boolean = false,
     val httpsUrl: String? = null,
     val httpUrl: String? = null,
@@ -349,6 +351,18 @@ fun Application.reelisleModule(
             return@intercept
         }
         call.attributes.put(DeviceKey, device)
+        // Browse permission off: only summary/events/self/migration stay reachable
+        // so the phone can show why it cannot browse. Checked per request against
+        // the DB, so desktop permission changes apply immediately.
+        if (!device.canBrowse && path !in setOf(
+                "/api/v1/library/summary", "/api/v1/events",
+                "/api/v1/device/self", "/api/v1/migration-ticket",
+            )
+        ) {
+            call.respondError(HttpStatusCode.Forbidden, "browse_not_allowed", "该设备的浏览权限已被电脑关闭")
+            finish()
+            return@intercept
+        }
         // Heal the media cookie when a client authenticates by header but has no
         // (or a stale) cookie, so <img>/<video>/EventSource keep working.
         if (call.bearerToken() != null && token != null &&
@@ -460,6 +474,8 @@ fun Application.reelisleModule(
                         total = total, assetCount = total, favoriteCount = favoriteCount,
                         rootCount = rootCount, tagCount = tagCount,
                         canDelete = currentDevice.canDelete, device = currentDevice, recent = recent,
+                        canBrowse = currentDevice.canBrowse,
+                        canUpload = currentDevice.canUpload,
                         secure = call.isSecureRequest(),
                         httpsUrl = runtime.httpsBaseUrl(),
                         httpUrl = runtime.httpBaseUrl(),
@@ -683,6 +699,7 @@ fun Application.reelisleModule(
                         is LibraryEvent.AssetAdded -> "asset.added" to """{"assetId":${event.assetId}}"""
                         is LibraryEvent.LibraryChanged -> "library.changed" to "{}"
                         is LibraryEvent.DeviceRevoked -> "device.revoked" to """{"deviceId":${event.deviceId}}"""
+                        is LibraryEvent.DeviceUpdated -> "device.updated" to """{"deviceId":${event.deviceId}}"""
                         is LibraryEvent.TranscodeProgress ->
                             "transcode.progress" to
                                 """{"jobId":"${event.jobId}","progress":${event.progress},"done":${event.done}}"""

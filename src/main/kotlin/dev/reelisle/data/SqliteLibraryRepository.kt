@@ -208,6 +208,16 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             )
             exec("PRAGMA user_version=1")
         }
+        // Device permission columns (browse/upload) added after first release.
+        runCatching {
+            val columns = query("PRAGMA table_info(devices)") { it.getText(1) }.toSet()
+            if ("can_browse" !in columns) {
+                exec("ALTER TABLE devices ADD COLUMN can_browse INTEGER NOT NULL DEFAULT 1")
+            }
+            if ("can_upload" !in columns) {
+                exec("ALTER TABLE devices ADD COLUMN can_upload INTEGER NOT NULL DEFAULT 0")
+            }
+        }
         ftsAvailable = try {
             exec(
                 """CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
@@ -1781,7 +1791,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     override fun deviceByToken(token: String): DeviceInfo? = lock.withLock {
         val tokenHash = Hashing.sha256Hex(token.toByteArray(Charsets.UTF_8))
         val device = queryOne(
-            """SELECT id, name, can_delete, paired_at, last_seen_at, revoked_at
+            """SELECT id, name, can_delete, paired_at, last_seen_at, revoked_at, can_browse, can_upload
                FROM devices WHERE token_hash=? AND revoked_at IS NULL""",
             listOf(tokenHash),
         ) { stmt -> mapDevice(stmt) } ?: return null
@@ -1801,11 +1811,13 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         pairedAt = stmt.getLong(3),
         lastSeenAt = stmt.longOrNull(4),
         revoked = stmt.longOrNull(5) != null,
+        canBrowse = stmt.getInt(6) != 0,
+        canUpload = stmt.getInt(7) != 0,
     )
 
     override fun devices(): List<DeviceInfo> = lock.withLock {
         query(
-            """SELECT id, name, can_delete, paired_at, last_seen_at, revoked_at
+            """SELECT id, name, can_delete, paired_at, last_seen_at, revoked_at, can_browse, can_upload
                FROM devices ORDER BY paired_at""",
         ) { mapDevice(it) }
     }
@@ -1813,13 +1825,44 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     override fun setDeviceCanDelete(deviceId: Long, canDelete: Boolean) {
         lock.withLock {
             exec("UPDATE devices SET can_delete=? WHERE id=?", canDelete, deviceId)
+            bump(LibraryEvent.DeviceUpdated(deviceId))
+        }
+    }
+
+    override fun setDevicePermissions(
+        deviceId: Long, canBrowse: Boolean, canDelete: Boolean, canUpload: Boolean,
+    ) {
+        lock.withLock {
+            exec(
+                "UPDATE devices SET can_browse=?, can_delete=?, can_upload=? WHERE id=?",
+                canBrowse, canDelete, canUpload, deviceId,
+            )
+            bump(LibraryEvent.DeviceUpdated(deviceId))
+        }
+    }
+
+    override fun getSetting(key: String): String? = lock.withLock {
+        queryOne("SELECT value FROM schema_meta WHERE key=?", listOf(key)) { it.textOrNull(0) }
+    }
+
+    override fun setSetting(key: String, value: String?) {
+        lock.withLock {
+            if (value == null) {
+                exec("DELETE FROM schema_meta WHERE key=?", key)
+            } else {
+                exec(
+                    "INSERT INTO schema_meta(key, value) VALUES(?, ?) " +
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    key, value,
+                )
+            }
             bump()
         }
     }
 
     override fun rotateDeviceToken(deviceId: Long): PairResult? = lock.withLock {
         val device = queryOne(
-            """SELECT id, name, can_delete, paired_at, last_seen_at, revoked_at
+            """SELECT id, name, can_delete, paired_at, last_seen_at, revoked_at, can_browse, can_upload
                FROM devices WHERE id=? AND revoked_at IS NULL""",
             listOf(deviceId),
         ) { stmt -> mapDevice(stmt) } ?: return null

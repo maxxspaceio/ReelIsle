@@ -60,6 +60,9 @@ data class OperationRecord(
 data class DeviceInfo(
     val id: Long, val name: String, val canDelete: Boolean = false,
     val pairedAt: Long = 0, val lastSeenAt: Long? = null, val revoked: Boolean = false,
+    /** Browse is on by default after pairing; delete/upload default off. */
+    val canBrowse: Boolean = true,
+    val canUpload: Boolean = false,
 )
 
 data class ScanReport(val added: Int = 0, val updated: Int = 0, val missing: Int = 0, val skipped: Int = 0, val total: Int = 0)
@@ -73,5 +76,6 @@ sealed interface LibraryEvent {
     data class AssetAdded(val assetId: Long) : LibraryEvent
     data object LibraryChanged : LibraryEvent
     data class DeviceRevoked(val deviceId: Long) : LibraryEvent
+    data class DeviceUpdated(val deviceId: Long) : LibraryEvent
     data class TranscodeProgress(val jobId: String, val progress: Double, val done: Boolean) : LibraryEvent
 }

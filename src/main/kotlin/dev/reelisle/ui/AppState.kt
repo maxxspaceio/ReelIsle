@@ -622,8 +622,14 @@ class AppState(
         repo.setDeviceCanDelete(device.id, canDelete); refresh()
     }
 
+    fun setDevicePermissions(
+        device: DeviceInfo, canBrowse: Boolean, canDelete: Boolean, canUpload: Boolean,
+    ) = io {
+        repo.setDevicePermissions(device.id, canBrowse, canDelete, canUpload); refresh()
+    }
+
     fun revokeDevice(device: DeviceInfo) {
-        confirm = ConfirmReq("吊销设备", "吊销「${device.name}」后，该手机将立即失去访问权限，需要重新配对。", "吊销") {
+        confirm = ConfirmReq("撤销配对", "撤销「${device.name}」后，该手机将立即失去访问权限，需要重新扫码配对。", "撤销") {
             io { repo.revokeDevice(device.id); refresh() }
         }
     }
