@@ -47,7 +47,12 @@ data class AssetFilter(
     val query: String = "", val mediaType: String? = null, val favoriteOnly: Boolean = false,
     val minRating: Int = 0, val tag: String? = null, val rootId: Long? = null,
     val colorLabel: String? = null, val sort: String = "added_desc",
-    val includeMissing: Boolean = false, val limit: Int = 30000, val offset: Int = 0,
+    val includeMissing: Boolean = false,
+    /** Page size; <= 0 means "no limit" (the default: never silently
+     *  truncate a library larger than an arbitrary cap, audit #20).
+     *  Callers that page pass an explicit positive limit + offset and
+     *  can read the full match count via assetsTotal(). */
+    val limit: Int = 0, val offset: Int = 0,
 )
 
 @Serializable

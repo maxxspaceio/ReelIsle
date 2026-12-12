@@ -183,9 +183,20 @@ object MediaProbe {
             }?.takeIf { it > 0 }
             val creation = format?.get("tags")?.jsonObject?.str("creation_time")
                 ?: video?.get("tags")?.jsonObject?.str("creation_time")
+            // Display rotation (audit #23): side_data rotation (modern
+            // ffprobe, signed degrees) or legacy tags.rotate. A quarter
+            // turn swaps the displayed width/height.
+            val rotation = video?.get("side_data_list")?.jsonArray
+                ?.mapNotNull { it.jsonObject["rotation"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() }
+                ?.firstOrNull()
+                ?: video?.get("tags")?.jsonObject?.str("rotate")?.toIntOrNull()
+                ?: 0
+            val rawWidth = video?.str("width")?.toIntOrNull()
+            val rawHeight = video?.str("height")?.toIntOrNull()
+            val quarterTurn = ((rotation % 180) + 180) % 180 == 90
             ProbeResult(
-                width = video?.str("width")?.toIntOrNull(),
-                height = video?.str("height")?.toIntOrNull(),
+                width = if (quarterTurn) rawHeight else rawWidth,
+                height = if (quarterTurn) rawWidth else rawHeight,
                 durationMs = durationSec?.let { (it * 1000).toLong() },
                 takenAtMs = parseIsoTime(creation),
                 videoCodec = video?.str("codec_name"),
@@ -280,13 +291,17 @@ object ExifParser {
         val hasGps = ifd0.containsKey(0x8825)
 
         val takenRaw = exifIfd[0x9003]?.ascii(r) ?: ifd0[0x0132]?.ascii(r)
+        // OffsetTimeOriginal (0x9011) pairs with DateTimeOriginal; fall
+        // back to OffsetTimeDigitized/OffsetTime (audit #23).
+        val offsetRaw = exifIfd[0x9011]?.ascii(r)
+            ?: exifIfd[0x9012]?.ascii(r) ?: exifIfd[0x9010]?.ascii(r)
         val aperture = exifIfd[0x829D]?.rational(r)?.let { "f/${trimNum(it)}" }
         val shutter = exifIfd[0x829A]?.rational(r)?.let { sec ->
             if (sec >= 1.0) "${trimNum(sec)}s" else "1/${(1.0 / sec).toInt()}"
         }
         val focal = exifIfd[0x920A]?.rational(r)?.let { "${trimNum(it)}mm" }
         return ExifData(
-            takenAtMs = parseExifTime(takenRaw),
+            takenAtMs = parseExifTime(takenRaw, offsetRaw),
             cameraMake = ifd0[0x010F]?.ascii(r)?.trim()?.ifEmpty { null },
             cameraModel = ifd0[0x0110]?.ascii(r)?.trim()?.ifEmpty { null },
             lens = exifIfd[0xA434]?.ascii(r)?.trim()?.ifEmpty { null },
@@ -303,14 +318,23 @@ object ExifParser {
         if (v == v.toLong().toDouble()) v.toLong().toString()
         else String.format(java.util.Locale.US, "%.1f", v)
 
-    private fun parseExifTime(value: String?): Long? {
+    private fun parseExifTime(value: String?, offset: String? = null): Long? {
         if (value.isNullOrBlank()) return null
         return try {
-            // EXIF times carry no timezone; interpret in the local zone.
-            LocalDateTime.parse(
+            val local = LocalDateTime.parse(
                 value.trim(),
                 DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss"),
-            ).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            )
+            // Prefer the recorded UTC offset ("+08:00"); without one the
+            // EXIF time is zone-less and read in the local zone.
+            val zoneOffset = offset?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                try { java.time.ZoneOffset.of(it) } catch (e: Exception) { null }
+            }
+            if (zoneOffset != null) {
+                local.atOffset(zoneOffset).toInstant().toEpochMilli()
+            } else {
+                local.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }
         } catch (e: Exception) {
             null
         }

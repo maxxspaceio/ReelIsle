@@ -34,6 +34,8 @@ class DirectoryWatcher(
     private val watchService: WatchService = FileSystems.getDefault().newWatchService()
     private val keyToDir = ConcurrentHashMap<WatchKey, Path>()
     private val roots = ConcurrentHashMap<Long, Path>()
+    /** Directories with a live WatchKey (for offline-root retry, #5). */
+    private val registeredDirs = ConcurrentHashMap.newKeySet<Path>()
 
     @Volatile
     private var running = false
@@ -46,7 +48,8 @@ class DirectoryWatcher(
     }
 
     fun unregisterRoot(rootId: Long) {
-        roots.remove(rootId)
+        val removed = roots.remove(rootId)
+        if (removed != null) registeredDirs.removeIf { it.startsWith(removed) }
         // Existing WatchKeys for its directories become harmless: events map
         // to no root and are ignored. Keys are dropped when invalidated.
     }
@@ -89,9 +92,33 @@ class DirectoryWatcher(
         try {
             val key = dir.register(watchService, ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE)
             keyToDir[key] = dir
+            registeredDirs.add(dir)
         } catch (e: Exception) {
             // Directory vanished or watch service closed.
         }
+    }
+
+    /**
+     * Periodically retry roots that were offline (or whose watch keys
+     * died) when first registered: once the volume reappears, register
+     * its tree and mark it dirty so the caller rescans (audit #5).
+     * Returns root ids that just came back online.
+     */
+    private fun retryOfflineRoots(): Set<Long> {
+        val back = HashSet<Long>()
+        for ((id, path) in roots) {
+            if (Files.isDirectory(path)) {
+                if (path !in registeredDirs) {
+                    registerTree(path)
+                    if (path in registeredDirs) back.add(id)
+                }
+            } else if (path in registeredDirs) {
+                // Volume vanished: forget registrations so its return is
+                // detected (stale WatchKeys are ignored via rootIdFor).
+                registeredDirs.removeIf { it.startsWith(path) }
+            }
+        }
+        return back
     }
 
     private fun rootIdFor(dir: Path): Long? =
@@ -103,6 +130,7 @@ class DirectoryWatcher(
     private fun loop() {
         val dirty = HashSet<Long>()
         var lastEventAt = 0L
+        var lastRetryAt = 0L
         while (running) {
             val key: WatchKey? = try {
                 watchService.poll(200, TimeUnit.MILLISECONDS)
@@ -127,9 +155,18 @@ class DirectoryWatcher(
                     }
                 }
                 if (!key.reset()) {
-                    keyToDir.remove(key)
+                    keyToDir.remove(key)?.let { registeredDirs.remove(it) }
                 }
                 lastEventAt = System.currentTimeMillis()
+            }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastRetryAt >= RETRY_INTERVAL_MS) {
+                lastRetryAt = nowMs
+                val back = try { retryOfflineRoots() } catch (e: Exception) { emptySet() }
+                if (back.isNotEmpty()) {
+                    dirty.addAll(back)
+                    lastEventAt = nowMs
+                }
             }
             if (dirty.isNotEmpty() && System.currentTimeMillis() - lastEventAt >= debounceMs) {
                 val toReport = HashSet(dirty)
@@ -141,5 +178,10 @@ class DirectoryWatcher(
                 }
             }
         }
+    }
+
+    companion object {
+        /** How often offline roots are retried for (re)registration. */
+        const val RETRY_INTERVAL_MS = 5_000L
     }
 }

@@ -21,11 +21,44 @@ import javax.imageio.ImageWriteParam
  */
 class Thumbnailer(private val dataDir: Path) {
 
-    fun thumbFile(assetId: Long, size: Int): Path =
-        dataDir.resolve("thumbs").resolve("${assetId}_${size}.jpg")
+    /**
+     * Cache key includes a source fingerprint (size+mtime, audit #14):
+     * a file replaced in place — even with the mtime restored — maps to
+     * a different cache file instead of serving the stale thumbnail.
+     * (Asset ids are also reused after removeRoot+re-add, which the
+     * fingerprint disambiguates.)
+     */
+    private fun fingerprint(asset: Asset): String {
+        val raw = "${asset.sizeBytes}:${asset.mtimeMs}:${asset.absolutePath}"
+        return Hashing.sha256Hex(raw.toByteArray(Charsets.UTF_8)).substring(0, 12)
+    }
 
-    fun previewFile(assetId: Long): Path =
-        dataDir.resolve("previews").resolve("${assetId}_1600.jpg")
+    fun thumbFile(asset: Asset, size: Int): Path =
+        dataDir.resolve("thumbs").resolve("${asset.id}_${size}_${fingerprint(asset)}.jpg")
+
+    fun previewFile(asset: Asset): Path =
+        dataDir.resolve("previews").resolve("${asset.id}_1600_${fingerprint(asset)}.jpg")
+
+    /** Delete every cached derivative of [assetIds] (removeRoot, #14). */
+    fun purgeAssets(assetIds: Collection<Long>) {
+        if (assetIds.isEmpty()) return
+        val prefixes = assetIds.map { "${it}_" }
+        for (dirName in listOf("thumbs", "previews", "frames")) {
+            val dir = dataDir.resolve(dirName)
+            if (!Files.isDirectory(dir)) continue
+            try {
+                Files.list(dir).use { stream ->
+                    stream.filter { f ->
+                        prefixes.any { f.fileName.toString().startsWith(it) }
+                    }.forEach { f ->
+                        try { Files.deleteIfExists(f) } catch (e: Exception) {}
+                    }
+                }
+            } catch (e: Exception) {
+                // Cache cleanup is best-effort.
+            }
+        }
+    }
 
     /**
      * Thumbnail with long edge <= [size] px. Images via ImageIO, formats
@@ -34,7 +67,7 @@ class Thumbnailer(private val dataDir: Path) {
      * Returns null when generation is impossible (caller shows placeholder).
      */
     fun thumbnail(asset: Asset, size: Int): Path? {
-        val cache = thumbFile(asset.id, size)
+        val cache = thumbFile(asset, size)
         val source = Path.of(asset.absolutePath)
         if (isFresh(cache, source, asset.mtimeMs)) return cache
         if (!Files.isRegularFile(source)) return if (Files.isRegularFile(cache)) cache else null
@@ -50,11 +83,11 @@ class Thumbnailer(private val dataDir: Path) {
     fun preview(asset: Asset): Path? {
         val source = Path.of(asset.absolutePath)
         if (!Files.isRegularFile(source)) {
-            val cache = previewFile(asset.id)
+            val cache = previewFile(asset)
             return if (Files.isRegularFile(cache)) cache else null
         }
         if (asset.mediaType != "video" && asset.ext in DIRECT_PREVIEW_EXTS) return source
-        val cache = previewFile(asset.id)
+        val cache = previewFile(asset)
         if (isFresh(cache, source, asset.mtimeMs)) return cache
         val ok = generate(source, cache, 1600, asset)
         return if (ok) cache else null
@@ -107,7 +140,7 @@ class Thumbnailer(private val dataDir: Path) {
         val source = Path.of(asset.absolutePath)
         if (!Files.isRegularFile(source)) return null
         val bucket = (seconds / 2.0).toInt().coerceAtLeast(0)
-        val cache = dataDir.resolve("frames").resolve("${asset.id}_$bucket.jpg")
+        val cache = dataDir.resolve("frames").resolve("${asset.id}_${bucket}_${fingerprint(asset)}.jpg")
         if (isFresh(cache, source, asset.mtimeMs)) return cache
         return try {
             Files.createDirectories(cache.parent)
@@ -145,11 +178,9 @@ class Thumbnailer(private val dataDir: Path) {
     }
 
     private fun imageIoScale(source: Path, out: Path, size: Int): Boolean {
-        val image = try {
-            ImageIO.read(source.toFile())
-        } catch (e: Exception) {
-            null
-        } ?: return false
+        // Sampled decode + EXIF orientation + alpha-on-white, identical
+        // pre-processing to pHash (audit #13/#15); no full-size bitmap.
+        val image = ImagePrep.decodeSampled(source, maxOf(size * 2, 512)) ?: return false
         val scaled = scaleToFit(image, size)
         return writeJpeg(scaled, out.toFile())
     }

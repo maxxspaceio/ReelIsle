@@ -5,7 +5,6 @@ import java.awt.image.BufferedImage
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
-import javax.imageio.ImageIO
 import kotlin.math.PI
 import kotlin.math.cos
 
@@ -43,16 +42,26 @@ object Hashing {
      * Similar images differ in few bits; duplicate detection compares
      * Hamming distance against a threshold (default 5).
      */
+    /**
+     * pHash of an image file via the unified pre-processing (sampled
+     * decode, EXIF orientation, alpha on white — same pixels the
+     * thumbnailer sees). Null when undecodable or near-uniform (#11).
+     */
     fun phashImageFile(path: Path): String? {
-        val image = try {
-            ImageIO.read(path.toFile())
-        } catch (e: Exception) {
-            null
-        } ?: return null
+        val image = ImagePrep.decodeSampled(path, 256) ?: return null
         return phash(image)
     }
 
-    fun phash(source: BufferedImage): String {
+    /**
+     * Minimum grayscale standard deviation (0-255 scale, on the 32x32
+     * reduction) for a meaningful pHash. Near-solid images (blank scans,
+     * solid screenshots) otherwise all collide on nearly the same hash
+     * and form giant false duplicate groups (audit #11).
+     */
+    const val MIN_PHASH_STDDEV = 2.0
+
+    /** Null for near-uniform images: they must not participate in dedup. */
+    fun phash(source: BufferedImage): String? {
         val size = 32
         val gray = BufferedImage(size, size, BufferedImage.TYPE_BYTE_GRAY)
         val g = gray.createGraphics()
@@ -65,6 +74,14 @@ object Hashing {
         val pixels = Array(size) { y ->
             DoubleArray(size) { x -> gray.raster.getSample(x, y, 0).toDouble() }
         }
+        // Low-variance guard: solid / near-solid images get no pHash.
+        var mean = 0.0
+        for (row in pixels) for (v in row) mean += v
+        mean /= (size * size)
+        var variance = 0.0
+        for (row in pixels) for (v in row) variance += (v - mean) * (v - mean)
+        variance /= (size * size)
+        if (kotlin.math.sqrt(variance) < MIN_PHASH_STDDEV) return null
         val dct = dct2d(pixels)
         val low = DoubleArray(64) { i -> dct[i / 8][i % 8] }
         val acSorted = low.drop(1).sorted()

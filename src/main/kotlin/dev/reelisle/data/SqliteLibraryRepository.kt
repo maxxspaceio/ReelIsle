@@ -82,6 +82,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     @Volatile
     private var watcher: DirectoryWatcher? = null
 
+    // Single-instance guard (audit #27): held for the repository's life.
+    private var instanceChannel: java.nio.channels.FileChannel? = null
+    private var instanceLock: java.nio.channels.FileLock? = null
+
     private val _events = MutableSharedFlow<LibraryEvent>(extraBufferCapacity = 256)
     override val events: SharedFlow<LibraryEvent> = _events
 
@@ -92,6 +96,26 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         Files.createDirectories(dataDir)
         Files.createDirectories(dataDir.resolve("thumbs"))
         Files.createDirectories(dataDir.resolve("previews"))
+        // Single instance per dataDir (audit #27): two processes sharing
+        // one SQLite file + thumbnail cache corrupt each other's scans.
+        val channel = java.nio.channels.FileChannel.open(
+            dataDir.resolve("reelisle.lock"),
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.WRITE,
+        )
+        val fileLock = try {
+            channel.tryLock()
+        } catch (e: java.nio.channels.OverlappingFileLockException) {
+            null // same JVM already holds it
+        }
+        if (fileLock == null) {
+            try { channel.close() } catch (e: Exception) {}
+            throw IllegalStateException(
+                "ReelIsle data directory is already in use by another instance: $dataDir",
+            )
+        }
+        instanceChannel = channel
+        instanceLock = fileLock
         conn = BundledSQLiteDriver().open(dataDir.resolve("reelisle.db").toString())
         lock.withLock { initSchema() }
     }
@@ -218,10 +242,41 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 exec("ALTER TABLE devices ADD COLUMN can_upload INTEGER NOT NULL DEFAULT 0")
             }
         }
+        // Audit-fix columns (added after first release; idempotent).
+        runCatching {
+            val assetCols = query("PRAGMA table_info(assets)") { it.getText(1) }.toSet()
+            // #10: filesystem identity for incremental scan.
+            if ("file_key" !in assetCols) exec("ALTER TABLE assets ADD COLUMN file_key TEXT")
+            // #24: hash failure backoff.
+            if ("hash_failures" !in assetCols) {
+                exec("ALTER TABLE assets ADD COLUMN hash_failures INTEGER NOT NULL DEFAULT 0")
+            }
+            if ("hash_retry_at" !in assetCols) {
+                exec("ALTER TABLE assets ADD COLUMN hash_retry_at INTEGER")
+            }
+            val itemCols = query("PRAGMA table_info(operation_items)") { it.getText(1) }.toSet()
+            // #2/#8: per-item state (pending/done/skipped/failed/undone/conflict).
+            if ("item_status" !in itemCols) {
+                exec(
+                    "ALTER TABLE operation_items ADD COLUMN item_status " +
+                        "TEXT NOT NULL DEFAULT 'done'",
+                )
+            }
+        }
+        // FTS gains root_name so searching a root folder's name matches
+        // its assets (audit #22); recreate legacy tables lacking it.
+        runCatching {
+            val ftsSql = queryOne(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='assets_fts'",
+            ) { it.textOrNull(0) }
+            if (ftsSql != null && !ftsSql.contains("root_name")) {
+                exec("DROP TABLE assets_fts")
+            }
+        }
         ftsAvailable = try {
             exec(
                 """CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
-                     file_name, rel_path, tags, asset_id UNINDEXED,
+                     file_name, rel_path, tags, root_name, asset_id UNINDEXED,
                      tokenize='unicode61')""",
             )
             true
@@ -233,12 +288,19 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             if (ftsAvailable) "1" else "0",
         )
+        // Operations left 'pending' by a crash mid-file-operation are
+        // interrupted, not done (audit #2); their items stay 'pending'
+        // so undo reports them instead of claiming success.
+        runCatching {
+            exec("UPDATE operations SET status='partial' WHERE status='pending'")
+        }
         if (ftsAvailable) {
             // Backfill rows created while FTS was unavailable.
             try {
                 exec(
-                    """INSERT INTO assets_fts(file_name, rel_path, tags, asset_id)
-                       SELECT a.file_name, a.rel_path, '', a.id FROM assets a
+                    """INSERT INTO assets_fts(file_name, rel_path, tags, root_name, asset_id)
+                       SELECT a.file_name, a.rel_path, '', r.display_name, a.id
+                       FROM assets a JOIN roots r ON r.id=a.root_id
                        WHERE a.id NOT IN (SELECT CAST(asset_id AS INTEGER) FROM assets_fts)""",
                 )
             } catch (e: Exception) {
@@ -330,13 +392,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         try {
             exec("DELETE FROM assets_fts WHERE CAST(asset_id AS INTEGER)=?", assetId)
             exec(
-                """INSERT INTO assets_fts(file_name, rel_path, tags, asset_id)
+                """INSERT INTO assets_fts(file_name, rel_path, tags, root_name, asset_id)
                    SELECT a.file_name, a.rel_path,
                           COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
                                     FROM asset_tags at JOIN tags t ON t.id=at.tag_id
                                     WHERE at.asset_id=a.id), ''),
+                          r.display_name || ' ' || r.abs_path,
                           a.id
-                   FROM assets a WHERE a.id=?""",
+                   FROM assets a JOIN roots r ON r.id=a.root_id WHERE a.id=?""",
                 assetId,
             )
         } catch (e: Exception) {
@@ -368,19 +431,98 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
     }
 
+    /**
+     * Canonical form for overlap checks (audit #4): resolves symlinks /
+     * junctions / `..` / short names via toRealPath when the path (or its
+     * nearest existing ancestor) exists.
+     */
+    private fun realPathOf(path: Path): Path {
+        val abs = path.toAbsolutePath().normalize()
+        try {
+            return abs.toRealPath()
+        } catch (e: Exception) {
+            // Walk up to the nearest existing ancestor and re-append.
+            var ancestor = abs.parent
+            val tail = ArrayList<Path>()
+            abs.fileName?.let { tail.add(it) }
+            while (ancestor != null) {
+                try {
+                    var resolved = ancestor.toRealPath()
+                    for (part in tail.asReversed()) resolved = resolved.resolve(part)
+                    return resolved.normalize()
+                } catch (e2: Exception) {
+                    ancestor.fileName?.let { tail.add(it) }
+                    ancestor = ancestor.parent
+                }
+            }
+            return abs
+        }
+    }
+
+    /** Case-insensitive path comparison on Windows, exact elsewhere. */
+    private fun pathStartsWith(path: Path, prefix: Path): Boolean =
+        if (Trash.isWindows) {
+            path.toString().lowercase().let { p ->
+                val pre = prefix.toString().lowercase()
+                p == pre || p.startsWith(pre.trimEnd('\\') + "\\")
+            }
+        } else {
+            path.startsWith(prefix)
+        }
+
+    private fun samePath(a: Path, b: Path): Boolean =
+        if (Trash.isWindows) a.toString().equals(b.toString(), ignoreCase = true)
+        else a == b
+
+    /**
+     * Adds a root after alias/overlap validation (audit #4): the same
+     * real directory returns the existing root; a root that is an
+     * ancestor/descendant of an existing root, contains the data
+     * directory, or points into the thumbnail/preview/frame/trash
+     * caches is rejected (nested roots double-index files and fight
+     * over missing-marking). A dedicated folder inside dataDir (the
+     * upload Inbox) remains allowed.
+     * @throws IllegalArgumentException on overlap.
+     */
     override fun addRoot(path: Path): RootFolder {
         val normalized = path.toAbsolutePath().normalize()
-        val root = lock.withLock {
-            val existing = queryOne("SELECT id FROM roots WHERE library_id=1 AND abs_path=?", listOf(normalized.toString())) {
-                it.getLong(0)
+        val real = realPathOf(normalized)
+        val dataReal = realPathOf(dataDir)
+        if (samePath(real, dataReal) || pathStartsWith(dataReal, real)) {
+            throw IllegalArgumentException(
+                "根目录不能包含 ReelIsle 数据目录：$normalized",
+            )
+        }
+        for (cache in listOf("thumbs", "previews", "frames", "trash")) {
+            if (pathStartsWith(real, dataReal.resolve(cache))) {
+                throw IllegalArgumentException("根目录不能位于缓存目录内：$normalized")
             }
-            val id = existing ?: insert(
+        }
+        val root = lock.withLock {
+            val existingRoots = query(
+                "SELECT id, abs_path FROM roots WHERE library_id=1",
+            ) { it.getLong(0) to it.getText(1) }
+            for ((id, absPath) in existingRoots) {
+                val existingReal = realPathOf(Path.of(absPath))
+                if (samePath(real, existingReal)) {
+                    // Alias of an existing root: return it, don't duplicate.
+                    return@withLock rootsLocked().first { it.id == id }
+                }
+                if (pathStartsWith(real, existingReal) ||
+                    pathStartsWith(existingReal, real)
+                ) {
+                    throw IllegalArgumentException(
+                        "根目录与已有根目录重叠（祖先/后代）：$normalized 与 $absPath",
+                    )
+                }
+            }
+            val id = insert(
                 "INSERT INTO roots(library_id, abs_path, display_name, status) VALUES(1, ?, ?, ?)",
                 normalized.toString(),
                 normalized.fileName?.toString() ?: normalized.toString(),
                 if (Files.isDirectory(normalized)) "online" else "offline",
             )
-            if (existing == null) bump()
+            bump()
             rootsLocked().first { it.id == id }
         }
         // No automatic full scan here; the caller decides when to scanRoot.
@@ -391,11 +533,31 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     private fun rootsLocked(): List<RootFolder> = roots() // ReentrantLock: safe re-entry
 
     override fun removeRoot(rootId: Long) {
-        lock.withLock {
-            // Cascade removes asset index rows only; original files untouched.
-            exec("DELETE FROM roots WHERE id=?", rootId)
+        val assetIds = lock.withLock {
+            val ids = query(
+                "SELECT id FROM assets WHERE root_id=?", listOf(rootId),
+            ) { it.getLong(0) }
+            tx {
+                // FTS rows have no FK cascade; remove explicitly (#14).
+                if (ftsAvailable) {
+                    try {
+                        exec(
+                            "DELETE FROM assets_fts WHERE CAST(asset_id AS INTEGER) IN " +
+                                "(SELECT id FROM assets WHERE root_id=?)",
+                            rootId,
+                        )
+                    } catch (e: Exception) {
+                        // Accelerator only.
+                    }
+                }
+                // Cascade removes asset index rows only; originals untouched.
+                exec("DELETE FROM roots WHERE id=?", rootId)
+            }
             bump()
+            ids
         }
+        // Cached derivatives of the removed assets (#14).
+        thumbnailer.purgeAssets(assetIds)
         watcher?.unregisterRoot(rootId)
     }
 
@@ -408,11 +570,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     private data class FoundFile(
         val relPath: String, val path: Path, val size: Long, val mtimeMs: Long,
+        val ctimeMs: Long?, val fileKey: String?,
         val fileName: String, val ext: String, val mediaType: String,
     )
 
     private data class ExistingAsset(
-        val id: Long, val size: Long, val mtimeMs: Long, val status: String,
+        val id: Long, val rootId: Long, val relPath: String, val fileName: String,
+        val size: Long, val mtimeMs: Long, val ctimeMs: Long?, val fileKey: String?,
+        val status: String, val sha256: String?, val rootAbs: String = "",
     )
 
     override fun scanRoot(rootId: Long, onProgress: (done: Int, total: Int) -> Unit): ScanReport =
@@ -420,19 +585,67 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         // root would otherwise both see an empty index and double-insert.
         scanLock.withLock { scanRootLocked(rootId, onProgress) }
 
+    private fun readExistingLocked(rootId: Long): Map<String, ExistingAsset> =
+        query(
+            """SELECT id, root_id, rel_path, file_name, size_bytes, mtime_ms,
+                      ctime_ms, file_key, status, sha256
+               FROM assets WHERE root_id=?""",
+            listOf(rootId),
+        ) { stmt ->
+            stmt.getText(2) to ExistingAsset(
+                id = stmt.getLong(0), rootId = stmt.getLong(1),
+                relPath = stmt.getText(2), fileName = stmt.getText(3),
+                size = stmt.getLong(4), mtimeMs = stmt.getLong(5),
+                ctimeMs = stmt.longOrNull(6), fileKey = stmt.textOrNull(7),
+                status = stmt.getText(8), sha256 = stmt.textOrNull(9),
+            )
+        }.toMap()
+
+    /** ctime/fileKey when the filesystem exposes them (audit #10). */
+    private fun fileIdentity(path: Path, attrs: BasicFileAttributes): Pair<Long?, String?> {
+        var ctime: Long? = null
+        try {
+            val v = Files.getAttribute(path, "unix:ctime")
+            if (v is java.nio.file.attribute.FileTime) ctime = v.toMillis()
+        } catch (e: Exception) {
+            // Not a unix filesystem (Windows): creationTime is the closest
+            // analogue and still catches replace-in-place.
+            try {
+                ctime = attrs.creationTime().toMillis().takeIf { it > 0 }
+            } catch (e2: Exception) {
+            }
+        }
+        val key = try {
+            attrs.fileKey()?.toString()
+        } catch (e: Exception) {
+            null
+        }
+        return ctime to key
+    }
+
+    /**
+     * Incremental scan. Audit fixes:
+     * #1 the write phase re-reads current rows under the lock and merges
+     *    with INSERT ... ON CONFLICT, so a stale pre-scan snapshot cannot
+     *    resurrect trashed/deleted rows or duplicate a rel_path;
+     * #3/#17 files that moved (within this root, from another root, or
+     *    back into a root) are matched to their missing row by sha256,
+     *    else size+mtime+fileName, and the old row (tags/rating/…) is
+     *    reused instead of creating a blank one;
+     * #5 an empty enumeration over a previously populated root is
+     *    treated as an offline/empty mount: nothing is marked missing;
+     * #6 subtrees that failed to enumerate are excluded from
+     *    missing-marking;
+     * #10 unchanged detection also compares ctime/fileKey when known.
+     */
     private fun scanRootLocked(rootId: Long, onProgress: (done: Int, total: Int) -> Unit): ScanReport {
         val rootPath: Path
-        val existing: Map<String, ExistingAsset>
+        val snapshot: Map<String, ExistingAsset>
         lock.withLock {
             val abs = queryOne("SELECT abs_path FROM roots WHERE id=?", listOf(rootId)) { it.getText(0) }
                 ?: return ScanReport()
             rootPath = Path.of(abs)
-            existing = query(
-                "SELECT id, rel_path, size_bytes, mtime_ms, status FROM assets WHERE root_id=?",
-                listOf(rootId),
-            ) { stmt ->
-                stmt.getText(1) to ExistingAsset(stmt.getLong(0), stmt.getLong(2), stmt.getLong(3), stmt.getText(4))
-            }.toMap()
+            snapshot = readExistingLocked(rootId)
         }
         if (!Files.isDirectory(rootPath)) {
             // Offline root: never mark its assets missing (spec 8.3).
@@ -440,12 +653,15 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 exec("UPDATE roots SET status='offline' WHERE id=?", rootId)
                 bump()
             }
-            return ScanReport(total = existing.values.count { it.status == "active" })
+            return ScanReport(total = snapshot.values.count { it.status == "active" })
         }
 
-        // Enumerate without following symbolic links.
+        // Enumerate without following symbolic links. Enumeration
+        // failures remember their subtree prefix (#6).
         val found = ArrayList<FoundFile>()
+        val failedPrefixes = ArrayList<String>()
         var skipped = 0
+        var rootEnumerationFailed = false
         Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 return if (dir != rootPath && Files.isSymbolicLink(dir)) {
@@ -468,10 +684,12 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     return FileVisitResult.CONTINUE
                 }
                 val rel = rootPath.relativize(file).toString().replace('\\', '/')
+                val (ctime, fileKey) = fileIdentity(file, attrs)
                 found.add(
                     FoundFile(
                         relPath = rel, path = file, size = attrs.size(),
                         mtimeMs = attrs.lastModifiedTime().toMillis(),
+                        ctimeMs = ctime, fileKey = fileKey,
                         fileName = fileName, ext = ext, mediaType = mediaType,
                     ),
                 )
@@ -480,17 +698,101 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
             override fun visitFileFailed(file: Path, exc: java.io.IOException): FileVisitResult {
                 skipped++
+                // The failed path may be a directory whose whole subtree
+                // is unknown; protect everything under it from missing.
+                try {
+                    val rel = rootPath.relativize(file).toString().replace('\\', '/')
+                    if (rel.isEmpty() || rel == ".") {
+                        rootEnumerationFailed = true
+                    } else {
+                        failedPrefixes.add(rel)
+                    }
+                } catch (e: Exception) {
+                    rootEnumerationFailed = true
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): FileVisitResult {
+                if (exc != null) {
+                    try {
+                        val rel = rootPath.relativize(dir).toString().replace('\\', '/')
+                        if (rel.isEmpty() || rel == ".") rootEnumerationFailed = true
+                        else failedPrefixes.add(rel)
+                    } catch (e: Exception) {
+                        rootEnumerationFailed = true
+                    }
+                }
                 return FileVisitResult.CONTINUE
             }
         })
 
+        fun isUnchanged(prev: ExistingAsset, file: FoundFile): Boolean {
+            if (prev.status != "active" || prev.size != file.size ||
+                prev.mtimeMs != file.mtimeMs
+            ) {
+                return false
+            }
+            // #10: same size+mtime but a different inode / ctime means the
+            // file was replaced in place (mtime restored) — re-probe.
+            if (prev.fileKey != null && file.fileKey != null &&
+                prev.fileKey != file.fileKey
+            ) {
+                return false
+            }
+            if (prev.ctimeMs != null && file.ctimeMs != null &&
+                prev.ctimeMs != file.ctimeMs
+            ) {
+                return false
+            }
+            return true
+        }
+
+        // Files with no row at their path in the snapshot are move
+        // candidates (#3): hash them (outside the lock) so the write
+        // phase can match by sha256; size+mtime+name is the fallback.
+        val newFiles = found.filter { it.relPath !in snapshot }
+        val candidateHashes = HashMap<String, String>()
+        if (newFiles.isNotEmpty()) {
+            val foundRelSet = found.map { it.relPath }.toSet()
+            val disappearedHere = snapshot.values.any {
+                it.status == "active" && it.relPath !in foundRelSet
+            }
+            val hasCandidate = disappearedHere || lock.withLock {
+                val missingCount = queryOne(
+                    "SELECT COUNT(*) FROM assets WHERE status='missing'",
+                ) { it.getInt(0) } ?: 0
+                if (missingCount > 0) {
+                    true
+                } else {
+                    // Active row in another root with the same file name
+                    // (cross-root move scanned destination-first, #17).
+                    val names = newFiles.map { it.fileName }.distinct()
+                    var foundMatch = false
+                    for (chunk in names.chunked(400)) {
+                        val placeholders = chunk.joinToString(",") { "?" }
+                        val count = queryOne(
+                            "SELECT COUNT(*) FROM assets WHERE status='active' " +
+                                "AND root_id<>? AND file_name IN ($placeholders)",
+                            listOf(rootId) + chunk,
+                        ) { it.getInt(0) } ?: 0
+                        if (count > 0) { foundMatch = true; break }
+                    }
+                    foundMatch
+                }
+            }
+            if (hasCandidate) {
+                for (file in newFiles) {
+                    Hashing.sha256File(file.path)?.let { candidateHashes[file.relPath] = it }
+                }
+            }
+        }
+
         // Probe metadata only for new/changed files (outside the DB lock).
         val probes = HashMap<String, ProbeResult>()
         found.forEachIndexed { index, file ->
-            val prev = existing[file.relPath]
-            val unchanged = prev != null && prev.size == file.size &&
-                prev.mtimeMs == file.mtimeMs && prev.status == "active"
-            if (!unchanged) {
+            val prev = snapshot[file.relPath]
+            if (prev == null || !isUnchanged(prev, file)) {
                 probes[file.relPath] = MediaProbe.probe(file.path, file.mediaType, file.ext)
             }
             onProgress(index + 1, found.size)
@@ -499,64 +801,299 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         var added = 0
         var updated = 0
         var missing = 0
+        var relinked = 0
+        val staleThumbIds = ArrayList<Long>()
         val now = System.currentTimeMillis()
         lock.withLock {
+            // #1: re-read under the lock; the snapshot may be stale
+            // (trash/move/rename/removeRoot raced the enumeration).
+            val rootStillThere = queryOne(
+                "SELECT COUNT(*) FROM roots WHERE id=?", listOf(rootId),
+            ) { it.getInt(0) } ?: 0
+            if (rootStillThere == 0) return ScanReport(skipped = skipped, total = found.size)
+            val current = readExistingLocked(rootId).toMutableMap()
+            // Move-source candidates (#3/#17): missing rows anywhere,
+            // plus active rows whose file has disappeared — in this
+            // root (rel_path not enumerated) or, for same-named files,
+            // in another root (verified by stat in claimMissing).
+            // Consumed as they are relinked.
+            val newNames = found.filter { it.relPath !in current }
+                .map { it.fileName }.distinct()
+            val candidateSql = StringBuilder(
+                """SELECT a.id, a.root_id, a.rel_path, a.file_name, a.size_bytes,
+                          a.mtime_ms, a.ctime_ms, a.file_key, a.status, a.sha256,
+                          r.abs_path
+                   FROM assets a JOIN roots r ON r.id=a.root_id
+                   WHERE a.status='missing'
+                      OR (a.root_id=? AND a.status='active')""",
+            )
+            val candidateArgs = ArrayList<Any?>(listOf(rootId))
+            if (newNames.isNotEmpty()) {
+                for (chunk in newNames.chunked(400)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    candidateSql.append(
+                        " OR (a.status='active' AND a.root_id<>? " +
+                            "AND a.file_name IN ($placeholders))",
+                    )
+                    candidateArgs.add(rootId)
+                    candidateArgs.addAll(chunk)
+                }
+            }
+            val missingRows = query(candidateSql.toString(), candidateArgs) { stmt ->
+                ExistingAsset(
+                    id = stmt.getLong(0), rootId = stmt.getLong(1),
+                    relPath = stmt.getText(2), fileName = stmt.getText(3),
+                    size = stmt.getLong(4), mtimeMs = stmt.getLong(5),
+                    ctimeMs = stmt.longOrNull(6), fileKey = stmt.textOrNull(7),
+                    status = stmt.getText(8), sha256 = stmt.textOrNull(9),
+                    rootAbs = stmt.getText(10),
+                )
+            }.toMutableList()
+
+            val allFoundRels = found.map { it.relPath }.toSet()
+            val oldFileExistsCache = HashMap<Long, Boolean>()
+            fun claimMissing(file: FoundFile): ExistingAsset? {
+                // Eligible move sources: missing rows; active rows in
+                // this root whose path was not enumerated (moved within
+                // the root); active rows in other roots whose old file
+                // is actually gone (cross-root move). A row whose old
+                // path is occupied again belongs to that path's update.
+                val eligible = missingRows.filter { row ->
+                    when {
+                        row.status == "missing" ->
+                            !(row.rootId == rootId && row.relPath in allFoundRels)
+                        row.rootId == rootId -> row.relPath !in allFoundRels
+                        else -> !oldFileExistsCache.getOrPut(row.id) {
+                            try {
+                                Files.exists(Path.of(row.rootAbs).resolve(row.relPath))
+                            } catch (e: Exception) {
+                                true
+                            }
+                        }
+                    }
+                }
+                val hash = candidateHashes[file.relPath]
+                var match: ExistingAsset? = null
+                if (hash != null) {
+                    // Exact content match; prefer same size+name on ties.
+                    match = eligible
+                        .filter { it.sha256 != null && it.sha256 == hash }
+                        .minByOrNull {
+                            (if (it.fileName == file.fileName) 0 else 2) +
+                                (if (it.size == file.size) 0 else 1)
+                        }
+                }
+                if (match == null) {
+                    // Fallback identity: size + mtime + file name, unique
+                    // match only (ambiguous twins stay unlinked).
+                    val byIdentity = eligible.filter {
+                        it.size == file.size && it.mtimeMs == file.mtimeMs &&
+                            it.fileName == file.fileName
+                    }
+                    if (byIdentity.size == 1) match = byIdentity[0]
+                }
+                if (match != null) missingRows.remove(match)
+                return match
+            }
+
+            // #5: empty mount point / wiped enumeration over a populated
+            // root must not mass-mark missing. (A genuinely emptied root
+            // keeps stale actives until files reappear or the root is
+            // removed — far safer than losing the whole index state.)
+            val previouslyActive = current.values.count { it.status == "active" }
+            val emptyMountSuspected = found.isEmpty() && previouslyActive > 0
+            val suppressMissing = emptyMountSuspected || rootEnumerationFailed
+
             tx {
                 val foundRels = HashSet<String>()
                 for (file in found) {
                     foundRels.add(file.relPath)
-                    val prev = existing[file.relPath]
+                    val prev = current[file.relPath]
                     val probe = probes[file.relPath]
                     when {
                         prev == null -> {
-                            val id = insert(
-                                """INSERT INTO assets(library_id, root_id, rel_path, file_name, ext,
-                                     media_type, size_bytes, mtime_ms, width, height, duration_ms,
+                            var handled = false
+                            val relink = claimMissing(file)
+                            if (relink != null) {
+                                // #3: reuse the old row at its new home,
+                                // keeping tags/rating/favorite/color/meta.
+                                // If another row already sits at the target
+                                // (checked via current) we never get here.
+                                exec(
+                                    """UPDATE assets SET root_id=?, rel_path=?, file_name=?,
+                                         ext=?, media_type=?, size_bytes=?, mtime_ms=?,
+                                         ctime_ms=?, file_key=?,
+                                         width=COALESCE(?, width),
+                                         height=COALESCE(?, height),
+                                         duration_ms=COALESCE(?, duration_ms),
+                                         sha256=COALESCE(?, sha256),
+                                         status='active', updated_at=?, last_seen_at=?
+                                       WHERE id=? AND status IN ('missing','active')""",
+                                    rootId, file.relPath, file.fileName, file.ext,
+                                    file.mediaType, file.size, file.mtimeMs,
+                                    file.ctimeMs, file.fileKey,
+                                    probe?.width, probe?.height, probe?.durationMs,
+                                    candidateHashes[file.relPath], now, now, relink.id,
+                                )
+                                val moved = queryOne(
+                                    """SELECT COUNT(*) FROM assets
+                                       WHERE id=? AND root_id=? AND rel_path=?""",
+                                    listOf(relink.id, rootId, file.relPath),
+                                ) { it.getInt(0) } ?: 0
+                                if (moved > 0) {
+                                    if (probe != null) upsertMeta(relink.id, probe)
+                                    refreshFts(relink.id)
+                                    if (relink.rootId == rootId &&
+                                        current[relink.relPath]?.id == relink.id
+                                    ) {
+                                        current.remove(relink.relPath)
+                                    }
+                                    current[file.relPath] = relink.copy(
+                                        rootId = rootId, relPath = file.relPath,
+                                        status = "active",
+                                    )
+                                    relinked++
+                                    handled = true
+                                }
+                                // Lost a race: fall through to insert.
+                            }
+                            if (!handled) {
+                            // #1: ON CONFLICT merge — if a row appeared at
+                            // this path since the snapshot (concurrent
+                            // move-in), update it instead of duplicating
+                            // or violating the unique key.
+                            exec(
+                                """INSERT INTO assets(library_id, root_id, rel_path, file_name,
+                                     ext, media_type, size_bytes, mtime_ms, ctime_ms, file_key,
+                                     width, height, duration_ms, sha256,
                                      status, added_at, updated_at, last_seen_at)
-                                   VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)""",
+                                   VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                                   ON CONFLICT(root_id, rel_path) DO UPDATE SET
+                                     file_name=excluded.file_name, ext=excluded.ext,
+                                     media_type=excluded.media_type,
+                                     size_bytes=excluded.size_bytes,
+                                     mtime_ms=excluded.mtime_ms,
+                                     ctime_ms=excluded.ctime_ms,
+                                     file_key=excluded.file_key,
+                                     width=excluded.width, height=excluded.height,
+                                     duration_ms=excluded.duration_ms,
+                                     status=CASE WHEN assets.status='trashed'
+                                                 THEN assets.status ELSE 'active' END,
+                                     updated_at=excluded.updated_at,
+                                     last_seen_at=excluded.last_seen_at""",
                                 rootId, file.relPath, file.fileName, file.ext, file.mediaType,
-                                file.size, file.mtimeMs, probe?.width, probe?.height,
-                                probe?.durationMs, now, now, now,
+                                file.size, file.mtimeMs, file.ctimeMs, file.fileKey,
+                                probe?.width, probe?.height, probe?.durationMs,
+                                candidateHashes[file.relPath], now, now, now,
                             )
-                            upsertMeta(id, probe)
-                            refreshFts(id)
+                            val id = queryOne(
+                                "SELECT id FROM assets WHERE root_id=? AND rel_path=?",
+                                listOf(rootId, file.relPath),
+                            ) { it.getLong(0) }
+                            if (id != null) {
+                                upsertMeta(id, probe)
+                                refreshFts(id)
+                                current[file.relPath] = ExistingAsset(
+                                    id, rootId, file.relPath, file.fileName, file.size,
+                                    file.mtimeMs, file.ctimeMs, file.fileKey,
+                                    "active", candidateHashes[file.relPath],
+                                )
+                            }
                             added++
+                            }
                         }
-                        probe != null -> {
-                            // Changed (or reappeared): hashes/thumbnails invalidated.
+                        prev.status == "trashed" -> {
+                            // #1: a trashed row whose file reappeared on
+                            // disk (e.g. restored externally) is NOT
+                            // resurrected by a stale scan; only an explicit
+                            // undo / re-add reactivates it. If the file is
+                            // genuinely back, treat as reappeared content
+                            // only when it differs from the trashed record.
+                            if (!isUnchanged(prev.copy(status = "active"), file)) {
+                                exec(
+                                    """UPDATE assets SET file_name=?, ext=?, media_type=?,
+                                         size_bytes=?, mtime_ms=?, ctime_ms=?, file_key=?,
+                                         width=?, height=?, duration_ms=?,
+                                         sha256=NULL, phash=NULL, status='active',
+                                         hash_failures=0, hash_retry_at=NULL,
+                                         updated_at=?, last_seen_at=?
+                                       WHERE id=? AND status='trashed'""",
+                                    file.fileName, file.ext, file.mediaType, file.size,
+                                    file.mtimeMs, file.ctimeMs, file.fileKey,
+                                    probe?.width, probe?.height, probe?.durationMs,
+                                    now, now, prev.id,
+                                )
+                                exec("DELETE FROM thumbnails WHERE asset_id=?", prev.id)
+                                staleThumbIds.add(prev.id)
+                                upsertMeta(prev.id, probe)
+                                refreshFts(prev.id)
+                                updated++
+                            }
+                        }
+                        probe != null || !isUnchanged(prev, file) -> {
+                            // Changed (or reappeared from missing): hashes
+                            // and thumbnails invalidated. Conditional on
+                            // the row still being at this path (#1).
                             exec(
                                 """UPDATE assets SET file_name=?, ext=?, media_type=?,
-                                     size_bytes=?, mtime_ms=?, width=?, height=?, duration_ms=?,
+                                     size_bytes=?, mtime_ms=?, ctime_ms=?, file_key=?,
+                                     width=?, height=?, duration_ms=?,
                                      sha256=NULL, phash=NULL, status='active',
-                                     updated_at=?, last_seen_at=? WHERE id=?""",
-                                file.fileName, file.ext, file.mediaType, file.size, file.mtimeMs,
-                                probe.width, probe.height, probe.durationMs, now, now, prev.id,
+                                     hash_failures=0, hash_retry_at=NULL,
+                                     updated_at=?, last_seen_at=?
+                                   WHERE id=? AND root_id=? AND rel_path=?
+                                     AND status<>'trashed'""",
+                                file.fileName, file.ext, file.mediaType, file.size,
+                                file.mtimeMs, file.ctimeMs, file.fileKey,
+                                probe?.width, probe?.height, probe?.durationMs,
+                                now, now, prev.id, rootId, file.relPath,
                             )
                             exec("DELETE FROM thumbnails WHERE asset_id=?", prev.id)
+                                staleThumbIds.add(prev.id)
                             upsertMeta(prev.id, probe)
                             refreshFts(prev.id)
                             updated++
                         }
                         else -> {
-                            // Unchanged: size+mtime match, skip re-probing.
+                            // Unchanged: backfill identity columns once.
+                            if (prev.ctimeMs == null || prev.fileKey == null) {
+                                exec(
+                                    """UPDATE assets SET ctime_ms=COALESCE(ctime_ms, ?),
+                                         file_key=COALESCE(file_key, ?), last_seen_at=?
+                                       WHERE id=?""",
+                                    file.ctimeMs, file.fileKey, now, prev.id,
+                                )
+                            }
                         }
                     }
                 }
-                for ((rel, prev) in existing) {
-                    if (rel !in foundRels && (prev.status == "active" || prev.status == "offline")) {
-                        exec("UPDATE assets SET status='missing', updated_at=? WHERE id=?", now, prev.id)
-                        missing++
+                if (!suppressMissing) {
+                    for ((rel, prev) in current) {
+                        // #6: unknown subtree — do not mark missing.
+                        val eligible = rel !in foundRels &&
+                            (prev.status == "active" || prev.status == "offline") &&
+                            failedPrefixes.none { rel == it || rel.startsWith("$it/") }
+                        if (eligible) {
+                            exec(
+                                """UPDATE assets SET status='missing', updated_at=?
+                                   WHERE id=? AND root_id=? AND rel_path=?
+                                     AND status IN ('active','offline')""",
+                                now, prev.id, rootId, rel,
+                            )
+                            missing++
+                        }
                     }
                 }
                 exec(
-                    "UPDATE roots SET status='online', last_scan_at=? WHERE id=?",
-                    now, rootId,
+                    "UPDATE roots SET status=?, last_scan_at=? WHERE id=?",
+                    if (emptyMountSuspected) "offline" else "online", now, rootId,
                 )
             }
             bump()
         }
+        if (staleThumbIds.isNotEmpty()) thumbnailer.purgeAssets(staleThumbIds)
         return ScanReport(
-            added = added, updated = updated, missing = missing,
+            added = added, updated = updated + relinked, missing = missing,
             skipped = skipped, total = found.size,
         )
     }
@@ -622,6 +1159,19 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     // Assets & search
     // ------------------------------------------------------------------
 
+    /** Sentinel phash for near-uniform/undecodable images (audit #11). */
+    private val PHASH_NONE = "none"
+
+    private val WINDOWS_RESERVED_NAMES = setOf(
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    )
+
+    /** Known colour labels (audit #21); stored lowercase. */
+    private val COLOR_LABELS =
+        setOf("red", "orange", "yellow", "green", "blue", "purple", "gray")
+
     private val assetColumns =
         "a.id, a.root_id, a.rel_path, r.abs_path, a.file_name, a.ext, a.media_type, " +
             "a.size_bytes, a.mtime_ms, a.width, a.height, a.duration_ms, a.rating, " +
@@ -664,7 +1214,15 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     private fun escapeLike(value: String): String =
         value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    override fun assets(filter: AssetFilter): List<Asset> = lock.withLock {
+    /**
+     * Shared WHERE builder for assets()/assetsTotal(). Audit #21/#22:
+     * mediaType "image" includes gif; tag matching is NOCASE; colour
+     * labels are validated against the known set (unknown = no match
+     * rather than silently matching nothing/everything); search also
+     * matches the root folder's display name and path.
+     * Returns (whereClause, args, usedFts).
+     */
+    private fun assetWhere(filter: AssetFilter): Triple<String, List<Any?>, Boolean> {
         val where = ArrayList<String>()
         val args = ArrayList<Any?>()
         where.add(
@@ -674,33 +1232,49 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 "a.status='active'"
             },
         )
-        if (filter.mediaType != null) {
-            where.add("a.media_type=?"); args.add(filter.mediaType)
+        when (val mt = filter.mediaType?.trim()?.lowercase()) {
+            null, "" -> {}
+            "image" -> where.add("a.media_type IN ('image','gif')")
+            "gif", "video" -> {
+                where.add("a.media_type=?"); args.add(mt)
+            }
+            else -> where.add("1=0") // unknown media type matches nothing
         }
         if (filter.favoriteOnly) where.add("a.favorite=1")
         if (filter.minRating > 0) {
-            where.add("a.rating>=?"); args.add(filter.minRating)
+            where.add("a.rating>=?"); args.add(filter.minRating.coerceAtMost(5))
         }
         if (filter.rootId != null) {
             where.add("a.root_id=?"); args.add(filter.rootId)
         }
-        if (filter.colorLabel != null) {
-            where.add("a.color_label=?"); args.add(filter.colorLabel)
+        val color = filter.colorLabel?.trim()?.lowercase()?.ifEmpty { null }
+        if (color != null) {
+            if (color in COLOR_LABELS) {
+                where.add("a.color_label=?"); args.add(color)
+            } else {
+                where.add("1=0")
+            }
         }
-        if (!filter.tag.isNullOrBlank()) {
-            // Hierarchical tags: selecting "旅行" also matches "旅行/日本".
+        val tag = filter.tag?.trim()
+        if (!tag.isNullOrEmpty()) {
+            // Hierarchical tags: selecting "旅行" also matches "旅行/日本";
+            // NOCASE so "Travel" finds "travel" (#21).
             where.add(
                 """EXISTS(SELECT 1 FROM asset_tags at2 JOIN tags t2 ON t2.id=at2.tag_id
-                          WHERE at2.asset_id=a.id AND (t2.name=? OR t2.name LIKE ? ESCAPE '\'))""",
+                          WHERE at2.asset_id=a.id AND
+                            (t2.name=? COLLATE NOCASE OR t2.name LIKE ? ESCAPE '\'))""",
             )
-            args.add(filter.tag)
-            args.add(escapeLike(filter.tag) + "/%")
+            args.add(tag)
+            args.add(escapeLike(tag) + "/%")
         }
         val queryText = filter.query.trim()
+        var usedFts = false
         if (queryText.isNotEmpty()) {
             val like = "%" + escapeLike(queryText) + "%"
+            // #22: root display name / root path are searchable too.
             val likeClause =
                 "(a.file_name LIKE ? ESCAPE '\\' OR a.rel_path LIKE ? ESCAPE '\\' OR " +
+                    "r.display_name LIKE ? ESCAPE '\\' OR r.abs_path LIKE ? ESCAPE '\\' OR " +
                     "EXISTS(SELECT 1 FROM asset_tags at3 JOIN tags t3 ON t3.id=at3.tag_id " +
                     "WHERE at3.asset_id=a.id AND t3.name LIKE ? ESCAPE '\\'))"
             val ftsMatch = if (ftsAvailable) ftsMatchExpression(queryText) else null
@@ -709,12 +1283,19 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     "(a.id IN (SELECT CAST(asset_id AS INTEGER) FROM assets_fts " +
                         "WHERE assets_fts MATCH ?) OR $likeClause)",
                 )
-                args.add(ftsMatch); args.add(like); args.add(like); args.add(like)
+                args.add(ftsMatch)
+                repeat(5) { args.add(like) }
+                usedFts = true
             } else {
                 where.add(likeClause)
-                args.add(like); args.add(like); args.add(like)
+                repeat(5) { args.add(like) }
             }
         }
+        return Triple(where.joinToString(" AND "), args, usedFts)
+    }
+
+    override fun assets(filter: AssetFilter): List<Asset> = lock.withLock {
+        val (whereClause, args, usedFts) = assetWhere(filter)
         val orderBy = when (filter.sort) {
             "added_asc" -> "a.added_at ASC, a.id ASC"
             "name" -> "a.file_name COLLATE NOCASE ASC, a.id ASC"
@@ -723,27 +1304,52 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             "rating_desc" -> "a.rating DESC, a.added_at DESC"
             else -> "a.added_at DESC, a.id DESC" // added_desc
         }
-        val limit = if (filter.limit <= 0) 30000 else filter.limit
+        // #20: limit <= 0 = unlimited (default); no silent 30k truncation.
         val offset = maxOf(0, filter.offset)
-        val sql = "SELECT $assetColumns $assetFrom WHERE ${where.joinToString(" AND ")} " +
-            "GROUP BY a.id ORDER BY $orderBy LIMIT ? OFFSET ?"
-        val allArgs = args + listOf(limit, offset)
+        val limitClause = if (filter.limit > 0) " LIMIT ? OFFSET ?" else " LIMIT -1 OFFSET ?"
+        val limitArgs: List<Any?> =
+            if (filter.limit > 0) listOf(filter.limit, offset) else listOf(offset)
+        val sql = "SELECT $assetColumns $assetFrom WHERE $whereClause " +
+            "GROUP BY a.id ORDER BY $orderBy$limitClause"
         try {
-            query(sql, allArgs) { mapAsset(it) }
+            query(sql, args + limitArgs) { mapAsset(it) }
         } catch (e: Exception) {
             // FTS MATCH can reject exotic input; retry LIKE-only.
-            if (!ftsAvailable || queryText.isEmpty()) throw e
-            val like = "%" + escapeLike(queryText) + "%"
-            val fallbackWhere = where.dropLast(1) + listOf(
-                "(a.file_name LIKE ? ESCAPE '\\' OR a.rel_path LIKE ? ESCAPE '\\' OR " +
-                    "EXISTS(SELECT 1 FROM asset_tags at3 JOIN tags t3 ON t3.id=at3.tag_id " +
-                    "WHERE at3.asset_id=a.id AND t3.name LIKE ? ESCAPE '\\'))",
-            )
-            val fallbackArgs = args.dropLast(4) + listOf(like, like, like, limit, offset)
+            if (!usedFts) throw e
+            val (fallbackWhere, fallbackArgs, _) =
+                assetWhereWithoutFts(filter)
             val fallbackSql = "SELECT $assetColumns $assetFrom " +
-                "WHERE ${fallbackWhere.joinToString(" AND ")} " +
-                "GROUP BY a.id ORDER BY $orderBy LIMIT ? OFFSET ?"
-            query(fallbackSql, fallbackArgs) { mapAsset(it) }
+                "WHERE $fallbackWhere GROUP BY a.id ORDER BY $orderBy$limitClause"
+            query(fallbackSql, fallbackArgs + limitArgs) { mapAsset(it) }
+        }
+    }
+
+    /** assetWhere with FTS disabled (fallback path). Caller holds lock. */
+    private fun assetWhereWithoutFts(filter: AssetFilter): Triple<String, List<Any?>, Boolean> {
+        val saved = ftsAvailable
+        ftsAvailable = false
+        try {
+            return assetWhere(filter)
+        } finally {
+            ftsAvailable = saved
+        }
+    }
+
+    /** Total matches ignoring limit/offset (audit #20). */
+    override fun assetsTotal(filter: AssetFilter): Int = lock.withLock {
+        val (whereClause, args, usedFts) = assetWhere(filter)
+        val sql = "SELECT COUNT(*) FROM assets a JOIN roots r ON r.id=a.root_id " +
+            "WHERE $whereClause"
+        try {
+            queryOne(sql, args) { it.getInt(0) } ?: 0
+        } catch (e: Exception) {
+            if (!usedFts) throw e
+            val (fallbackWhere, fallbackArgs, _) = assetWhereWithoutFts(filter)
+            queryOne(
+                "SELECT COUNT(*) FROM assets a JOIN roots r ON r.id=a.root_id " +
+                    "WHERE $fallbackWhere",
+                fallbackArgs,
+            ) { it.getInt(0) } ?: 0
         }
     }
 
@@ -833,7 +1439,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     // Organisation (tags / favorite / rating / color), all recorded
     // ------------------------------------------------------------------
 
-    private data class OpItem(val assetId: Long, val before: JsonObject, val after: JsonObject)
+    private data class OpItem(
+        val assetId: Long, val before: JsonObject, val after: JsonObject,
+        val itemStatus: String = "done",
+    )
 
     /** Caller holds lock. Returns the new operation id. */
     private fun recordOperation(
@@ -847,9 +1456,11 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         )
         for (item in items) {
             exec(
-                """INSERT OR REPLACE INTO operation_items(operation_id, asset_id, before_json, after_json)
-                   VALUES(?, ?, ?, ?)""",
+                """INSERT OR REPLACE INTO operation_items(
+                     operation_id, asset_id, before_json, after_json, item_status)
+                   VALUES(?, ?, ?, ?, ?)""",
                 opId, item.assetId, item.before.toString(), item.after.toString(),
+                item.itemStatus,
             )
         }
         return opId
@@ -895,13 +1506,29 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     }
 
     private fun ensureTagLocked(name: String): Long {
+        // Tag identity is case-insensitive (audit #21): "Travel" reuses
+        // the existing "travel" row instead of creating a twin.
+        queryOne(
+            "SELECT id FROM tags WHERE library_id=1 AND name=? COLLATE NOCASE",
+            listOf(name),
+        ) { it.getLong(0) }?.let { return it }
         exec(
             "INSERT OR IGNORE INTO tags(library_id, name, created_at) VALUES(1, ?, ?)",
             name, System.currentTimeMillis(),
         )
-        return queryOne("SELECT id FROM tags WHERE library_id=1 AND name=?", listOf(name)) {
-            it.getLong(0)
-        } ?: -1L
+        return queryOne(
+            "SELECT id FROM tags WHERE library_id=1 AND name=? COLLATE NOCASE",
+            listOf(name),
+        ) { it.getLong(0) } ?: -1L
+    }
+
+    /** Canonical tag name (existing casing wins), trimmed. */
+    private fun canonicalTagNameLocked(name: String): String {
+        val trimmed = name.trim()
+        return queryOne(
+            "SELECT name FROM tags WHERE library_id=1 AND name=? COLLATE NOCASE",
+            listOf(trimmed),
+        ) { it.getText(0) } ?: trimmed
     }
 
     private fun setAssetTagsExactLocked(assetId: Long, target: Collection<String>) {
@@ -909,21 +1536,34 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             """SELECT t.name FROM asset_tags at JOIN tags t ON t.id=at.tag_id
                WHERE at.asset_id=?""",
             listOf(assetId),
-        ) { it.getText(0) }.toSet()
-        val targetSet = target.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        for (name in targetSet - current) {
-            val tagId = ensureTagLocked(name)
-            exec(
-                "INSERT OR IGNORE INTO asset_tags(asset_id, tag_id, created_at) VALUES(?, ?, ?)",
-                assetId, tagId, System.currentTimeMillis(),
+        ) { it.getText(0) }
+        val currentLower = current.map { it.lowercase() }.toSet()
+        // Dedupe target case-insensitively, canonicalising to stored casing.
+        val targetByLower = LinkedHashMap<String, String>()
+        for (raw in target) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            targetByLower.putIfAbsent(
+                trimmed.lowercase(), canonicalTagNameLocked(trimmed),
             )
         }
-        for (name in current - targetSet) {
-            exec(
-                """DELETE FROM asset_tags WHERE asset_id=? AND tag_id IN
-                   (SELECT id FROM tags WHERE library_id=1 AND name=?)""",
-                assetId, name,
-            )
+        for ((lower, name) in targetByLower) {
+            if (lower !in currentLower) {
+                val tagId = ensureTagLocked(name)
+                exec(
+                    "INSERT OR IGNORE INTO asset_tags(asset_id, tag_id, created_at) VALUES(?, ?, ?)",
+                    assetId, tagId, System.currentTimeMillis(),
+                )
+            }
+        }
+        for (name in current) {
+            if (name.lowercase() !in targetByLower) {
+                exec(
+                    """DELETE FROM asset_tags WHERE asset_id=? AND tag_id IN
+                       (SELECT id FROM tags WHERE library_id=1 AND name=? COLLATE NOCASE)""",
+                    assetId, name,
+                )
+            }
         }
         refreshFts(assetId)
     }
@@ -1022,7 +1662,12 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     override fun setColorLabel(assetIds: Collection<Long>, color: String?, actor: String) {
         if (assetIds.isEmpty()) return
-        val normalized = color?.trim()?.ifEmpty { null }
+        // Colour labels are an enum (audit #21): store lowercase, reject
+        // unknown values instead of persisting unfilterable strings.
+        val normalized = color?.trim()?.lowercase()?.ifEmpty { null }
+        require(normalized == null || normalized in COLOR_LABELS) {
+            "unknown color label: $color"
+        }
         lock.withLock {
             val assets = assetsByIdsLocked(assetIds)
             if (assets.isEmpty()) return
@@ -1060,12 +1705,44 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         ) { stmt -> SmartFolder(stmt.getLong(0), stmt.getText(1), stmt.getText(2)) }
     }
 
+    /**
+     * Rule JSON format: defaults are encoded explicitly so a saved /
+     * exported rule is complete on its own (e.g. a clamped
+     * minRating=0 must appear as "minRating":0, not vanish because it
+     * equals the serializer default) and any consumer can read every
+     * field without knowing SmartRule's defaults.
+     */
+    private val ruleJsonFormat = Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+
+    /**
+     * Normalises/validates a smart rule (audit #21): trims text, clamps
+     * rating, lowercases + validates mediaType/colorLabel. Unknown enum
+     * values are dropped to null rather than saved as dead rules.
+     */
+    private fun normalizeRule(rule: SmartRule): SmartRule = SmartRule(
+        query = rule.query.trim(),
+        mediaType = rule.mediaType?.trim()?.lowercase()
+            ?.takeIf { it in setOf("image", "video", "gif") },
+        favoriteOnly = rule.favoriteOnly,
+        minRating = rule.minRating.coerceIn(0, 5),
+        tag = rule.tag?.trim()?.ifEmpty { null },
+        colorLabel = rule.colorLabel?.trim()?.lowercase()
+            ?.takeIf { it in COLOR_LABELS },
+    )
+
     /** Saves by name: an existing folder with the same name is updated. */
     override fun saveSmartFolder(name: String, rule: SmartRule): SmartFolder = lock.withLock {
-        val ruleJson = Json.encodeToString(SmartRule.serializer(), rule)
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "smart folder name must not be blank" }
+        val ruleJson = ruleJsonFormat.encodeToString(
+            SmartRule.serializer(), normalizeRule(rule),
+        )
         val now = System.currentTimeMillis()
         val existingId = queryOne(
-            "SELECT id FROM smart_folders WHERE library_id=1 AND name=?", listOf(name),
+            "SELECT id FROM smart_folders WHERE library_id=1 AND name=?", listOf(cleanName),
         ) { it.getLong(0) }
         val id = if (existingId != null) {
             exec("UPDATE smart_folders SET rule_json=?, updated_at=? WHERE id=?", ruleJson, now, existingId)
@@ -1074,11 +1751,11 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             insert(
                 """INSERT INTO smart_folders(library_id, name, rule_json, created_at, updated_at)
                    VALUES(1, ?, ?, ?, ?)""",
-                name, ruleJson, now, now,
+                cleanName, ruleJson, now, now,
             )
         }
         bump()
-        SmartFolder(id, name, ruleJson)
+        SmartFolder(id, cleanName, ruleJson)
     }
 
     override fun deleteSmartFolder(id: Long) {
@@ -1097,11 +1774,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         } catch (e: Exception) {
             return emptyList()
         }
+        val normalized = normalizeRule(rule)
         return assets(
             AssetFilter(
-                query = rule.query, mediaType = rule.mediaType,
-                favoriteOnly = rule.favoriteOnly, minRating = rule.minRating,
-                tag = rule.tag, colorLabel = rule.colorLabel,
+                query = normalized.query, mediaType = normalized.mediaType,
+                favoriteOnly = normalized.favoriteOnly,
+                minRating = normalized.minRating,
+                tag = normalized.tag, colorLabel = normalized.colorLabel,
+                limit = 0, // smart folders never truncate (#20)
             ),
         )
     }
@@ -1120,169 +1800,256 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         put("status", asset.status)
     }
 
-    override fun trashAssets(assetIds: Collection<Long>, actor: String): OperationRecord =
+    /** exec + affected-row count (SQLite changes()). Caller holds lock. */
+    private fun execCount(sql: String, vararg args: Any?): Int {
+        exec(sql, *args)
+        return queryOne("SELECT changes()") { it.getInt(0) } ?: 0
+    }
+
+    /**
+     * Operation journal helpers (audit #2): the operation row and its
+     * items are persisted as 'pending' BEFORE any file is touched, each
+     * item is then updated to done/skipped/failed as its file operation
+     * completes, and the operation is finalised last. File IO happens
+     * outside the DB lock/transaction, so a crash or a slow batch trash
+     * never leaves the DB claiming work that did not happen, and other
+     * operations are not blocked behind file IO.
+     */
+    private fun beginOperation(
+        kind: String, actor: String, summary: String, items: List<OpItem>,
+    ): Long = lock.withLock {
+        tx {
+            recordOperation(
+                kind, actor, summary,
+                items.map { it.copy(itemStatus = "pending") },
+                status = "pending",
+            )
+        }
+    }
+
+    private fun updateOperationItem(opId: Long, item: OpItem, itemStatus: String) {
         lock.withLock {
-            val assets = assetsByIdsLocked(assetIds)
-            val items = ArrayList<OpItem>()
-            var trashed = 0
-            var skipped = 0
-            tx {
-                for (asset in assets) {
-                    val before = fileStateJson(asset)
-                    val source = Path.of(asset.absolutePath)
-                    val result = if (asset.status == "active" && Files.exists(source)) {
-                        Trash.trashFile(source, dataDir)
-                    } else {
-                        null
-                    }
-                    if (result != null) {
-                        exec(
-                            "UPDATE assets SET status='trashed', updated_at=? WHERE id=?",
+            exec(
+                """UPDATE operation_items SET before_json=?, after_json=?, item_status=?
+                   WHERE operation_id=? AND asset_id=?""",
+                item.before.toString(), item.after.toString(), itemStatus,
+                opId, item.assetId,
+            )
+        }
+    }
+
+    private fun finishOperation(opId: Long, status: String, summary: String) {
+        lock.withLock {
+            exec(
+                "UPDATE operations SET status=?, summary=? WHERE id=?",
+                status, summary, opId,
+            )
+            bump()
+        }
+    }
+
+    private fun operationRecord(opId: Long): OperationRecord =
+        lock.withLock { operationByIdLocked(opId)!! }
+
+    private fun currentAsset(assetId: Long): Asset? =
+        lock.withLock { assetsByIdsLocked(listOf(assetId)).firstOrNull() }
+
+    override fun trashAssets(assetIds: Collection<Long>, actor: String): OperationRecord {
+        val assets = lock.withLock { assetsByIdsLocked(assetIds) }
+        val planned = assets.map { asset ->
+            OpItem(
+                asset.id, fileStateJson(asset),
+                buildJsonObject {
+                    put("path", asset.absolutePath)
+                    put("status", "trashed")
+                },
+            )
+        }
+        val opId = beginOperation(
+            "trash", actor, "将 ${assets.size} 个素材移入回收站（进行中）", planned,
+        )
+        var trashed = 0
+        var skipped = 0
+        for (asset in assets) {
+            val current = currentAsset(asset.id)
+            val before = current?.let { fileStateJson(it) } ?: fileStateJson(asset)
+            var itemStatus = "skipped"
+            var after = buildJsonObject {
+                put("path", current?.absolutePath ?: asset.absolutePath)
+                put("status", current?.status ?: asset.status)
+                put("skipped", true)
+            }
+            if (current != null && current.status == "active") {
+                val source = Path.of(current.absolutePath)
+                // File IO outside the lock (#2).
+                val result = if (Files.exists(source)) {
+                    try { Trash.trashFile(source, dataDir) } catch (e: Exception) { null }
+                } else {
+                    null
+                }
+                if (result != null) {
+                    val updated = lock.withLock {
+                        execCount(
+                            """UPDATE assets SET status='trashed', updated_at=?
+                               WHERE id=? AND status='active'""",
                             System.currentTimeMillis(), asset.id,
                         )
-                        items.add(
-                            OpItem(
-                                asset.id, before,
-                                buildJsonObject {
-                                    put("path", asset.absolutePath)
-                                    put("status", "trashed")
-                                    put("trashPath", result.trashedPath)
-                                    put("trashInfoPath", result.infoPath)
-                                    put("mechanism", result.mechanism)
-                                },
-                            ),
-                        )
+                    }
+                    if (updated > 0) {
+                        itemStatus = "done"
+                        after = buildJsonObject {
+                            put("path", current.absolutePath)
+                            put("status", "trashed")
+                            put("trashPath", result.trashedPath)
+                            put("trashInfoPath", result.infoPath)
+                            put("mechanism", result.mechanism)
+                        }
                         trashed++
                     } else {
-                        items.add(
-                            OpItem(
-                                asset.id, before,
-                                buildJsonObject {
-                                    put("path", asset.absolutePath)
-                                    put("status", asset.status)
-                                    put("skipped", true)
-                                },
-                            ),
-                        )
-                        skipped++
+                        // Row changed under us: put the file back.
+                        try { Trash.restoreFile(source, result) } catch (e: Exception) {}
+                        itemStatus = "failed"
                     }
                 }
             }
-            val status = when {
-                assets.isEmpty() || trashed == assets.size -> "done"
-                trashed == 0 -> "failed"
-                else -> "partial"
-            }
-            val summary = "将 $trashed 个素材移入回收站" +
-                if (skipped > 0) "（跳过 $skipped 个）" else ""
-            val opId = recordOperation("trash", actor, summary, items, status)
-            assets.forEach { _events.tryEmit(LibraryEvent.AssetDeleted(it.id)) }
-            bump()
-            operationByIdLocked(opId)!!
+            if (itemStatus != "done") skipped++
+            updateOperationItem(opId, OpItem(asset.id, before, after), itemStatus)
+            _events.tryEmit(LibraryEvent.AssetDeleted(asset.id))
         }
+        val status = when {
+            assets.isEmpty() || trashed == assets.size -> "done"
+            trashed == 0 -> "failed"
+            else -> "partial"
+        }
+        val summary = "将 $trashed 个素材移入回收站" +
+            if (skipped > 0) "（跳过 $skipped 个）" else ""
+        finishOperation(opId, status, summary)
+        return operationRecord(opId)
+    }
 
     override fun moveAssets(
         assetIds: Collection<Long>, targetDir: Path, actor: String,
-    ): OperationRecord = lock.withLock {
+    ): OperationRecord {
         val target = targetDir.toAbsolutePath().normalize()
         try {
             Files.createDirectories(target)
         } catch (e: Exception) {
             // Per-item checks below will report the failures.
         }
-        val assets = assetsByIdsLocked(assetIds)
-        val allRoots = rootsLocked().map { it.id to Path.of(it.absPath).toAbsolutePath().normalize() }
-        // Longest matching root wins when roots nest.
+        val assets = lock.withLock { assetsByIdsLocked(assetIds) }
+        val allRoots = lock.withLock {
+            rootsLocked().map { it.id to Path.of(it.absPath).toAbsolutePath().normalize() }
+        }
+        // Longest matching root wins (roots no longer nest, but legacy
+        // libraries may still contain nested roots).
         val targetRoot = allRoots
             .filter { target.startsWith(it.second) }
             .maxByOrNull { it.second.nameCount }
-        val items = ArrayList<OpItem>()
+        val planned = assets.map { asset ->
+            OpItem(
+                asset.id, fileStateJson(asset),
+                buildJsonObject {
+                    put("path", target.resolve(asset.fileName).toString())
+                    put("status", "active")
+                },
+            )
+        }
+        val opId = beginOperation(
+            "move", actor, "移动 ${assets.size} 个素材到 $target（进行中）", planned,
+        )
         var moved = 0
         var skipped = 0
         var leftIndex = 0
-        tx {
-            for (asset in assets) {
-                val before = fileStateJson(asset)
-                val source = Path.of(asset.absolutePath)
-                val dest = target.resolve(asset.fileName)
+        for (asset in assets) {
+            val current = currentAsset(asset.id)
+            val before = current?.let { fileStateJson(it) } ?: fileStateJson(asset)
+            var itemStatus = "skipped"
+            var after = buildJsonObject {
+                put("path", current?.absolutePath ?: asset.absolutePath)
+                put("status", current?.status ?: asset.status)
+                put("skipped", true)
+            }
+            if (current != null && current.status == "active") {
+                val source = Path.of(current.absolutePath)
+                val dest = target.resolve(current.fileName)
                 val newRel = targetRoot?.let {
                     it.second.relativize(dest).toString().replace('\\', '/')
                 }
                 val dbConflict = if (targetRoot != null && newRel != null) {
-                    queryOne(
-                        "SELECT COUNT(*) FROM assets WHERE root_id=? AND rel_path=? AND id<>?",
-                        listOf(targetRoot.first, newRel, asset.id),
-                    ) { it.getInt(0) }?.let { it > 0 } ?: false
+                    lock.withLock {
+                        queryOne(
+                            """SELECT COUNT(*) FROM assets
+                               WHERE root_id=? AND rel_path=? COLLATE NOCASE AND id<>?""",
+                            listOf(targetRoot.first, newRel, asset.id),
+                        ) { it.getInt(0) }?.let { it > 0 } ?: false
+                    }
                 } else {
                     false
                 }
-                val canMove = asset.status == "active" && Files.exists(source) &&
-                    !Files.exists(dest) && dest != source && !dbConflict
+                val canMove = Files.exists(source) && !Files.exists(dest) &&
+                    dest != source && !dbConflict
                 var done = false
                 if (canMove) {
                     try {
-                        Trash.moveFile(source, dest)
+                        Trash.moveFile(source, dest) // outside the lock (#2)
                         done = true
                     } catch (e: Exception) {
                         done = false
                     }
                 }
                 if (done) {
-                    if (targetRoot != null && newRel != null) {
-                        exec(
-                            """UPDATE assets SET root_id=?, rel_path=?, status='active',
-                                 updated_at=? WHERE id=?""",
-                            targetRoot.first, newRel, System.currentTimeMillis(), asset.id,
-                        )
-                        refreshFts(asset.id)
-                        items.add(
-                            OpItem(
-                                asset.id, before,
-                                buildJsonObject {
-                                    put("path", dest.toString())
-                                    put("rootId", targetRoot.first)
-                                    put("relPath", newRel)
-                                    put("fileName", asset.fileName)
-                                    put("status", "active")
-                                },
-                            ),
-                        )
-                    } else {
-                        // Moved outside every root: file leaves the index.
-                        exec(
-                            "UPDATE assets SET status='missing', updated_at=? WHERE id=?",
-                            System.currentTimeMillis(), asset.id,
-                        )
-                        items.add(
-                            OpItem(
-                                asset.id, before,
-                                buildJsonObject {
-                                    put("path", dest.toString())
-                                    put("rootId", asset.rootId)
-                                    put("relPath", asset.relPath)
-                                    put("fileName", asset.fileName)
-                                    put("status", "missing")
-                                    put("leftIndex", true)
-                                },
-                            ),
-                        )
-                        leftIndex++
+                    val updated = lock.withLock {
+                        val n = if (targetRoot != null && newRel != null) {
+                            execCount(
+                                """UPDATE assets SET root_id=?, rel_path=?, status='active',
+                                     updated_at=? WHERE id=? AND root_id=? AND rel_path=?
+                                     AND status='active'""",
+                                targetRoot.first, newRel, System.currentTimeMillis(),
+                                asset.id, current.rootId, current.relPath,
+                            )
+                        } else {
+                            execCount(
+                                """UPDATE assets SET status='missing', updated_at=?
+                                   WHERE id=? AND root_id=? AND rel_path=?
+                                     AND status='active'""",
+                                System.currentTimeMillis(), asset.id,
+                                current.rootId, current.relPath,
+                            )
+                        }
+                        if (n > 0 && targetRoot != null) refreshFts(asset.id)
+                        n
                     }
-                    moved++
-                } else {
-                    items.add(
-                        OpItem(
-                            asset.id, before,
+                    if (updated > 0) {
+                        itemStatus = "done"
+                        moved++
+                        after = if (targetRoot != null && newRel != null) {
                             buildJsonObject {
-                                put("path", asset.absolutePath)
-                                put("status", asset.status)
-                                put("skipped", true)
-                            },
-                        ),
-                    )
-                    skipped++
+                                put("path", dest.toString())
+                                put("rootId", targetRoot.first)
+                                put("relPath", newRel)
+                                put("fileName", current.fileName)
+                                put("status", "active")
+                            }
+                        } else {
+                            leftIndex++
+                            buildJsonObject {
+                                put("path", dest.toString())
+                                put("rootId", current.rootId)
+                                put("relPath", current.relPath)
+                                put("fileName", current.fileName)
+                                put("status", "missing")
+                                put("leftIndex", true)
+                            }
+                        }
+                    } else {
+                        // DB row moved under us: move the file back.
+                        try { Trash.moveFile(dest, source) } catch (e: Exception) {}
+                        itemStatus = "failed"
+                    }
                 }
             }
+            if (itemStatus != "done") skipped++
+            updateOperationItem(opId, OpItem(asset.id, before, after), itemStatus)
         }
         val status = when {
             assets.isEmpty() || moved == assets.size -> "done"
@@ -1294,94 +2061,158 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             if (leftIndex > 0) append("（$leftIndex 个移出根目录，脱离索引）")
             if (skipped > 0) append("（跳过 $skipped 个：重名或源不存在）")
         }
-        val opId = recordOperation("move", actor, summary, items, status)
-        bump()
-        operationByIdLocked(opId)!!
+        finishOperation(opId, status, summary)
+        return operationRecord(opId)
     }
 
-    override fun renameAssets(newNames: Map<Long, String>, actor: String): OperationRecord =
-        lock.withLock {
-            val assets = assetsByIdsLocked(newNames.keys)
-            val items = ArrayList<OpItem>()
-            var renamed = 0
-            var skipped = 0
-            tx {
-                for (asset in assets) {
-                    val before = fileStateJson(asset)
-                    val newName = newNames[asset.id]?.trim().orEmpty()
-                    val source = Path.of(asset.absolutePath)
-                    val validName = newName.isNotEmpty() &&
-                        !newName.contains('/') && !newName.contains('\\') &&
-                        newName != "." && newName != ".."
-                    val dest = if (validName) source.resolveSibling(newName) else source
-                    val newExt = MediaTypes.extensionOf(newName)
-                    val parentRel = asset.relPath.substringBeforeLast('/', "")
-                    val newRel = if (parentRel.isEmpty()) newName else "$parentRel/$newName"
-                    val dbConflict = queryOne(
-                        "SELECT COUNT(*) FROM assets WHERE root_id=? AND rel_path=? AND id<>?",
-                        listOf(asset.rootId, newRel, asset.id),
+    /**
+     * Rename validation (audit #16): extension must not change (renaming
+     * a.jpg to a.png/a.txt would desync media type and break decoders),
+     * no trailing dot/space (Windows strips them silently), no reserved
+     * device names, no path separators or illegal characters.
+     * Returns an error message, or null when valid.
+     */
+    private fun renameError(asset: Asset, rawName: String): String? {
+        if (rawName.isEmpty()) return "名称为空"
+        if (rawName != rawName.trim()) return "名称首尾不能有空格"
+        if (rawName.endsWith(".") || rawName.endsWith(" ")) {
+            return "名称不能以点或空格结尾"
+        }
+        if (rawName == "." || rawName == "..") return "名称无效"
+        if (rawName.any { it in "/\\<>:\"|?*" || it.code < 0x20 }) {
+            return "名称含非法字符"
+        }
+        if (rawName.toByteArray(Charsets.UTF_8).size > 255) return "名称过长"
+        val stem = rawName.substringBeforeLast('.', rawName)
+        if (stem.isEmpty() || stem.endsWith(".") || stem.endsWith(" ")) {
+            return "名称无效"
+        }
+        if (stem.uppercase() in WINDOWS_RESERVED_NAMES) return "名称为系统保留名"
+        val newExt = MediaTypes.extensionOf(rawName)
+        if (!newExt.equals(asset.ext, ignoreCase = true)) {
+            return "不能修改扩展名（.${asset.ext}）"
+        }
+        return null
+    }
+
+    override fun renameAssets(newNames: Map<Long, String>, actor: String): OperationRecord {
+        val assets = lock.withLock { assetsByIdsLocked(newNames.keys) }
+        val planned = assets.map { asset ->
+            OpItem(
+                asset.id, fileStateJson(asset),
+                buildJsonObject {
+                    put("path", asset.absolutePath)
+                    put("status", "active")
+                },
+            )
+        }
+        val opId = beginOperation(
+            "rename", actor, "重命名 ${assets.size} 个素材（进行中）", planned,
+        )
+        var renamed = 0
+        var skipped = 0
+        for (asset in assets) {
+            val current = currentAsset(asset.id)
+            val before = current?.let { fileStateJson(it) } ?: fileStateJson(asset)
+            val rawName = newNames[asset.id].orEmpty()
+            var itemStatus = "skipped"
+            var after = buildJsonObject {
+                put("path", current?.absolutePath ?: asset.absolutePath)
+                put("status", current?.status ?: asset.status)
+                put("skipped", true)
+            }
+            if (current != null && current.status == "active" &&
+                renameError(current, rawName) == null
+            ) {
+                val newName = rawName
+                val source = Path.of(current.absolutePath)
+                val dest = source.resolveSibling(newName)
+                val newExt = MediaTypes.extensionOf(newName)
+                val parentRel = current.relPath.substringBeforeLast('/', "")
+                val newRel = if (parentRel.isEmpty()) newName else "$parentRel/$newName"
+                val caseOnly = newName.equals(current.fileName, ignoreCase = true) &&
+                    newName != current.fileName
+                val dbConflict = lock.withLock {
+                    queryOne(
+                        """SELECT COUNT(*) FROM assets
+                           WHERE root_id=? AND rel_path=? COLLATE NOCASE AND id<>?""",
+                        listOf(current.rootId, newRel, asset.id),
                     ) { it.getInt(0) }?.let { it > 0 } ?: false
-                    val canRename = validName && asset.status == "active" &&
-                        Files.exists(source) && !Files.exists(dest) && !dbConflict
-                    var done = false
-                    if (canRename) {
-                        try {
+                }
+                // Case-only rename: dest "exists" on case-insensitive
+                // filesystems because it is the same file (#16).
+                val destOccupied = Files.exists(dest) && !caseOnly
+                val canRename = Files.exists(source) && !destOccupied &&
+                    newName != current.fileName && !dbConflict
+                var done = false
+                if (canRename) {
+                    try {
+                        if (caseOnly) {
+                            // Two-step via a temp name so case-insensitive
+                            // filesystems actually record the new casing.
+                            val tmp = source.resolveSibling(
+                                ".reelisle-rename-${java.util.UUID.randomUUID()}-$newName",
+                            )
+                            Trash.moveFile(source, tmp)
+                            try {
+                                Trash.moveFile(tmp, dest)
+                            } catch (e: Exception) {
+                                try { Trash.moveFile(tmp, source) } catch (ignored: Exception) {}
+                                throw e
+                            }
+                        } else {
                             Trash.moveFile(source, dest)
-                            done = true
-                        } catch (e: Exception) {
-                            done = false
                         }
+                        done = true
+                    } catch (e: Exception) {
+                        done = false
                     }
-                    if (done) {
-                        val newMediaType = MediaTypes.mediaTypeOf(newExt) ?: asset.mediaType
-                        exec(
+                }
+                if (done) {
+                    val newMediaType = MediaTypes.mediaTypeOf(newExt) ?: current.mediaType
+                    val updated = lock.withLock {
+                        val n = execCount(
                             """UPDATE assets SET rel_path=?, file_name=?, ext=?, media_type=?,
-                                 updated_at=? WHERE id=?""",
+                                 updated_at=? WHERE id=? AND root_id=? AND rel_path=?
+                                 AND status='active'""",
                             newRel, newName, newExt, newMediaType,
                             System.currentTimeMillis(), asset.id,
+                            current.rootId, current.relPath,
                         )
-                        refreshFts(asset.id)
-                        items.add(
-                            OpItem(
-                                asset.id, before,
-                                buildJsonObject {
-                                    put("path", dest.toString())
-                                    put("rootId", asset.rootId)
-                                    put("relPath", newRel)
-                                    put("fileName", newName)
-                                    put("ext", newExt)
-                                    put("mediaType", newMediaType)
-                                    put("status", "active")
-                                },
-                            ),
-                        )
+                        if (n > 0) refreshFts(asset.id)
+                        n
+                    }
+                    if (updated > 0) {
+                        itemStatus = "done"
                         renamed++
+                        after = buildJsonObject {
+                            put("path", dest.toString())
+                            put("rootId", current.rootId)
+                            put("relPath", newRel)
+                            put("fileName", newName)
+                            put("ext", newExt)
+                            put("mediaType", newMediaType)
+                            put("status", "active")
+                        }
                     } else {
-                        items.add(
-                            OpItem(
-                                asset.id, before,
-                                buildJsonObject {
-                                    put("path", asset.absolutePath)
-                                    put("status", asset.status)
-                                    put("skipped", true)
-                                },
-                            ),
-                        )
-                        skipped++
+                        try { Trash.moveFile(dest, source) } catch (e: Exception) {}
+                        itemStatus = "failed"
                     }
                 }
             }
-            val status = when {
-                assets.isEmpty() || renamed == assets.size -> "done"
-                renamed == 0 -> "failed"
-                else -> "partial"
-            }
-            val summary = "重命名 $renamed 个素材" +
-                if (skipped > 0) "（跳过 $skipped 个：冲突或名称无效）" else ""
-            val opId = recordOperation("rename", actor, summary, items, status)
-            bump()
-            operationByIdLocked(opId)!!
+            if (itemStatus != "done") skipped++
+            updateOperationItem(opId, OpItem(asset.id, before, after), itemStatus)
         }
+        val status = when {
+            assets.isEmpty() || renamed == assets.size -> "done"
+            renamed == 0 -> "failed"
+            else -> "partial"
+        }
+        val summary = "重命名 $renamed 个素材" +
+            if (skipped > 0) "（跳过 $skipped 个：冲突或名称无效）" else ""
+        finishOperation(opId, status, summary)
+        return operationRecord(opId)
+    }
 
     // ------------------------------------------------------------------
     // Undo
@@ -1405,88 +2236,204 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
 
     /**
-     * Rolls back tag/favorite/rating/color/trash/move/rename operations from
-     * their recorded before/after JSON. File restores never overwrite an
-     * occupied path. Returns true only when every item was restored; the
-     * operation status becomes undone / partial / failed accordingly.
+     * Rolls back tag/favorite/rating/color/import/trash/move/rename
+     * operations from their recorded before/after JSON.
+     *
+     * Audit #8/#25: each item carries its own state — items already
+     * undone are skipped (partial undo is safely retryable), an item is
+     * only undone when the current value still equals the recorded
+     * `after` value (a later edit makes it a conflict instead of being
+     * silently overwritten), file restores check DB path conflicts
+     * before moving anything, and a missing asset row (e.g. its root
+     * was removed) is a failure, never a false success. File IO happens
+     * outside the DB lock, one item at a time.
+     * Returns true only when every item is undone (or was a no-op).
      */
-    override fun undoOperation(operationId: Long): Boolean = lock.withLock {
-        val op = queryOne(
-            "SELECT kind, status FROM operations WHERE id=?", listOf(operationId),
-        ) { it.getText(0) to it.getText(1) } ?: return false
-        val (kind, opStatus) = op
-        if (opStatus == "undone") return false
-        if (kind !in setOf("tag", "favorite", "rating", "color", "trash", "move", "rename")) {
-            return false
+    override fun undoOperation(operationId: Long): Boolean {
+        data class UndoRow(
+            val assetId: Long, val before: JsonObject,
+            val after: JsonObject, val itemStatus: String,
+        )
+        val loaded = lock.withLock {
+            val op = queryOne(
+                "SELECT kind, status FROM operations WHERE id=?", listOf(operationId),
+            ) { it.getText(0) to it.getText(1) } ?: return false
+            val (kind, opStatus) = op
+            if (opStatus == "undone" || opStatus == "pending") return false
+            if (kind !in setOf(
+                    "tag", "favorite", "rating", "color",
+                    "trash", "move", "rename", "import",
+                )
+            ) {
+                return false
+            }
+            val items = query(
+                """SELECT asset_id, before_json, after_json, item_status
+                   FROM operation_items WHERE operation_id=? ORDER BY asset_id""",
+                listOf(operationId),
+            ) { stmt ->
+                UndoRow(
+                    stmt.getLong(0),
+                    parseJsonObject(stmt.textOrNull(1)),
+                    parseJsonObject(stmt.textOrNull(2)),
+                    stmt.textOrNull(3) ?: "done",
+                )
+            }
+            kind to items
         }
-        val items = query(
-            """SELECT asset_id, before_json, after_json FROM operation_items
-               WHERE operation_id=? ORDER BY asset_id""",
-            listOf(operationId),
-        ) { stmt ->
-            Triple(
-                stmt.getLong(0),
-                parseJsonObject(stmt.textOrNull(1)),
-                parseJsonObject(stmt.textOrNull(2)),
-            )
-        }
+        val (kind, items) = loaded
         var succeeded = 0
         var failed = 0
-        tx {
-            for ((assetId, before, after) in items) {
-                val ok = try {
-                    undoItem(kind, assetId, before, after)
-                } catch (e: Exception) {
-                    false
+        for (item in items) {
+            when (item.itemStatus) {
+                // Already undone, skipped, or the original item failed
+                // and was rolled back: nothing to undo.
+                "undone", "skipped", "failed" -> succeeded++
+                "pending" -> {
+                    // Crashed mid-operation: state unknown, report
+                    // failure instead of a false success.
+                    if (item.after.bool("skipped") == true) succeeded++ else failed++
                 }
-                if (ok) succeeded++ else failed++
+                else -> {
+                    val outcome = try {
+                        undoItem(kind, item.assetId, item.before, item.after)
+                    } catch (e: Exception) {
+                        "failed"
+                    }
+                    lock.withLock {
+                        exec(
+                            """UPDATE operation_items SET item_status=?
+                               WHERE operation_id=? AND asset_id=?""",
+                            // 'undo_failed' (retryable) vs original 'failed'
+                            if (outcome == "failed") "undo_failed" else outcome,
+                            operationId, item.assetId,
+                        )
+                    }
+                    if (outcome == "undone") succeeded++ else failed++
+                }
             }
-            val newStatus = when {
-                failed == 0 -> "undone"
-                succeeded == 0 -> "failed"
-                else -> "partial"
-            }
+        }
+        val newStatus = when {
+            failed == 0 -> "undone"
+            succeeded == 0 -> "failed"
+            else -> "partial"
+        }
+        lock.withLock {
             exec(
                 "UPDATE operations SET status=?, undone_at=? WHERE id=?",
                 newStatus,
                 if (newStatus == "undone") System.currentTimeMillis() else null,
                 operationId,
             )
+            bump()
         }
-        bump()
-        failed == 0
+        return failed == 0
     }
 
-    /** Caller holds lock (inside undo transaction). */
-    private fun undoItem(kind: String, assetId: Long, before: JsonObject, after: JsonObject): Boolean {
+    /**
+     * Undo one item; returns "undone" | "conflict" | "failed".
+     * Verifies current state still equals `after` before reverting.
+     */
+    private fun undoItem(
+        kind: String, assetId: Long, before: JsonObject, after: JsonObject,
+    ): String {
         val now = System.currentTimeMillis()
+        val current = currentAsset(assetId) ?: return "failed" // #25 row gone
         return when (kind) {
             "tag" -> {
-                val tags = before["tags"]?.jsonArray
+                val afterTags = after["tags"]?.jsonArray
                     ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
-                setAssetTagsExactLocked(assetId, tags)
-                true
+                if (current.tags.map { it.lowercase() }.toSet() !=
+                    afterTags.map { it.lowercase() }.toSet()
+                ) {
+                    "conflict"
+                } else {
+                    val tags = before["tags"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                    lock.withLock { tx { setAssetTagsExactLocked(assetId, tags) } }
+                    "undone"
+                }
             }
             "favorite" -> {
-                exec("UPDATE assets SET favorite=?, updated_at=? WHERE id=?",
-                    before.bool("favorite") ?: false, now, assetId)
-                true
+                if (current.favorite != (after.bool("favorite") ?: false)) {
+                    "conflict"
+                } else {
+                    val n = lock.withLock {
+                        execCount(
+                            "UPDATE assets SET favorite=?, updated_at=? WHERE id=?",
+                            before.bool("favorite") ?: false, now, assetId,
+                        )
+                    }
+                    if (n > 0) "undone" else "failed"
+                }
             }
             "rating" -> {
-                exec("UPDATE assets SET rating=?, updated_at=? WHERE id=?",
-                    (before.long("rating") ?: 0L).toInt().coerceIn(0, 5), now, assetId)
-                true
+                if (current.rating != (after.long("rating") ?: 0L).toInt()) {
+                    "conflict"
+                } else {
+                    val n = lock.withLock {
+                        execCount(
+                            "UPDATE assets SET rating=?, updated_at=? WHERE id=?",
+                            (before.long("rating") ?: 0L).toInt().coerceIn(0, 5),
+                            now, assetId,
+                        )
+                    }
+                    if (n > 0) "undone" else "failed"
+                }
             }
             "color" -> {
-                exec("UPDATE assets SET color_label=?, updated_at=? WHERE id=?",
-                    before.str("colorLabel"), now, assetId)
-                true
+                if (current.colorLabel != after.str("colorLabel")) {
+                    "conflict"
+                } else {
+                    val n = lock.withLock {
+                        execCount(
+                            "UPDATE assets SET color_label=?, updated_at=? WHERE id=?",
+                            before.str("colorLabel"), now, assetId,
+                        )
+                    }
+                    if (n > 0) "undone" else "failed"
+                }
+            }
+            "import" -> {
+                // #7: import undo restores tags+rating+favorite+color,
+                // only where they still hold the imported values.
+                val afterTags = after["tags"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                val conflict =
+                    current.tags.map { it.lowercase() }.toSet() !=
+                        afterTags.map { it.lowercase() }.toSet() ||
+                        current.rating != (after.long("rating") ?: 0L).toInt() ||
+                        current.favorite != (after.bool("favorite") ?: false) ||
+                        current.colorLabel != after.str("colorLabel")
+                if (conflict) {
+                    "conflict"
+                } else {
+                    val tags = before["tags"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                    lock.withLock {
+                        tx {
+                            setAssetTagsExactLocked(assetId, tags)
+                            exec(
+                                """UPDATE assets SET rating=?, favorite=?,
+                                     color_label=?, updated_at=? WHERE id=?""",
+                                (before.long("rating") ?: 0L).toInt().coerceIn(0, 5),
+                                before.bool("favorite") ?: false,
+                                before.str("colorLabel"), now, assetId,
+                            )
+                        }
+                    }
+                    "undone"
+                }
             }
             "trash" -> {
                 if (after.bool("skipped") == true) {
-                    true // nothing was trashed
+                    "undone"
+                } else if (current.status != "trashed") {
+                    "conflict" // status changed since the trash
                 } else {
-                    val original = before.str("path")?.let { Path.of(it) } ?: return false
+                    val original = before.str("path")?.let { Path.of(it) }
+                        ?: return "failed"
+                    if (Files.exists(original)) return "conflict"
                     val restored = Trash.restoreFile(
                         original,
                         TrashResult(
@@ -1495,42 +2442,120 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                             mechanism = after.str("mechanism") ?: "app-trash",
                         ),
                     )
-                    if (restored) {
-                        exec(
-                            "UPDATE assets SET status=?, updated_at=? WHERE id=?",
-                            before.str("status") ?: "active", now, assetId,
-                        )
+                    if (!restored) {
+                        "failed"
+                    } else {
+                        val n = lock.withLock {
+                            execCount(
+                                """UPDATE assets SET status=?, updated_at=?
+                                   WHERE id=? AND status='trashed'""",
+                                before.str("status") ?: "active", now, assetId,
+                            )
+                        }
+                        if (n > 0) {
+                            "undone"
+                        } else {
+                            // Row changed: re-trash to avoid divergence.
+                            try { Trash.trashFile(original, dataDir) } catch (e: Exception) {}
+                            "failed"
+                        }
                     }
-                    restored
                 }
             }
             "move", "rename" -> {
                 if (after.bool("skipped") == true) {
-                    true
+                    "undone"
                 } else {
-                    val from = after.str("path")?.let { Path.of(it) } ?: return false
-                    val to = before.str("path")?.let { Path.of(it) } ?: return false
-                    if (from == to) {
-                        true
-                    } else if (!Files.exists(from) || Files.exists(to)) {
-                        false
+                    val from = after.str("path")?.let { Path.of(it) }
+                        ?: return "failed"
+                    val to = before.str("path")?.let { Path.of(it) }
+                        ?: return "failed"
+                    // Current DB state must still be the after state.
+                    val afterRel = after.str("relPath")
+                    val afterRoot = after.long("rootId")
+                    val leftIndex = after.bool("leftIndex") == true
+                    val stateMatches = if (leftIndex) {
+                        current.status == "missing" &&
+                            current.rootId == (before.long("rootId") ?: current.rootId) &&
+                            current.relPath == before.str("relPath")
                     } else {
+                        current.status == "active" &&
+                            (afterRel == null || current.relPath == afterRel) &&
+                            (afterRoot == null || current.rootId == afterRoot)
+                    }
+                    if (!stateMatches) return "conflict"
+                    if (from == to) return "undone"
+                    // #8: DB conflict at the destination checked BEFORE
+                    // moving the file back.
+                    val beforeRoot = before.long("rootId")
+                    val beforeRel = before.str("relPath")
+                    if (beforeRoot != null && beforeRel != null) {
+                        val conflict = lock.withLock {
+                            val rootExists = (queryOne(
+                                "SELECT COUNT(*) FROM roots WHERE id=?",
+                                listOf(beforeRoot),
+                            ) { it.getInt(0) } ?: 0) > 0
+                            if (!rootExists) {
+                                true
+                            } else {
+                                (queryOne(
+                                    """SELECT COUNT(*) FROM assets
+                                       WHERE root_id=? AND rel_path=? COLLATE NOCASE
+                                         AND id<>?""",
+                                    listOf(beforeRoot, beforeRel, assetId),
+                                ) { it.getInt(0) } ?: 0) > 0
+                            }
+                        }
+                        if (conflict) return "conflict"
+                    }
+                    val caseOnlyBack = from.parent == to.parent &&
+                        from.fileName.toString()
+                            .equals(to.fileName.toString(), ignoreCase = true)
+                    if (!Files.exists(from)) return "failed"
+                    if (Files.exists(to) && !caseOnlyBack) return "conflict"
+                    try {
                         to.parent?.let { Files.createDirectories(it) }
-                        Trash.moveFile(from, to)
-                        exec(
+                        if (caseOnlyBack && from != to) {
+                            val tmp = from.resolveSibling(
+                                ".reelisle-rename-${java.util.UUID.randomUUID()}-${to.fileName}",
+                            )
+                            Trash.moveFile(from, tmp)
+                            try {
+                                Trash.moveFile(tmp, to)
+                            } catch (e: Exception) {
+                                try { Trash.moveFile(tmp, from) } catch (ignored: Exception) {}
+                                throw e
+                            }
+                        } else {
+                            Trash.moveFile(from, to)
+                        }
+                    } catch (e: Exception) {
+                        return "failed"
+                    }
+                    val n = lock.withLock {
+                        val count = execCount(
                             """UPDATE assets SET root_id=?, rel_path=?, file_name=?, ext=?,
                                  media_type=?, status=?, updated_at=? WHERE id=?""",
-                            before.long("rootId"), before.str("relPath"),
-                            before.str("fileName"), before.str("ext"),
-                            before.str("mediaType"), before.str("status") ?: "active",
+                            before.long("rootId") ?: current.rootId,
+                            before.str("relPath") ?: current.relPath,
+                            before.str("fileName") ?: current.fileName,
+                            before.str("ext") ?: current.ext,
+                            before.str("mediaType") ?: current.mediaType,
+                            before.str("status") ?: "active",
                             now, assetId,
                         )
-                        refreshFts(assetId)
-                        true
+                        if (count > 0) refreshFts(assetId)
+                        count
+                    }
+                    if (n > 0) {
+                        "undone"
+                    } else {
+                        try { Trash.moveFile(to, from) } catch (e: Exception) {}
+                        "failed"
                     }
                 }
             }
-            else -> false
+            else -> "failed"
         }
     }
 
@@ -1538,11 +2563,25 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     // Duplicates
     // ------------------------------------------------------------------
 
+    /**
+     * Computes missing sha256/pHash. Audit #9/#24: the file is stat'ed
+     * before and after hashing and the result is written with a
+     * conditional UPDATE keyed on the size+mtime the hash was computed
+     * from, so a file replaced mid-hash never gets the old content's
+     * hash. Failures are recorded with exponential backoff
+     * (hash_failures/hash_retry_at) instead of being retried on every
+     * run; near-uniform images legitimately have no pHash and are
+     * marked with the sentinel 'none' so they are not recomputed.
+     */
     override fun computeHashes(onProgress: (done: Int, total: Int) -> Unit) {
+        val nowMs = System.currentTimeMillis()
         val pending = lock.withLock {
             query(
                 "SELECT $assetColumns $assetFrom WHERE a.status='active' " +
-                    "AND (a.sha256 IS NULL OR a.phash IS NULL) GROUP BY a.id ORDER BY a.id",
+                    "AND (a.sha256 IS NULL OR a.phash IS NULL) " +
+                    "AND (a.hash_retry_at IS NULL OR a.hash_retry_at<=?) " +
+                    "GROUP BY a.id ORDER BY a.id",
+                listOf(nowMs),
             ) { mapAsset(it) }
         }
         var updated = 0
@@ -1550,26 +2589,80 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             val source = Path.of(asset.absolutePath)
             var sha = asset.sha256
             var phash = asset.phash
-            if (Files.isRegularFile(source)) {
-                if (sha == null) sha = Hashing.sha256File(source)
-                if (phash == null) {
+            var failed = false
+            // Stat before hashing (#9).
+            val beforeStat = try {
+                if (Files.isRegularFile(source)) {
+                    Files.size(source) to Files.getLastModifiedTime(source).toMillis()
+                } else {
+                    null
+                }
+            } catch (e: Exception) {
+                null
+            }
+            if (beforeStat == null) {
+                failed = true
+            } else {
+                if (sha == null) {
+                    sha = Hashing.sha256File(source)
+                    if (sha == null) failed = true
+                }
+                if (phash == null && !failed) {
                     phash = if (asset.mediaType == "video") {
                         thumbnailPath(asset, 256)?.let { Hashing.phashImageFile(it) }
                     } else {
                         Hashing.phashImageFile(source)
                             ?: thumbnailPath(asset, 256)?.let { Hashing.phashImageFile(it) }
                     }
+                    // 'none' = computed, but image is near-uniform (#11)
+                    // or undecodable; don't recompute every run. A later
+                    // content change clears phash via scan invalidation.
+                    if (phash == null) phash = PHASH_NONE
+                }
+                // Stat after hashing: changed under us -> discard (#9).
+                val afterStat = try {
+                    Files.size(source) to Files.getLastModifiedTime(source).toMillis()
+                } catch (e: Exception) {
+                    null
+                }
+                if (afterStat != beforeStat) {
+                    failed = true
+                    sha = asset.sha256
+                    phash = asset.phash
                 }
             }
-            if (sha != asset.sha256 || phash != asset.phash) {
+            if (failed) {
                 lock.withLock {
+                    // Exponential backoff: 1h, 2h, 4h, ... capped at 7d.
+                    val failures = (queryOne(
+                        "SELECT hash_failures FROM assets WHERE id=?",
+                        listOf(asset.id),
+                    ) { it.getInt(0) } ?: 0) + 1
+                    val backoffMs = minOf(
+                        7L * 24 * 3600 * 1000,
+                        3600_000L shl minOf(failures - 1, 10),
+                    )
                     exec(
-                        """UPDATE assets SET sha256=COALESCE(?, sha256),
-                             phash=COALESCE(?, phash), updated_at=? WHERE id=?""",
-                        sha, phash, System.currentTimeMillis(), asset.id,
+                        """UPDATE assets SET hash_failures=?, hash_retry_at=?
+                           WHERE id=?""",
+                        failures, System.currentTimeMillis() + backoffMs, asset.id,
                     )
                 }
-                updated++
+            } else if (sha != asset.sha256 || phash != asset.phash) {
+                val n = lock.withLock {
+                    // Conditional on the exact size+mtime hashed (#9) and
+                    // the row still being active at the same path.
+                    execCount(
+                        """UPDATE assets SET sha256=COALESCE(?, sha256),
+                             phash=COALESCE(?, phash),
+                             hash_failures=0, hash_retry_at=NULL, updated_at=?
+                           WHERE id=? AND status='active'
+                             AND size_bytes=? AND mtime_ms=?""",
+                        sha, phash, System.currentTimeMillis(), asset.id,
+                        beforeStat!!.first, beforeStat.second,
+                    )
+                }
+                if (n > 0) updated++
             }
             onProgress(index + 1, pending.size)
         }
@@ -1620,78 +2713,121 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     }
 
     /**
-     * Near-duplicate clustering by pHash Hamming distance (union-find).
-     * Candidate pairs come from segment bucketing: with distance <= k, at
-     * least one of k+1 bit-segments must be identical (pigeonhole), which
-     * avoids the O(n^2) scan for the usual small thresholds.
+     * Near-duplicate clustering by pHash Hamming distance.
+     *
+     * Audit #11/#12: identical hashes are grouped first and only one
+     * representative per distinct hash enters pair comparison (10k
+     * copies of one image no longer explode the buckets), near-uniform
+     * images carry the 'none' sentinel and never participate in pHash
+     * comparison (different solid colours must not collide), and
+     * cluster growth is diameter-capped: a hash joins a cluster only
+     * if it is within [threshold] of the cluster's representative, so
+     * chains A~B~C with A far from C cannot merge into one giant group.
+     * Candidate pairs come from segment bucketing over representatives:
+     * with distance <= k, at least one of k+1 bit-segments is identical
+     * (pigeonhole), avoiding the O(n^2) scan for small thresholds.
      */
     private fun phashGroups(threshold: Int): List<Pair<String, List<Long>>> {
-        val entries = lock.withLock {
+        // Near-uniform images have no pHash (#11), so different solid
+        // colours can never collide here — but byte-identical copies
+        // of one are still duplicates, exactly as identical copies of
+        // a patterned image group via their identical pHash. Group
+        // those by sha256 so the near-duplicate view does not lose
+        // them just because the image is solid.
+        val exactUniformGroups = lock.withLock {
+            query(
+                """SELECT sha256, GROUP_CONCAT(id) FROM assets
+                   WHERE status='active' AND phash='none'
+                     AND sha256 IS NOT NULL
+                   GROUP BY sha256 HAVING COUNT(*) > 1
+                   ORDER BY MIN(id)""",
+            ) { stmt ->
+                "sha256:" + stmt.getText(0) to
+                    stmt.getText(1).split(',').map { it.toLong() }
+            }
+        }
+        val rows = lock.withLock {
             query(
                 """SELECT id, phash FROM assets
-                   WHERE status='active' AND phash IS NOT NULL ORDER BY id""",
+                   WHERE status='active' AND phash IS NOT NULL
+                     AND phash<>'none' AND LENGTH(phash)=16 ORDER BY id""",
             ) { it.getLong(0) to it.getText(1) }
-        }.mapNotNull { (id, hex) -> hex.toULongOrNull(16)?.let { Triple(id, hex, it) } }
-        if (entries.size < 2) return emptyList()
+        }
+        // #12: group by exact hash first.
+        val byHash = LinkedHashMap<ULong, MutableList<Long>>()
+        val hexByHash = HashMap<ULong, String>()
+        for ((id, hex) in rows) {
+            val value = hex.toULongOrNull(16) ?: continue
+            byHash.getOrPut(value) { ArrayList() }.add(id)
+            hexByHash[value] = hex
+        }
+        val reps = byHash.keys.toList()
+        if (reps.isEmpty()) return exactUniformGroups
 
-        val parent = IntArray(entries.size) { it }
-        fun find(x: Int): Int {
-            var root = x
-            while (parent[root] != root) root = parent[root]
-            var cur = x
-            while (parent[cur] != root) {
-                val next = parent[cur]; parent[cur] = root; cur = next
-            }
-            return root
-        }
-        fun union(a: Int, b: Int) {
-            val ra = find(a); val rb = find(b)
-            if (ra != rb) parent[ra] = rb
-        }
-        fun checkPair(i: Int, j: Int) {
-            val distance = (entries[i].third xor entries[j].third).countOneBits()
-            if (distance <= threshold) union(i, j)
-        }
-
-        if (threshold > 16) {
-            for (i in entries.indices) {
-                for (j in i + 1 until entries.size) checkPair(i, j)
+        // Diameter-capped clustering over representatives (#11):
+        // greedy anchor clustering — the first unassigned hash becomes
+        // an anchor and absorbs every unassigned hash within threshold
+        // OF THE ANCHOR, so cluster diameter is at most 2*threshold
+        // and similarity chains cannot merge distant images.
+        // Candidate pairs via segment bucketing over representatives:
+        // distance <= k implies one of k+1 segments is identical.
+        val candidatePairs = ArrayList<Pair<Int, Int>>()
+        if (threshold >= 16) {
+            for (i in reps.indices) for (j in i + 1 until reps.size) {
+                if ((reps[i] xor reps[j]).countOneBits() <= threshold) candidatePairs.add(i to j)
             }
         } else {
             val segments = threshold + 1
             val buckets = HashMap<Pair<Int, ULong>, MutableList<Int>>()
-            entries.forEachIndexed { index, entry ->
-                for (s in 0 until segments) {
-                    val start = s * 64 / segments
-                    val end = (s + 1) * 64 / segments
+            for ((idx, hash) in reps.withIndex()) {
+                for (seg in 0 until segments) {
+                    val start = seg * 64 / segments
+                    val end = (seg + 1) * 64 / segments
                     val width = end - start
                     val mask = if (width >= 64) ULong.MAX_VALUE else (1uL shl width) - 1uL
-                    val segmentValue = (entry.third shr start) and mask
-                    buckets.getOrPut(s to segmentValue) { ArrayList() }.add(index)
+                    val value = (hash shr start) and mask
+                    buckets.getOrPut(seg to value) { ArrayList() }.add(idx)
                 }
             }
-            val seenPairs = HashSet<Long>()
+            val seen = HashSet<Long>()
             for (bucket in buckets.values) {
                 if (bucket.size < 2) continue
-                for (a in bucket.indices) {
-                    for (b in a + 1 until bucket.size) {
-                        val i = minOf(bucket[a], bucket[b])
-                        val j = maxOf(bucket[a], bucket[b])
-                        val packed = (i.toLong() shl 32) or j.toLong()
-                        if (seenPairs.add(packed)) checkPair(i, j)
-                    }
+                for (a in bucket.indices) for (b in a + 1 until bucket.size) {
+                    val i = minOf(bucket[a], bucket[b]); val j = maxOf(bucket[a], bucket[b])
+                    if (seen.add((i.toLong() shl 32) or j.toLong())) candidatePairs.add(i to j)
                 }
             }
         }
-
-        val byRoot = HashMap<Int, MutableList<Int>>()
-        entries.indices.forEach { byRoot.getOrPut(find(it)) { ArrayList() }.add(it) }
-        return byRoot.values
-            .filter { it.size > 1 }
-            .map { memberIdx ->
-                val key = memberIdx.minOf { entries[it].second }
-                key to memberIdx.map { entries[it].first }
+        val neighbours = HashMap<Int, MutableList<Int>>()
+        for ((i, j) in candidatePairs) {
+            neighbours.getOrPut(i) { ArrayList() }.add(j)
+            neighbours.getOrPut(j) { ArrayList() }.add(i)
+        }
+        val assigned = BooleanArray(reps.size)
+        val clustersList = ArrayList<List<Int>>()
+        for (i in reps.indices) {
+            if (assigned[i]) continue
+            assigned[i] = true
+            val cluster = ArrayList<Int>()
+            cluster.add(i)
+            for (j in neighbours[i].orEmpty()) {
+                if (!assigned[j] &&
+                    (reps[i] xor reps[j]).countOneBits() <= threshold
+                ) {
+                    assigned[j] = true
+                    cluster.add(j)
+                }
             }
+            clustersList.add(cluster)
+        }
+
+        return clustersList
+            .map { memberReps ->
+                val ids = memberReps.flatMap { byHash[reps[it]]!! }
+                val key = memberReps.minOf { hexByHash[reps[it]]!! }
+                key to ids
+            }
+            .filter { it.second.size > 1 } + exactUniformGroups
     }
 
     // ------------------------------------------------------------------
@@ -1898,21 +3034,32 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     private val exportJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
+    /** Current export format version; imports reject anything newer. */
+    private val EXPORT_VERSION = 2
+
     override fun exportMetadataJson(): String = lock.withLock {
+        // #7: only active assets are exported (missing/trashed rows
+        // would resurrect stale organisation on import), with sha256
+        // and root-relative path as secondary match keys.
         val assets = query(
-            "SELECT $assetColumns $assetFrom WHERE a.status<>'trashed' GROUP BY a.id ORDER BY a.id",
+            "SELECT $assetColumns $assetFrom WHERE a.status='active' GROUP BY a.id ORDER BY a.id",
         ) { mapAsset(it) }
+        val rootNames = query("SELECT id, display_name FROM roots") {
+            it.getLong(0) to it.getText(1)
+        }.toMap()
         val folders = query(
             "SELECT name, rule_json FROM smart_folders ORDER BY sort_order, id",
         ) { it.getText(0) to it.getText(1) }
         val export = ExportFile(
-            version = 1,
+            version = EXPORT_VERSION,
             exportedAt = System.currentTimeMillis(),
             assets = assets.map { asset ->
                 ExportAsset(
                     path = asset.absolutePath, tags = asset.tags,
                     rating = asset.rating, favorite = asset.favorite,
                     colorLabel = asset.colorLabel,
+                    sha256 = asset.sha256, relPath = asset.relPath,
+                    rootName = rootNames[asset.rootId],
                 )
             },
             smartFolders = folders.map { (name, ruleJson) -> ExportSmartFolder(name, ruleJson) },
@@ -1921,9 +3068,12 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     }
 
     /**
-     * Restores organisation data by absolute-path match. Tags/rating/
-     * favorite/color overwrite current values; smart folders upsert by name.
-     * @throws IllegalArgumentException when [json] is not a valid export.
+     * Restores organisation data. Matching order per entry (#7):
+     * absolute path, then sha256 (unique), then root-name+rel_path
+     * (unique), then rel_path alone (unique). The whole import is one
+     * recorded operation, so it can be undone (see undoOperation).
+     * @throws IllegalArgumentException when [json] is not a valid export
+     *         or its version is unsupported.
      */
     override fun importMetadataJson(json: String): ImportReport = lock.withLock {
         val parsed = try {
@@ -1931,26 +3081,64 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         } catch (e: Exception) {
             throw IllegalArgumentException("invalid ReelIsle metadata export", e)
         }
-        val byPath = HashMap<String, Asset>()
+        if (parsed.version < 1 || parsed.version > EXPORT_VERSION) {
+            throw IllegalArgumentException(
+                "unsupported ReelIsle metadata export version: ${parsed.version}",
+            )
+        }
         val all = query(
-            "SELECT $assetColumns $assetFrom WHERE a.status<>'trashed' GROUP BY a.id",
+            "SELECT $assetColumns $assetFrom WHERE a.status='active' GROUP BY a.id",
         ) { mapAsset(it) }
+        val rootNames = query("SELECT id, display_name FROM roots") {
+            it.getLong(0) to it.getText(1)
+        }.toMap()
+        val byPath = HashMap<String, Asset>()
+        val bySha = HashMap<String, MutableList<Asset>>()
+        val byRootRel = HashMap<String, MutableList<Asset>>()
+        val byRel = HashMap<String, MutableList<Asset>>()
         for (asset in all) {
             byPath[pathKey(asset.absolutePath)] = asset
+            asset.sha256?.let { bySha.getOrPut(it) { ArrayList() }.add(asset) }
+            val rootName = rootNames[asset.rootId]
+            if (rootName != null) {
+                byRootRel.getOrPut("$rootName\u0000${asset.relPath}") { ArrayList() }
+                    .add(asset)
+            }
+            byRel.getOrPut(asset.relPath) { ArrayList() }.add(asset)
+        }
+        fun match(entry: ExportAsset): Asset? {
+            byPath[pathKey(entry.path)]?.let { return it }
+            entry.sha256?.let { sha ->
+                bySha[sha]?.singleOrNull()?.let { return it }
+            }
+            val rel = entry.relPath
+            if (rel != null) {
+                if (entry.rootName != null) {
+                    byRootRel["${entry.rootName}\u0000$rel"]?.singleOrNull()
+                        ?.let { return it }
+                }
+                byRel[rel]?.singleOrNull()?.let { return it }
+            }
+            return null
         }
         var matched = 0
         var unmatched = 0
         var tagsApplied = 0
         val items = ArrayList<OpItem>()
+        val seenAssetIds = HashSet<Long>()
         tx {
             for (entry in parsed.assets) {
-                val asset = byPath[pathKey(entry.path)]
-                if (asset == null) {
+                val asset = match(entry)
+                if (asset == null || !seenAssetIds.add(asset.id)) {
                     unmatched++
-                    continue
-                }
+                } else {
                 matched++
-                tagsApplied += entry.tags.size
+                val cleanTags = entry.tags.map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() }
+                tagsApplied += cleanTags.size
+                val cleanColor = entry.colorLabel?.trim()?.lowercase()
+                    ?.takeIf { it in COLOR_LABELS }
                 items.add(
                     OpItem(
                         asset.id,
@@ -1961,40 +3149,55 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                             put("colorLabel", asset.colorLabel)
                         },
                         buildJsonObject {
-                            put("tags", tagsJson(entry.tags))
+                            put("tags", tagsJson(cleanTags))
                             put("rating", entry.rating.coerceIn(0, 5))
                             put("favorite", entry.favorite)
-                            put("colorLabel", entry.colorLabel)
+                            put("colorLabel", cleanColor)
                         },
                     ),
                 )
-                setAssetTagsExactLocked(asset.id, entry.tags)
+                setAssetTagsExactLocked(asset.id, cleanTags)
                 exec(
                     """UPDATE assets SET rating=?, favorite=?, color_label=?, updated_at=?
                        WHERE id=?""",
-                    entry.rating.coerceIn(0, 5), entry.favorite, entry.colorLabel,
+                    entry.rating.coerceIn(0, 5), entry.favorite, cleanColor,
                     System.currentTimeMillis(), asset.id,
                 )
+                }
             }
             val now = System.currentTimeMillis()
             for (folder in parsed.smartFolders) {
+                // Validate/normalise imported rules; skip broken ones.
+                val rule = try {
+                    Json { ignoreUnknownKeys = true }
+                        .decodeFromString(SmartRule.serializer(), folder.ruleJson)
+                } catch (e: Exception) {
+                    null
+                }
+                val cleanName = folder.name.trim()
+                if (rule != null && cleanName.isNotEmpty()) {
+                val ruleJson = ruleJsonFormat.encodeToString(
+                    SmartRule.serializer(), normalizeRule(rule),
+                )
                 val existingId = queryOne(
                     "SELECT id FROM smart_folders WHERE library_id=1 AND name=?",
-                    listOf(folder.name),
+                    listOf(cleanName),
                 ) { it.getLong(0) }
                 if (existingId != null) {
                     exec(
                         "UPDATE smart_folders SET rule_json=?, updated_at=? WHERE id=?",
-                        folder.ruleJson, now, existingId,
+                        ruleJson, now, existingId,
                     )
                 } else {
                     insert(
                         """INSERT INTO smart_folders(library_id, name, rule_json, created_at, updated_at)
                            VALUES(1, ?, ?, ?, ?)""",
-                        folder.name, folder.ruleJson, now, now,
+                        cleanName, ruleJson, now, now,
                     )
                 }
+                }
             }
+            // Recorded as an undoable operation (#7).
             recordOperation(
                 "import", "desktop",
                 "导入元数据：匹配 $matched 个，未匹配 $unmatched 个",
@@ -2025,6 +3228,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 } catch (e: Exception) {
                     // closing twice / already closed
                 }
+                try { instanceLock?.release() } catch (e: Exception) {}
+                try { instanceChannel?.close() } catch (e: Exception) {}
+                instanceLock = null
+                instanceChannel = null
             }
         }
     }
@@ -2045,6 +3252,10 @@ private data class ExportAsset(
     val rating: Int = 0,
     val favorite: Boolean = false,
     val colorLabel: String? = null,
+    // Secondary match keys (export v2, audit #7); absent in v1 files.
+    val sha256: String? = null,
+    val relPath: String? = null,
+    val rootName: String? = null,
 )
 
 @Serializable

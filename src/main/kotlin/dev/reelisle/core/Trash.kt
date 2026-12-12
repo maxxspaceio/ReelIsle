@@ -67,17 +67,71 @@ object Trash {
         }
     }
 
-    /** Move with cross-device copy fallback (size-verified before deleting source). */
+    /**
+     * Move without ever overwriting [dest]. Same-device: plain rename.
+     * Cross-device (audit #18): copy to a temporary sibling name, verify
+     * size (and SHA-256 for files up to 512 MiB), fsync, then atomically
+     * rename the temp file onto [dest] and only then delete the source —
+     * a crash mid-copy leaves a recognisable temp file, never a truncated
+     * file at the destination name.
+     */
     fun moveFile(source: Path, dest: Path) {
+        if (Files.exists(dest)) {
+            throw java.nio.file.FileAlreadyExistsException(dest.toString())
+        }
         try {
             Files.move(source, dest)
+            return
+        } catch (e: java.nio.file.FileAlreadyExistsException) {
+            throw e
         } catch (e: Exception) {
-            Files.copy(source, dest, StandardCopyOption.COPY_ATTRIBUTES)
-            if (Files.size(source) != Files.size(dest)) {
-                Files.deleteIfExists(dest)
-                throw e
+            // Cross-device or unsupported: fall through to copy path.
+            if (!Files.exists(source)) throw e
+        }
+        val parent = dest.toAbsolutePath().parent
+            ?: throw java.io.IOException("destination has no parent: $dest")
+        val tmp = parent.resolve(
+            ".reelisle-tmp-${java.util.UUID.randomUUID()}-${dest.fileName}",
+        )
+        try {
+            Files.copy(source, tmp, StandardCopyOption.COPY_ATTRIBUTES)
+            val sourceSize = Files.size(source)
+            if (Files.size(tmp) != sourceSize) {
+                throw java.io.IOException("copy size mismatch for $dest")
             }
+            if (sourceSize <= 512L * 1024 * 1024) {
+                val a = Hashing.sha256File(source)
+                val b = Hashing.sha256File(tmp)
+                if (a == null || a != b) {
+                    throw java.io.IOException("copy checksum mismatch for $dest")
+                }
+            }
+            try {
+                java.nio.channels.FileChannel.open(tmp, java.nio.file.StandardOpenOption.WRITE)
+                    .use { it.force(true) }
+            } catch (e: Exception) {
+                // fsync is best-effort on exotic filesystems.
+            }
+            try {
+                Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: Exception) {
+                if (Files.exists(dest)) {
+                    throw java.nio.file.FileAlreadyExistsException(dest.toString())
+                }
+                Files.move(tmp, dest)
+            }
+        } catch (e: Exception) {
+            try { Files.deleteIfExists(tmp) } catch (ignored: Exception) {}
+            throw e
+        }
+        try {
             Files.delete(source)
+        } catch (e: Exception) {
+            // Destination is complete; source leftover is a duplicate, not
+            // data loss. Roll back the destination to keep move atomic
+            // from the caller's point of view when possible.
+            try { Files.deleteIfExists(dest) } catch (ignored: Exception) {}
+            throw e
         }
     }
 
@@ -97,17 +151,6 @@ object Trash {
             Files.createDirectories(filesDir)
             Files.createDirectories(infoDir)
             val baseName = source.fileName.toString()
-            var candidate = filesDir.resolve(baseName)
-            var info = infoDir.resolve("$baseName.trashinfo")
-            var suffix = 1
-            while (Files.exists(candidate) || Files.exists(info)) {
-                val stem = baseName.substringBeforeLast('.', baseName)
-                val ext = baseName.substringAfterLast('.', "")
-                val name = if (ext.isEmpty()) "$stem.$suffix" else "$stem.$suffix.$ext"
-                candidate = filesDir.resolve(name)
-                info = infoDir.resolve("$name.trashinfo")
-                suffix++
-            }
             val absolute = source.toAbsolutePath().normalize().toString()
             val infoContent = buildString {
                 append("[Trash Info]\n")
@@ -116,17 +159,50 @@ object Trash {
                     .append(LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")))
                     .append('\n')
             }
-            Files.writeString(info, infoContent)
+            // Reserve the name atomically via CREATE_NEW on the .trashinfo
+            // (audit #26): two concurrent trashes of the same file name can
+            // no longer both pick the same candidate and overwrite.
+            var candidate: Path? = null
+            var info: Path? = null
+            var suffix = 0
+            while (candidate == null) {
+                val name = if (suffix == 0) {
+                    baseName
+                } else {
+                    val stem = baseName.substringBeforeLast('.', baseName)
+                    val ext = baseName.substringAfterLast('.', "")
+                    if (ext.isEmpty()) "$stem.$suffix" else "$stem.$suffix.$ext"
+                }
+                val infoCandidate = infoDir.resolve("$name.trashinfo")
+                val fileCandidate = filesDir.resolve(name)
+                if (!Files.exists(fileCandidate)) {
+                    try {
+                        Files.writeString(
+                            infoCandidate, infoContent,
+                            java.nio.file.StandardOpenOption.CREATE_NEW,
+                            java.nio.file.StandardOpenOption.WRITE,
+                        )
+                        candidate = fileCandidate
+                        info = infoCandidate
+                    } catch (e: java.nio.file.FileAlreadyExistsException) {
+                        // Lost the race for this name; try the next suffix.
+                    }
+                }
+                suffix++
+                if (suffix > 10000) return null
+            }
+            val reservedCandidate = candidate
+            val reservedInfo = info!!
             try {
-                moveFile(source, candidate)
+                moveFile(source, reservedCandidate)
             } catch (e: Exception) {
-                Files.deleteIfExists(info)
+                Files.deleteIfExists(reservedInfo)
                 throw e
             }
             val mechanism = if (trashHome.fileName?.toString() == "Trash" &&
                 trashHome.parent?.fileName?.toString() == "share"
             ) "xdg-trash" else "app-trash"
-            TrashResult(candidate.toString(), info.toString(), mechanism)
+            TrashResult(reservedCandidate.toString(), reservedInfo.toString(), mechanism)
         } catch (e: Exception) {
             null
         }
@@ -150,12 +226,13 @@ object Trash {
                 [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
         """.trimIndent()
         val abs = source.toAbsolutePath()
+        val sizeBefore = try { Files.size(source) } catch (e: Exception) { null }
         val ok = runPowerShell(script, mapOf("REELISLE_TRASH_PATH" to abs.toString()))
         if (!ok || Files.exists(source)) return null
         // Locate the $R payload via its $I metadata (which records the original
         // path) so undo can move it back deterministically instead of relying
         // on Shell COM display names / DeletedFrom formatting.
-        val payload = findRecyclePayload(abs)
+        val payload = findRecyclePayload(abs, sizeBefore)
         return TrashResult(
             trashedPath = payload?.toString(),
             infoPath = null,
@@ -163,12 +240,60 @@ object Trash {
         )
     }
 
-    /** Find the $Recycle.Bin $R file whose $I metadata names [originalPath]. */
-    private fun findRecyclePayload(originalPath: Path): Path? {
+    /** Parsed $I metadata: original path + recorded payload size. */
+    internal data class RecycleInfo(val originalPath: String, val sizeBytes: Long)
+
+    /**
+     * Parse a Windows $Recycle.Bin $I file exactly (audit #19) instead of
+     * substring-searching its UTF-16 text (which matched e.g. "a.jpg"
+     * inside "xa.jpg" or a parent folder name). Layout: int64 version
+     * (1 = Vista..8.1 fixed 260-char path, 2 = Win10+ length-prefixed),
+     * int64 original size, int64 deletion FILETIME, then the UTF-16LE
+     * original path (v2 preceded by an int32 char count).
+     */
+    internal fun parseRecycleInfo(bytes: ByteArray): RecycleInfo? {
+        if (bytes.size < 24) return null
+        fun le64(off: Int): Long {
+            var v = 0L
+            for (i in 7 downTo 0) v = (v shl 8) or (bytes[off + i].toLong() and 0xFF)
+            return v
+        }
+        fun le32(off: Int): Int {
+            var v = 0
+            for (i in 3 downTo 0) v = (v shl 8) or (bytes[off + i].toInt() and 0xFF)
+            return v
+        }
+        val version = le64(0)
+        val size = le64(8)
+        val (charCount, pathOff) = when (version) {
+            1L -> 260 to 24
+            2L -> {
+                if (bytes.size < 28) return null
+                le32(24) to 28
+            }
+            else -> return null
+        }
+        if (charCount <= 0 || charCount > 32768) return null
+        val available = (bytes.size - pathOff) / 2
+        val take = minOf(charCount, available)
+        if (take <= 0) return null
+        val path = String(bytes, pathOff, take * 2, Charsets.UTF_16LE)
+            .trimEnd('\u0000')
+        if (path.isEmpty()) return null
+        return RecycleInfo(path, size)
+    }
+
+    /**
+     * Find the $Recycle.Bin $R payload whose $I metadata records exactly
+     * [originalPath] (case-insensitive, as Windows paths compare) and,
+     * when [expectedSize] is known, the same file size; the payload's
+     * actual size is cross-checked too. Newest match wins.
+     */
+    private fun findRecyclePayload(originalPath: Path, expectedSize: Long? = null): Path? {
         val root = originalPath.root ?: return null
         val bin = root.resolve("\$Recycle.Bin")
         if (!Files.isDirectory(bin)) return null
-        val target = originalPath.toString()
+        val target = originalPath.toAbsolutePath().normalize().toString()
         var best: Path? = null
         var bestTime = Long.MIN_VALUE
         try {
@@ -176,16 +301,28 @@ object Trash {
                 stream.filter { Files.isRegularFile(it) && it.fileName.toString().startsWith("\$I") }
                     .forEach { info ->
                         try {
-                            val text = String(Files.readAllBytes(info), Charsets.UTF_16LE)
-                            if (text.contains(target, ignoreCase = true)) {
-                                val payload = info.resolveSibling(
-                                    "\$R" + info.fileName.toString().substring(2),
-                                )
-                                if (Files.exists(payload)) {
-                                    val t = Files.getLastModifiedTime(info).toMillis()
-                                    if (t >= bestTime) { bestTime = t; best = payload }
-                                }
+                            val parsed = parseRecycleInfo(Files.readAllBytes(info))
+                                ?: return@forEach
+                            val recorded = try {
+                                Path.of(parsed.originalPath).toAbsolutePath().normalize().toString()
+                            } catch (e: Exception) {
+                                parsed.originalPath
                             }
+                            if (!recorded.equals(target, ignoreCase = true)) return@forEach
+                            if (expectedSize != null && parsed.sizeBytes != expectedSize) {
+                                return@forEach
+                            }
+                            val payload = info.resolveSibling(
+                                "\$R" + info.fileName.toString().substring(2),
+                            )
+                            if (!Files.exists(payload)) return@forEach
+                            if (Files.isRegularFile(payload) &&
+                                Files.size(payload) != parsed.sizeBytes
+                            ) {
+                                return@forEach
+                            }
+                            val t = Files.getLastModifiedTime(info).toMillis()
+                            if (t >= bestTime) { bestTime = t; best = payload }
                         } catch (e: Exception) {
                             // unreadable $I entry (other user / locked): skip
                         }
@@ -204,6 +341,28 @@ object Trash {
         val payload = result.trashedPath?.let { Path.of(it) }
             ?: findRecyclePayload(originalPath.toAbsolutePath())
         if (payload != null && Files.exists(payload)) {
+            // Cross-check the $I metadata: never restore a payload whose
+            // recorded original path / size does not match (audit #19).
+            val infoFile = payload.resolveSibling("\$I" + payload.fileName.toString().substring(2))
+            if (Files.isRegularFile(infoFile)) {
+                val parsed = try {
+                    parseRecycleInfo(Files.readAllBytes(infoFile))
+                } catch (e: Exception) {
+                    null
+                }
+                if (parsed != null) {
+                    val recorded = try {
+                        Path.of(parsed.originalPath).toAbsolutePath().normalize().toString()
+                    } catch (e: Exception) {
+                        parsed.originalPath
+                    }
+                    val wanted = originalPath.toAbsolutePath().normalize().toString()
+                    if (!recorded.equals(wanted, ignoreCase = true)) return false
+                    if (Files.isRegularFile(payload) && Files.size(payload) != parsed.sizeBytes) {
+                        return false
+                    }
+                }
+            }
             return try {
                 originalPath.parent?.let { Files.createDirectories(it) }
                 moveFile(payload, originalPath)

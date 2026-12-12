@@ -27,6 +27,9 @@ interface LibraryRepository : AutoCloseable {
 
     // Assets & search
     fun assets(filter: AssetFilter = AssetFilter()): List<Asset>
+    /** Total matches for [filter] ignoring limit/offset (audit #20). */
+    fun assetsTotal(filter: AssetFilter = AssetFilter()): Int =
+        assets(filter.copy(limit = 0, offset = 0)).size
     fun asset(id: Long): Asset?
     fun assetMeta(id: Long): AssetMeta?
     fun assetCount(): Int
