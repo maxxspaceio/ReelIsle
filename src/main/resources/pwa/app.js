@@ -300,8 +300,22 @@ function loadMore() {
     state.assets = state.assets.concat(data.items || []);
     state.offset = data.nextOffset != null ? data.nextOffset : state.assets.length;
     state.hasMore = !!data.hasMore;
+    if (state.filter.favorite && state.offset <= (data.items || []).length) {
+      saveFavoritesSnapshot(state.assets);
+    }
     renderGrid();
   }).catch(function () {
+    // Offline: favorites fall back to the local snapshot + SW image cache.
+    if (state.filter.favorite && !state.assets.length) {
+      var snapshot = loadFavoritesSnapshot();
+      if (snapshot && snapshot.items.length) {
+        state.assets = snapshot.items;
+        state.hasMore = false;
+        renderGrid();
+        toast('离线：正在显示已缓存的收藏');
+        return;
+      }
+    }
     $('gridEmpty').hidden = state.assets.length > 0;
     if (!state.assets.length) $('gridEmpty').textContent = '无法连接电脑，恢复后会自动刷新。';
   }).then(function () {
@@ -321,7 +335,8 @@ function renderGrid() {
     var ratingBadge = a.rating > 0
       ? '<span class="rating-badge">★' + a.rating + '</span>' : '';
     return '<button type="button" class="tile" data-index="' + i + '" aria-label="' + esc(a.fileName) + '">' +
-      '<img loading="lazy" src="/api/v1/assets/' + a.id + '/thumb?size=256" alt="">' +
+      '<img loading="lazy" src="/api/v1/assets/' + a.id + '/thumb?size=256&v=' +
+      (a.mtimeMs || 0) + '" alt="">' +
       fav + colorBadge + ratingBadge + badge + '</button>';
   }).join('');
   grid.innerHTML = html;
@@ -433,7 +448,7 @@ function renderDetail(asset, keepMedia) {
     var media = $('detailMedia');
     if (asset.mediaType === 'video') {
       media.innerHTML = '<video controls playsinline preload="metadata" ' +
-        'poster="/api/v1/assets/' + asset.id + '/thumb?size=512" ' +
+        'poster="/api/v1/assets/' + asset.id + '/thumb?size=512&v=' + (asset.mtimeMs || 0) + '" ' +
         'src="/api/v1/assets/' + asset.id + '/stream"></video>';
       $('transcodeBar').hidden = false;
       $('transcodeText').textContent = '若无法播放，可由电脑转码后播放。';
@@ -444,7 +459,8 @@ function renderDetail(asset, keepMedia) {
         $('transcodeText').textContent = '此视频编码无法直接播放，可由电脑转码。';
       }, true);
     } else {
-      media.innerHTML = '<img src="/api/v1/assets/' + asset.id + '/preview" alt="' + esc(asset.fileName) + '">';
+      media.innerHTML = '<img src="/api/v1/assets/' + asset.id + '/preview?v=' +
+        (asset.mtimeMs || 0) + '" alt="' + esc(asset.fileName) + '">';
       $('transcodeBar').hidden = true;
     }
   }
@@ -770,6 +786,121 @@ function queueUploads(files) {
   });
 }
 
+/* ---------------- Favorites offline cache ---------------- */
+
+var FAVORITES_CACHE = 'reelisle-favorites-v1';
+var FAVORITES_SNAPSHOT_KEY = 'reelisle.favorites.snapshot';
+var FAVORITES_MAX_ITEMS = 200;
+
+function swAvailable() {
+  return 'serviceWorker' in navigator && 'caches' in window &&
+    (location.protocol === 'https:' || location.hostname === 'localhost' ||
+     location.hostname === '127.0.0.1');
+}
+
+function favoriteImageUrls(asset) {
+  return [
+    '/api/v1/assets/' + asset.id + '/thumb?size=256&v=' + (asset.mtimeMs || 0),
+    '/api/v1/assets/' + asset.id + '/preview?v=' + (asset.mtimeMs || 0)
+  ];
+}
+
+function saveFavoritesSnapshot(items) {
+  try {
+    localStorage.setItem(FAVORITES_SNAPSHOT_KEY, JSON.stringify({
+      savedAt: Date.now(), items: items.slice(0, FAVORITES_MAX_ITEMS)
+    }));
+  } catch (e) { /* quota: snapshot is best-effort */ }
+}
+
+function loadFavoritesSnapshot() {
+  try {
+    var data = JSON.parse(localStorage.getItem(FAVORITES_SNAPSHOT_KEY) || 'null');
+    return data && data.items ? data : null;
+  } catch (e) { return null; }
+}
+
+function cacheFavorites() {
+  if (!swAvailable()) {
+    toast('离线缓存需要 HTTPS 入口，请先迁移到 HTTPS');
+    updateOfflineCacheStatus();
+    return Promise.resolve();
+  }
+  $('offlineCacheStatus').textContent = '正在缓存收藏…';
+  return api('/api/v1/assets?favorite=true&limit=500&offset=0').then(function (data) {
+    var items = (data.items || []).slice(0, FAVORITES_MAX_ITEMS);
+    saveFavoritesSnapshot(items);
+    return caches.open(FAVORITES_CACHE).then(function (cache) {
+      var urls = [];
+      items.forEach(function (a) { urls = urls.concat(favoriteImageUrls(a)); });
+      // Cache one by one so a single failure doesn't abort the batch.
+      var chain = Promise.resolve();
+      var ok = 0;
+      urls.forEach(function (url) {
+        chain = chain.then(function () {
+          return fetch(url, { credentials: 'same-origin' }).then(function (resp) {
+            if (resp.ok) { ok++; return cache.put(url, resp); }
+          }).catch(function () { /* skip */ });
+        });
+      });
+      return chain.then(function () { return evictFavoritesCache(cache); })
+        .then(function () {
+          toast('已缓存 ' + items.length + ' 件收藏（' + ok + ' 张图）');
+          updateOfflineCacheStatus();
+        });
+    });
+  }).catch(function () {
+    toast('缓存失败：无法连接电脑');
+    updateOfflineCacheStatus();
+  });
+}
+
+/* Cap: at most 2 entries per item * FAVORITES_MAX_ITEMS, oldest evicted first. */
+function evictFavoritesCache(cache) {
+  return cache.keys().then(function (keys) {
+    var excess = keys.length - FAVORITES_MAX_ITEMS * 2;
+    if (excess <= 0) return null;
+    var chain = Promise.resolve();
+    keys.slice(0, excess).forEach(function (req) {
+      chain = chain.then(function () { return cache.delete(req); });
+    });
+    return chain;
+  });
+}
+
+function clearFavoritesCache() {
+  var done = function () {
+    localStorage.removeItem(FAVORITES_SNAPSHOT_KEY);
+    toast('收藏离线缓存已清理');
+    updateOfflineCacheStatus();
+  };
+  if ('caches' in window) caches.delete(FAVORITES_CACHE).then(done, done);
+  else done();
+}
+
+function updateOfflineCacheStatus() {
+  var el = $('offlineCacheStatus');
+  if (!el) return;
+  if (!swAvailable()) {
+    el.textContent = isHttpLan()
+      ? '当前是 HTTP 访问，离线缓存不可用。迁移到 HTTPS 后可缓存收藏、离线查看。'
+      : '当前浏览器不支持离线缓存（Service Worker）。';
+    return;
+  }
+  var snapshot = loadFavoritesSnapshot();
+  var base = snapshot
+    ? '已缓存 ' + snapshot.items.length + ' 件收藏（' + fmtDate(snapshot.savedAt) + '）'
+    : '尚未缓存收藏。';
+  if (navigator.storage && navigator.storage.estimate) {
+    navigator.storage.estimate().then(function (est) {
+      el.textContent = base + ' 本机存储占用约 ' + fmtSize(est.usage || 0) +
+        '，上限 ' + FAVORITES_MAX_ITEMS + ' 件收藏。';
+    }).catch(function () { el.textContent = base; });
+  } else {
+    el.textContent = base;
+  }
+}
+
 /* ---------------- Realtime (SSE) ---------------- */
 
 function startEvents() {
@@ -854,7 +985,7 @@ function switchTab(name) {
   });
   if (name === 'folders') loadFolders();
   if (name === 'tags') loadTags();
-  if (name === 'me') loadSummary();
+  if (name === 'me') { loadSummary(); updateOfflineCacheStatus(); }
   window.scrollTo(0, 0);
 }
 
@@ -988,6 +1119,9 @@ function init() {
     }
   });
 
+  $('cacheFavoritesButton').addEventListener('click', cacheFavorites);
+  $('clearFavoritesButton').addEventListener('click', clearFavoritesCache);
+
   $('disconnectButton').addEventListener('click', function () {
     if (!confirm('断开与这台电脑的配对？之后需要重新扫码配对。')) return;
     api('/api/v1/device/self', { method: 'DELETE' })
@@ -1001,7 +1135,9 @@ function init() {
   window.addEventListener('offline', function () { setConnected(false); });
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(function () { /* HTTP 局域网下可能不可用 */ });
+    navigator.serviceWorker.register('/sw.js').catch(function () {
+      /* HTTP 局域网下不可用，Me 页与顶部横幅会说明并引导迁移 HTTPS */
+    });
   }
 
   var params = new URLSearchParams(location.search);

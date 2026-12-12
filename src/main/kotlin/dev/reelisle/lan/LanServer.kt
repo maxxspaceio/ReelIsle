@@ -914,6 +914,8 @@ fun Application.reelisleModule(
         get("/manifest.webmanifest") { call.respondPwaResource("manifest.webmanifest") }
         get("/sw.js") { call.respondPwaResource("sw.js") }
         get("/icon.svg") { call.respondPwaResource("icon.svg") }
+        get("/icon-192.png") { call.respondPwaResource("icon-192.png") }
+        get("/icon-512.png") { call.respondPwaResource("icon-512.png") }
         get("/favicon.ico") { call.respondPwaResource("icon.svg") }
 
         // Public certificate download (no private key material, LAN sources only)
@@ -1114,6 +1116,8 @@ private val PWA_CONTENT_TYPES = mapOf(
     "manifest.webmanifest" to ContentType("application", "manifest+json"),
     "sw.js" to ContentType("application", "javascript"),
     "icon.svg" to ContentType.Image.SVG,
+    "icon-192.png" to ContentType.Image.PNG,
+    "icon-512.png" to ContentType.Image.PNG,
 )
 
 private suspend fun ApplicationCall.respondPwaResource(name: String) {

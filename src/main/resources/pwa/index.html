@@ -10,7 +10,7 @@
 <title>映屿 ReelIsle</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -117,6 +117,15 @@
         <input id="uploadInput" type="file" accept="image/*,video/*" multiple hidden>
         <div id="uploadList"></div>
         <p class="hint">分片上传（每片 2 MB），中断后重新选择同一文件可断点续传；失败可重试。文件真实保存在电脑导入目录并自动索引，重名自动改名。</p>
+      </div>
+      <h2 class="section-title">收藏离线缓存</h2>
+      <div class="card upload-card">
+        <p id="offlineCacheStatus" class="hint">—</p>
+        <div class="upload-actions">
+          <button id="cacheFavoritesButton" type="button">缓存收藏到本机</button>
+          <button id="clearFavoritesButton" type="button">清理缓存</button>
+        </div>
+        <p class="hint">只缓存收藏的缩略图与预览图（上限 200 件，超出自动淘汰最旧的），断网时可看收藏列表与图片；视频不缓存原文件，离线只能看封面。离线缓存需要 HTTPS 入口，HTTP 访问时不可用，请按页面顶部提示迁移。</p>
       </div>
       <button id="disconnectButton" class="danger-btn" type="button">断开配对</button>
     </section>
