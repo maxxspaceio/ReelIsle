@@ -18,6 +18,9 @@ data class Suggestion(
     val status: String, // pending | accepted | rejected
     val model: String,
     val updatedAt: Long,
+    /** File version this suggestion was computed for (0 = legacy/unknown). */
+    val fileMtimeMs: Long = 0L,
+    val fileSizeBytes: Long = 0L,
 )
 
 data class Person(
@@ -50,7 +53,31 @@ data class QueueStats(
     val pending: Int get() = queued + running
 }
 
-data class AiJob(val assetId: Long, val kind: String) // clip | face | ocr
+data class AiJob(
+    val assetId: Long,
+    val kind: String, // clip | face | ocr
+    /** Attempt number of this run (1-based, incremented when picked up). */
+    val attempts: Int = 0,
+    /** File version the job was queued for (0 = unknown/legacy). */
+    val fileMtimeMs: Long = 0L,
+    val fileSizeBytes: Long = 0L,
+)
+
+/** Failed-job retry policy: bounded attempts with exponential backoff. */
+object AiRetryPolicy {
+    const val MAX_ATTEMPTS = 3
+    const val BASE_BACKOFF_MS = 30_000L
+    const val MAX_BACKOFF_MS = 30 * 60_000L
+
+    /** Delay before the next automatic retry, or null when attempts are exhausted. */
+    fun backoffMs(attempts: Int): Long? {
+        if (attempts >= MAX_ATTEMPTS) return null
+        val shift = (attempts - 1).coerceIn(0, 10)
+        return minOf(BASE_BACKOFF_MS shl shift, MAX_BACKOFF_MS)
+    }
+
+    fun isTerminal(attempts: Int): Boolean = attempts >= MAX_ATTEMPTS
+}
 
 /**
  * AI index in its own SQLite file (`<dataDir>/ai.db`), deliberately separate
@@ -121,8 +148,19 @@ class AiStore(dataDir: Path) : AutoCloseable {
                  PRIMARY KEY(asset_id, kind))""",
         )
         tx { ddl.forEach { exec(it) } }
+        // Additive migrations for databases created by older builds.
+        addColumnIfMissing("ai_jobs", "next_attempt_at", "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing("ai_jobs", "file_mtime_ms", "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing("ai_jobs", "file_size_bytes", "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing("suggestions", "file_mtime_ms", "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing("suggestions", "file_size_bytes", "INTEGER NOT NULL DEFAULT 0")
         // Jobs left 'running' by a crash/quit become queued again (resume).
         exec("UPDATE ai_jobs SET status='queued' WHERE status='running'")
+    }
+
+    private fun addColumnIfMissing(table: String, column: String, definition: String) {
+        val columns = query("PRAGMA table_info($table)") { it.getText(1) }
+        if (column !in columns) exec("ALTER TABLE $table ADD COLUMN $column $definition")
     }
 
     // ------------------------------------------------------------ low level
@@ -198,6 +236,9 @@ class AiStore(dataDir: Path) : AutoCloseable {
         tx {
             listOf("suggestions", "embeddings", "faces", "persons", "ocr_text", "ai_jobs", "ai_processed")
                 .forEach { exec("DELETE FROM $it") }
+            // Also forget persisted flags (paused etc.): a later re-enable
+            // must start unpaused, not inherit the pre-wipe state.
+            exec("DELETE FROM ai_meta")
         }
     }
 
@@ -206,7 +247,12 @@ class AiStore(dataDir: Path) : AutoCloseable {
             "suggestions" to countOf("suggestions"),
             "embeddings" to countOf("embeddings"),
             "faces" to countOf("faces WHERE excluded=0"),
-            "persons" to countOf("persons"),
+            // Same口径 as persons(): named groups plus groups with faces;
+            // empty unnamed orphans are not counted (and are cleaned up).
+            "persons" to countOf(
+                "persons p WHERE p.name IS NOT NULL OR EXISTS " +
+                    "(SELECT 1 FROM faces f WHERE f.person_id=p.id AND f.excluded=0)",
+            ),
             "ocr" to countOf("ocr_text"),
         )
     }
@@ -219,64 +265,135 @@ class AiStore(dataDir: Path) : AutoCloseable {
     /**
      * Enqueue [kinds] for assets whose file version differs from the last
      * processed version (or that were never processed). Returns how many
-     * jobs were newly queued. Already-queued/running jobs are untouched;
-     * done jobs for a changed file are re-queued.
+     * jobs were newly queued.
+     *
+     * Batched: two chunked IN queries load processed/job state for the
+     * whole library instead of 2 queries per asset+kind (N+1), and only
+     * rows that actually change are written — calling this on every UI
+     * refresh is cheap when nothing changed.
+     *
+     * Failure policy: a job that failed terminally (attempts exhausted)
+     * for the *same* file version is never auto re-queued; it needs a
+     * file change or the manual "retry failed" action. A job waiting out
+     * its backoff (status queued, next_attempt_at in the future) is left
+     * alone. Queued/running jobs only get their target version refreshed
+     * when the file changed underneath them.
      */
     fun enqueueChanged(
         assets: List<Triple<Long, Long, Long>>, // id, mtimeMs, sizeBytes
         kinds: List<String>,
     ): Int = lock.withLock {
-        var added = 0
+        if (assets.isEmpty() || kinds.isEmpty()) return@withLock 0
         val now = System.currentTimeMillis()
+        val ids = assets.map { it.first }
+        // (assetId, kind) -> (mtime, size) last processed successfully.
+        val processed = HashMap<Pair<Long, String>, Pair<Long, Long>>()
+        // (assetId, kind) -> (status, attempts, fileMtime, fileSize)
+        val jobs = HashMap<Pair<Long, String>, JobRow>()
+        for (chunk in ids.chunked(400)) {
+            val marks = chunk.joinToString(",") { "?" }
+            query(
+                "SELECT asset_id, kind, mtime_ms, size_bytes FROM ai_processed WHERE asset_id IN ($marks)",
+                chunk,
+            ) { Triple(it.getLong(0), it.getText(1), it.getLong(2) to it.getLong(3)) }
+                .forEach { (id, kind, version) -> processed[id to kind] = version }
+            query(
+                "SELECT asset_id, kind, status, attempts, file_mtime_ms, file_size_bytes " +
+                    "FROM ai_jobs WHERE asset_id IN ($marks)",
+                chunk,
+            ) {
+                Triple(
+                    it.getLong(0), it.getText(1),
+                    JobRow(it.getText(2), it.getLong(3).toInt(), it.getLong(4), it.getLong(5)),
+                )
+            }.forEach { (id, kind, row) -> jobs[id to kind] = row }
+        }
+        var added = 0
         tx {
             for ((assetId, mtime, size) in assets) {
                 for (kind in kinds) {
-                    val processed = queryOne(
-                        "SELECT mtime_ms, size_bytes FROM ai_processed WHERE asset_id=? AND kind=?",
-                        listOf(assetId, kind),
-                    ) { it.getLong(0) to it.getLong(1) }
-                    if (processed != null && processed.first == mtime && processed.second == size) continue
-                    val existing = queryOne(
-                        "SELECT status FROM ai_jobs WHERE asset_id=? AND kind=?",
-                        listOf(assetId, kind),
-                    ) { it.getText(0) }
-                    if (existing == "queued" || existing == "running") continue
-                    exec(
-                        """INSERT INTO ai_jobs(asset_id,kind,status,attempts,last_error,updated_at)
-                           VALUES(?,?,'queued',0,NULL,?)
-                           ON CONFLICT(asset_id,kind) DO UPDATE SET status='queued', attempts=0,
-                             last_error=NULL, updated_at=excluded.updated_at""",
-                        assetId, kind, now,
-                    )
-                    added++
+                    val key = assetId to kind
+                    val done = processed[key]
+                    if (done != null && done.first == mtime && done.second == size) continue
+                    val existing = jobs[key]
+                    when {
+                        existing == null -> {
+                            exec(
+                                """INSERT INTO ai_jobs(asset_id,kind,status,attempts,last_error,updated_at,
+                                     next_attempt_at,file_mtime_ms,file_size_bytes)
+                                   VALUES(?,?,'queued',0,NULL,?,0,?,?)""",
+                                assetId, kind, now, mtime, size,
+                            )
+                            added++
+                        }
+                        existing.status == "queued" || existing.status == "running" -> {
+                            // Refresh the target version only; attempts and
+                            // backoff are preserved.
+                            if (existing.fileMtimeMs != mtime || existing.fileSizeBytes != size) {
+                                exec(
+                                    "UPDATE ai_jobs SET file_mtime_ms=?, file_size_bytes=? WHERE asset_id=? AND kind=?",
+                                    mtime, size, assetId, kind,
+                                )
+                            }
+                        }
+                        existing.status == "failed" &&
+                            existing.fileMtimeMs == mtime && existing.fileSizeBytes == size &&
+                            AiRetryPolicy.isTerminal(existing.attempts) -> {
+                            // Same version, attempts exhausted: manual retry only.
+                        }
+                        else -> {
+                            // Done-but-file-changed, or failed for an older
+                            // version: queue afresh with attempts reset.
+                            exec(
+                                """UPDATE ai_jobs SET status='queued', attempts=0, last_error=NULL,
+                                     updated_at=?, next_attempt_at=0, file_mtime_ms=?, file_size_bytes=?
+                                   WHERE asset_id=? AND kind=?""",
+                                now, mtime, size, assetId, kind,
+                            )
+                            added++
+                        }
+                    }
                 }
             }
         }
         added
     }
 
-    /** Force re-queue everything for [kinds] (e.g. after model download). */
+    private data class JobRow(
+        val status: String, val attempts: Int, val fileMtimeMs: Long, val fileSizeBytes: Long,
+    )
+
+    /** Force re-queue everything for [kinds] (e.g. after model download). Batched like [enqueueChanged]. */
     fun enqueueAll(assetIds: List<Long>, kinds: List<String>, onlyMissing: Boolean): Int = lock.withLock {
-        var added = 0
+        if (assetIds.isEmpty() || kinds.isEmpty()) return@withLock 0
         val now = System.currentTimeMillis()
+        val processedDone = HashSet<Pair<Long, String>>()
+        val jobStatus = HashMap<Pair<Long, String>, String>()
+        for (chunk in assetIds.chunked(400)) {
+            val marks = chunk.joinToString(",") { "?" }
+            if (onlyMissing) {
+                query(
+                    "SELECT asset_id, kind FROM ai_processed WHERE status='done' AND asset_id IN ($marks)",
+                    chunk,
+                ) { it.getLong(0) to it.getText(1) }.forEach { processedDone.add(it) }
+            }
+            query(
+                "SELECT asset_id, kind, status FROM ai_jobs WHERE asset_id IN ($marks)", chunk,
+            ) { Triple(it.getLong(0), it.getText(1), it.getText(2)) }
+                .forEach { (id, kind, status) -> jobStatus[id to kind] = status }
+        }
+        var added = 0
         tx {
             for (assetId in assetIds) for (kind in kinds) {
-                if (onlyMissing) {
-                    val processed = queryOne(
-                        "SELECT COUNT(*) FROM ai_processed WHERE asset_id=? AND kind=? AND status='done'",
-                        listOf(assetId, kind),
-                    ) { it.getLong(0) } ?: 0
-                    if (processed > 0) continue
-                }
-                val existing = queryOne(
-                    "SELECT status FROM ai_jobs WHERE asset_id=? AND kind=?", listOf(assetId, kind),
-                ) { it.getText(0) }
+                val key = assetId to kind
+                if (onlyMissing && key in processedDone) continue
+                val existing = jobStatus[key]
                 if (existing == "queued" || existing == "running") continue
                 exec(
-                    """INSERT INTO ai_jobs(asset_id,kind,status,attempts,last_error,updated_at)
-                       VALUES(?,?,'queued',0,NULL,?)
+                    """INSERT INTO ai_jobs(asset_id,kind,status,attempts,last_error,updated_at,next_attempt_at)
+                       VALUES(?,?,'queued',0,NULL,?,0)
                        ON CONFLICT(asset_id,kind) DO UPDATE SET status='queued', attempts=0,
-                         last_error=NULL, updated_at=excluded.updated_at""",
+                         last_error=NULL, updated_at=excluded.updated_at, next_attempt_at=0""",
                     assetId, kind, now,
                 )
                 added++
@@ -285,15 +402,33 @@ class AiStore(dataDir: Path) : AutoCloseable {
         added
     }
 
-    fun nextJob(): AiJob? = lock.withLock {
+    /**
+     * Pick the next due job (backoff elapsed), marking it running and
+     * incrementing its attempt counter.
+     */
+    fun nextJob(nowMs: Long = System.currentTimeMillis()): AiJob? = lock.withLock {
         val job = queryOne(
-            "SELECT asset_id, kind FROM ai_jobs WHERE status='queued' ORDER BY updated_at, asset_id LIMIT 1",
-        ) { AiJob(it.getLong(0), it.getText(1)) } ?: return null
+            """SELECT asset_id, kind, attempts, file_mtime_ms, file_size_bytes FROM ai_jobs
+               WHERE status='queued' AND next_attempt_at<=? ORDER BY updated_at, asset_id LIMIT 1""",
+            listOf(nowMs),
+        ) {
+            AiJob(
+                it.getLong(0), it.getText(1), it.getLong(2).toInt() + 1,
+                it.getLong(3), it.getLong(4),
+            )
+        } ?: return null
         exec(
             "UPDATE ai_jobs SET status='running', attempts=attempts+1, updated_at=? WHERE asset_id=? AND kind=?",
-            System.currentTimeMillis(), job.assetId, job.kind,
+            nowMs, job.assetId, job.kind,
         )
         job
+    }
+
+    /** Earliest time a queued job becomes due again (for worker wake-up), null when none waiting. */
+    fun nextDueAt(): Long? = lock.withLock {
+        queryOne(
+            "SELECT MIN(next_attempt_at) FROM ai_jobs WHERE status='queued' AND next_attempt_at>0",
+        ) { it.longOrNull(0) }
     }
 
     fun finishJob(job: AiJob, mtimeMs: Long, sizeBytes: Long, error: String?) = lock.withLock {
@@ -301,8 +436,9 @@ class AiStore(dataDir: Path) : AutoCloseable {
         tx {
             if (error == null) {
                 exec(
-                    "UPDATE ai_jobs SET status='done', last_error=NULL, updated_at=? WHERE asset_id=? AND kind=?",
-                    now, job.assetId, job.kind,
+                    """UPDATE ai_jobs SET status='done', last_error=NULL, next_attempt_at=0,
+                         file_mtime_ms=?, file_size_bytes=?, updated_at=? WHERE asset_id=? AND kind=?""",
+                    mtimeMs, sizeBytes, now, job.assetId, job.kind,
                 )
                 exec(
                     """INSERT INTO ai_processed(asset_id,kind,mtime_ms,size_bytes,status,updated_at)
@@ -312,14 +448,41 @@ class AiStore(dataDir: Path) : AutoCloseable {
                     job.assetId, job.kind, mtimeMs, sizeBytes, now,
                 )
             } else {
-                // Failed jobs stay visible and are retried on next enqueue pass
-                // only when the file changes or the user re-queues manually.
-                exec(
-                    "UPDATE ai_jobs SET status='failed', last_error=?, updated_at=? WHERE asset_id=? AND kind=?",
-                    error.take(300), now, job.assetId, job.kind,
-                )
+                // Bounded automatic retry with backoff; once attempts are
+                // exhausted the job stays 'failed' for this file version
+                // until the file changes or the user retries manually.
+                val backoff = AiRetryPolicy.backoffMs(job.attempts)
+                if (backoff != null) {
+                    exec(
+                        """UPDATE ai_jobs SET status='queued', last_error=?, next_attempt_at=?,
+                             file_mtime_ms=?, file_size_bytes=?, updated_at=?
+                           WHERE asset_id=? AND kind=?""",
+                        error.take(300), now + backoff, mtimeMs, sizeBytes, now,
+                        job.assetId, job.kind,
+                    )
+                } else {
+                    exec(
+                        """UPDATE ai_jobs SET status='failed', last_error=?, next_attempt_at=0,
+                             file_mtime_ms=?, file_size_bytes=?, updated_at=?
+                           WHERE asset_id=? AND kind=?""",
+                        error.take(300), mtimeMs, sizeBytes, now, job.assetId, job.kind,
+                    )
+                }
             }
         }
+    }
+
+    /**
+     * Mark a job as not-processed because its model is missing: back to
+     * queued (due immediately, attempt not counted) instead of 'done', so
+     * it runs once the model is downloaded. Never records ai_processed.
+     */
+    fun deferJob(job: AiJob, reason: String) = lock.withLock {
+        exec(
+            """UPDATE ai_jobs SET status='queued', attempts=MAX(0, attempts-1),
+                 last_error=?, next_attempt_at=0, updated_at=? WHERE asset_id=? AND kind=?""",
+            reason.take(300), System.currentTimeMillis(), job.assetId, job.kind,
+        )
     }
 
     fun queueStats(): QueueStats = lock.withLock {
@@ -334,10 +497,13 @@ class AiStore(dataDir: Path) : AutoCloseable {
         )
     }
 
+    /** Manual retry: reset attempts/backoff for terminally failed jobs. */
     fun requeueFailed(): Int = lock.withLock {
         val n = countOf("ai_jobs WHERE status='failed'")
-        exec("UPDATE ai_jobs SET status='queued', attempts=0, updated_at=? WHERE status='failed'",
-            System.currentTimeMillis())
+        exec(
+            "UPDATE ai_jobs SET status='queued', attempts=0, next_attempt_at=0, updated_at=? WHERE status='failed'",
+            System.currentTimeMillis(),
+        )
         n
     }
 
@@ -348,7 +514,12 @@ class AiStore(dataDir: Path) : AutoCloseable {
      * rejected stay rejected (never re-suggested); accepted ones stay
      * accepted. Pending rows for categories no longer suggested are dropped.
      */
-    fun saveSuggestions(assetId: Long, fresh: List<Suggestion>) = lock.withLock {
+    fun saveSuggestions(
+        assetId: Long,
+        fresh: List<Suggestion>,
+        fileMtimeMs: Long = 0L,
+        fileSizeBytes: Long = 0L,
+    ) = lock.withLock {
         tx {
             val existing = query(
                 "SELECT category, status FROM suggestions WHERE asset_id=?", listOf(assetId),
@@ -364,16 +535,21 @@ class AiStore(dataDir: Path) : AutoCloseable {
                 if (prev == "rejected" || prev == "accepted") {
                     // Refresh scores but keep the user's decision.
                     exec(
-                        "UPDATE suggestions SET confidence=?, similarity=?, model=?, updated_at=? WHERE asset_id=? AND category=?",
-                        s.confidence, s.similarity, s.model, s.updatedAt, assetId, s.category,
+                        "UPDATE suggestions SET confidence=?, similarity=?, model=?, updated_at=?, " +
+                            "file_mtime_ms=?, file_size_bytes=? WHERE asset_id=? AND category=?",
+                        s.confidence, s.similarity, s.model, s.updatedAt,
+                        fileMtimeMs, fileSizeBytes, assetId, s.category,
                     )
                 } else {
                     exec(
-                        """INSERT INTO suggestions(asset_id,category,confidence,similarity,status,model,updated_at)
-                           VALUES(?,?,?,?, 'pending', ?, ?)
+                        """INSERT INTO suggestions(asset_id,category,confidence,similarity,status,model,updated_at,
+                             file_mtime_ms,file_size_bytes)
+                           VALUES(?,?,?,?, 'pending', ?, ?, ?, ?)
                            ON CONFLICT(asset_id,category) DO UPDATE SET confidence=excluded.confidence,
-                             similarity=excluded.similarity, model=excluded.model, updated_at=excluded.updated_at""",
+                             similarity=excluded.similarity, model=excluded.model, updated_at=excluded.updated_at,
+                             file_mtime_ms=excluded.file_mtime_ms, file_size_bytes=excluded.file_size_bytes""",
                         assetId, s.category, s.confidence, s.similarity, s.model, s.updatedAt,
+                        fileMtimeMs, fileSizeBytes,
                     )
                 }
             }
@@ -384,26 +560,45 @@ class AiStore(dataDir: Path) : AutoCloseable {
         assetId = stmt.getLong(0), category = stmt.getText(1),
         confidence = stmt.getDouble(2), similarity = stmt.getDouble(3),
         status = stmt.getText(4), model = stmt.getText(5), updatedAt = stmt.getLong(6),
+        fileMtimeMs = stmt.getLong(7), fileSizeBytes = stmt.getLong(8),
     )
+
+    private val suggestionColumns =
+        "asset_id,category,confidence,similarity,status,model,updated_at,file_mtime_ms,file_size_bytes"
 
     fun suggestionsForAsset(assetId: Long): List<Suggestion> = lock.withLock {
         query(
-            """SELECT asset_id,category,confidence,similarity,status,model,updated_at
-               FROM suggestions WHERE asset_id=? ORDER BY confidence DESC""",
+            "SELECT $suggestionColumns FROM suggestions WHERE asset_id=? ORDER BY confidence DESC",
             listOf(assetId), ::mapSuggestion,
         )
     }
 
-    fun pendingSuggestions(category: String? = null, limit: Int = 500): List<Suggestion> = lock.withLock {
+    fun pendingSuggestions(
+        category: String? = null,
+        limit: Int = 500,
+        offset: Int = 0,
+    ): List<Suggestion> = lock.withLock {
         if (category == null) query(
-            """SELECT asset_id,category,confidence,similarity,status,model,updated_at
-               FROM suggestions WHERE status='pending' ORDER BY confidence DESC LIMIT ?""",
-            listOf(limit), ::mapSuggestion,
+            "SELECT $suggestionColumns FROM suggestions WHERE status='pending' " +
+                "ORDER BY confidence DESC, asset_id, category LIMIT ? OFFSET ?",
+            listOf(limit, offset), ::mapSuggestion,
         ) else query(
-            """SELECT asset_id,category,confidence,similarity,status,model,updated_at
-               FROM suggestions WHERE status='pending' AND category=? ORDER BY confidence DESC LIMIT ?""",
-            listOf(category, limit), ::mapSuggestion,
+            "SELECT $suggestionColumns FROM suggestions WHERE status='pending' AND category=? " +
+                "ORDER BY confidence DESC, asset_id, category LIMIT ? OFFSET ?",
+            listOf(category, limit, offset), ::mapSuggestion,
         )
+    }
+
+    /** Every pending suggestion (paged internally), for batch accept/reject. */
+    fun allPendingSuggestions(category: String? = null): List<Suggestion> {
+        val out = ArrayList<Suggestion>()
+        var offset = 0
+        while (true) {
+            val page = pendingSuggestions(category, 500, offset)
+            out.addAll(page)
+            if (page.size < 500) return out
+            offset += page.size
+        }
     }
 
     fun pendingCountByCategory(): Map<String, Int> = lock.withLock {
@@ -427,6 +622,60 @@ class AiStore(dataDir: Path) : AutoCloseable {
             status, System.currentTimeMillis(), assetId, category,
         )
     }
+
+    /** Batch status update in one transaction; returns rows actually updated. */
+    fun setSuggestionStatuses(items: Collection<Pair<Long, String>>, status: String): Int =
+        lock.withLock {
+            var updated = 0
+            val now = System.currentTimeMillis()
+            tx {
+                for ((assetId, category) in items) {
+                    val exists = queryOne(
+                        "SELECT COUNT(*) FROM suggestions WHERE asset_id=? AND category=? AND status='pending'",
+                        listOf(assetId, category),
+                    ) { it.getLong(0) } ?: 0
+                    if (exists > 0) {
+                        exec(
+                            "UPDATE suggestions SET status=?, updated_at=? WHERE asset_id=? AND category=?",
+                            status, now, assetId, category,
+                        )
+                        updated++
+                    }
+                }
+            }
+            updated
+        }
+
+    /**
+     * Keep suggestion state in sync with manual tag edits: adding a tag
+     * that matches a category marks the suggestion accepted (even if it
+     * was rejected — the user just applied it by hand); removing such a
+     * tag returns an accepted suggestion to pending so it can be
+     * re-decided instead of claiming "accepted" with no tag present.
+     */
+    fun syncTagDecision(assetIds: Collection<Long>, category: String, tagPresent: Boolean) =
+        lock.withLock {
+            if (assetIds.isEmpty()) return@withLock
+            val now = System.currentTimeMillis()
+            tx {
+                for (chunk in assetIds.chunked(400)) {
+                    val marks = chunk.joinToString(",") { "?" }
+                    if (tagPresent) {
+                        exec(
+                            "UPDATE suggestions SET status='accepted', updated_at=? " +
+                                "WHERE category=? AND status!='accepted' AND asset_id IN ($marks)",
+                            now, category, *chunk.map { it as Any? }.toTypedArray(),
+                        )
+                    } else {
+                        exec(
+                            "UPDATE suggestions SET status='pending', updated_at=? " +
+                                "WHERE category=? AND status='accepted' AND asset_id IN ($marks)",
+                            now, category, *chunk.map { it as Any? }.toTypedArray(),
+                        )
+                    }
+                }
+            }
+        }
 
     // ------------------------------------------------------------ embeddings
 
@@ -499,17 +748,86 @@ class AiStore(dataDir: Path) : AutoCloseable {
         }
     }
 
-    /** Split selected faces of a person into a new unnamed person. Returns new id. */
-    fun splitFaces(faceIds: Collection<Long>): Long = lock.withLock {
-        if (faceIds.isEmpty()) return@withLock -1L
-        tx {
-            val newId = insert(
-                "INSERT INTO persons(name, created_at) VALUES(NULL,?)", System.currentTimeMillis(),
-            )
-            for (faceId in faceIds) {
-                exec("UPDATE faces SET person_id=? WHERE id=? AND excluded=0", newId, faceId)
+    /**
+     * Split selected faces into a new unnamed person. Returns new id, or
+     * -1 (changing nothing) when any face is missing/excluded or — when
+     * [expectedPersonId] is given — does not belong to that person. This
+     * guards against stale UI selections splitting another person's faces.
+     */
+    fun splitFaces(faceIds: Collection<Long>, expectedPersonId: Long? = null): Long =
+        lock.withLock {
+            val ids = faceIds.distinct()
+            if (ids.isEmpty()) return@withLock -1L
+            tx {
+                val owners = ArrayList<Long>()
+                for (faceId in ids) {
+                    val owner = queryOne(
+                        "SELECT person_id FROM faces WHERE id=? AND excluded=0", listOf(faceId),
+                    ) { it.longOrNull(0) }
+                    // queryOne returns null both for "no row" and NULL owner;
+                    // distinguish via a count check.
+                    val exists = queryOne(
+                        "SELECT COUNT(*) FROM faces WHERE id=? AND excluded=0", listOf(faceId),
+                    ) { it.getLong(0) } ?: 0
+                    if (exists == 0L) return@tx -1L
+                    if (expectedPersonId != null && owner != expectedPersonId) return@tx -1L
+                    if (owner != null) owners.add(owner)
+                }
+                val newId = insert(
+                    "INSERT INTO persons(name, created_at) VALUES(NULL,?)", System.currentTimeMillis(),
+                )
+                for (faceId in ids) {
+                    exec("UPDATE faces SET person_id=? WHERE id=? AND excluded=0", newId, faceId)
+                }
+                // Only the source persons can have been emptied by the split.
+                cleanupOrphanPersons(owners)
+                newId
             }
-            newId
+        }
+
+    /**
+     * Delete the given unnamed persons if they have no remaining
+     * (non-excluded) faces, so exclusions/splits/re-detection never
+     * leave orphan groups behind. Named persons are kept even when
+     * empty (user-created identity). Caller must hold [lock].
+     *
+     * Deliberately scoped to [candidateIds] (the persons the current
+     * operation may have emptied) instead of sweeping the whole table:
+     * a global sweep also deleted freshly created unnamed persons that
+     * simply had no faces YET — e.g. createPerson() for two groups,
+     * then replaceFaces() for the first group deleted the second
+     * group, and replaceFaces() for it then failed the faces.person_id
+     * FOREIGN KEY. Empty unnamed rows are invisible in persons() /
+     * counts() anyway, so not sweeping unrelated rows is harmless.
+     */
+    private fun cleanupOrphanPersons(candidateIds: Collection<Long>) {
+        for (personId in candidateIds.distinct()) {
+            if (personId <= 0) continue
+            exec(
+                """UPDATE faces SET person_id=NULL WHERE excluded=1 AND person_id=?
+                     AND EXISTS (SELECT 1 FROM persons p WHERE p.id=? AND p.name IS NULL)
+                     AND NOT EXISTS
+                        (SELECT 1 FROM faces f WHERE f.person_id=? AND f.excluded=0)""",
+                personId, personId, personId,
+            )
+            exec(
+                """DELETE FROM persons WHERE id=? AND name IS NULL AND NOT EXISTS
+                     (SELECT 1 FROM faces f WHERE f.person_id=persons.id AND f.excluded=0)""",
+                personId,
+            )
+        }
+    }
+
+    /** Excluded face boxes for an asset (with the person they were removed from). */
+    fun excludedBoxes(assetId: Long): List<Pair<FloatArray, Long?>> = lock.withLock {
+        query(
+            "SELECT x,y,w,h,person_id FROM faces WHERE asset_id=? AND excluded=1",
+            listOf(assetId),
+        ) {
+            floatArrayOf(
+                it.getDouble(0).toFloat(), it.getDouble(1).toFloat(),
+                it.getDouble(2).toFloat(), it.getDouble(3).toFloat(),
+            ) to it.longOrNull(4)
         }
     }
 
@@ -550,6 +868,13 @@ class AiStore(dataDir: Path) : AutoCloseable {
                     it.getDouble(2).toFloat(), it.getDouble(3).toFloat(),
                 )
             }
+            // Persons owning this asset's current faces: re-detection may
+            // empty their group, so they are orphan-cleanup candidates.
+            val previousOwners = query(
+                "SELECT DISTINCT person_id FROM faces " +
+                    "WHERE asset_id=? AND excluded=0 AND person_id IS NOT NULL",
+                listOf(assetId),
+            ) { it.getLong(0) }
             exec("DELETE FROM faces WHERE asset_id=? AND excluded=0", assetId)
             val now = System.currentTimeMillis()
             fresh.forEachIndexed { i, face ->
@@ -557,14 +882,38 @@ class AiStore(dataDir: Path) : AutoCloseable {
                     iou(box, floatArrayOf(face.x, face.y, face.w, face.h)) > 0.3f
                 }
                 if (suppressed) return@forEachIndexed
+                // Only positive ids are persons; 0/negative means unassigned.
+                val personId = face.personId?.takeIf { it > 0 }
+                if (personId != null) {
+                    // The clustering step assigns person ids before this
+                    // call (createPerson / centroid match), but the row
+                    // may be gone by now (merged/deleted from the UI
+                    // while inference ran, or never created by the
+                    // caller). Recreate it as an unnamed group instead
+                    // of failing the whole replace on the
+                    // faces.person_id FOREIGN KEY and losing the faces.
+                    exec(
+                        "INSERT OR IGNORE INTO persons(id,name,created_at) VALUES(?,NULL,?)",
+                        personId, now,
+                    )
+                }
                 exec(
                     """INSERT INTO faces(asset_id,person_id,x,y,w,h,score,embedding,excluded,created_at)
                        VALUES(?,?,?,?,?,?,?,?,0,?)""",
-                    assetId, face.personId, face.x.toDouble(), face.y.toDouble(),
+                    assetId, personId, face.x.toDouble(), face.y.toDouble(),
                     face.w.toDouble(), face.h.toDouble(), face.score,
                     embeddings.getOrNull(i)?.let { floatsToBytes(it) }, now,
                 )
             }
+            // Re-detection may have emptied a group (faces moved/suppressed):
+            // do not leave orphan unnamed persons behind. Scoped to the
+            // previous owners plus the fresh assignments (a fresh person
+            // whose only face was suppressed is an orphan too) — never a
+            // global sweep, which would delete unrelated persons that
+            // were created but have no faces yet.
+            cleanupOrphanPersons(
+                previousOwners + fresh.mapNotNull { it.personId?.takeIf { id -> id > 0 } },
+            )
         }
     }
 
@@ -598,17 +947,31 @@ class AiStore(dataDir: Path) : AutoCloseable {
         ) { it.getLong(0) }
     }
 
-    /** Remove a face from its person permanently (persisted exclusion). */
+    /**
+     * Remove a face from its person permanently (persisted exclusion).
+     * person_id is kept on the excluded row so re-detection can match the
+     * exclusion to that person before clustering; all person queries
+     * filter excluded=0.
+     */
     fun excludeFace(faceId: Long) = lock.withLock {
-        exec("UPDATE faces SET excluded=1, person_id=NULL WHERE id=?", faceId)
+        tx {
+            val owner = queryOne(
+                "SELECT person_id FROM faces WHERE id=?", listOf(faceId),
+            ) { it.longOrNull(0) }
+            exec("UPDATE faces SET excluded=1 WHERE id=?", faceId)
+            cleanupOrphanPersons(listOfNotNull(owner))
+        }
     }
 
     /** Remove all faces of [assetId] from [personId] permanently. */
     fun excludeAssetFromPerson(assetId: Long, personId: Long) = lock.withLock {
-        exec(
-            "UPDATE faces SET excluded=1, person_id=NULL WHERE asset_id=? AND person_id=?",
-            assetId, personId,
-        )
+        tx {
+            exec(
+                "UPDATE faces SET excluded=1 WHERE asset_id=? AND person_id=?",
+                assetId, personId,
+            )
+            cleanupOrphanPersons(listOf(personId))
+        }
     }
 
     // ------------------------------------------------------------ OCR

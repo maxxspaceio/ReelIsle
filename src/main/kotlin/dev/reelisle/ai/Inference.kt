@@ -53,10 +53,23 @@ internal object Ort {
 
 /** Image loading / tensor conversion shared by the engines. */
 internal object ImageTensor {
-    fun load(file: File): BufferedImage? = try {
-        ImageIO.read(file)
-    } catch (e: Exception) {
-        null
+    /**
+     * Load and apply EXIF orientation (JPEG APP1 / TIFF IFD0 tag 0x0112),
+     * so portrait phone photos are upright for CLIP/face/OCR instead of
+     * sideways. Files without EXIF (PNG, generated thumbnails) pass through.
+     */
+    fun load(file: File): BufferedImage? {
+        val image = try {
+            ImageIO.read(file)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        val orientation = try {
+            ExifOrientation.read(file)
+        } catch (e: Exception) {
+            1
+        }
+        return if (orientation in 2..8) ExifOrientation.apply(image, orientation) else image
     }
 
     fun resize(image: BufferedImage, width: Int, height: Int): BufferedImage {
@@ -674,26 +687,180 @@ class OcrEngine(detPath: Path, recPath: Path, keysPath: Path) : AutoCloseable {
 
 /**
  * Mask long digit sequences (bank card / ID numbers) before OCR text is
- * stored or shown. Sequences of 12+ digits (allowing spaces/dashes between
- * groups) keep only the last 4 digits. Shorter numbers (amounts, dates,
- * phone-length 11 digits) are left readable but phone numbers are masked
- * too when they look like CN mobile numbers.
+ * stored or shown. Sequences of 12+ digits keep only the last 4 digits;
+ * CN mobile numbers (continuous or grouped) keep first 3 + last 4.
+ *
+ * OCR of Chinese documents routinely emits full-width digits (０-９),
+ * full-width spaces, tabs, line breaks inside a number, dot separators
+ * (6222.0212.3456.7890) and grouped mobiles (138 0013 8000) — all of
+ * these are normalised/treated as part of the run so nothing leaks.
+ * Shorter numbers (amounts, dates) stay readable: a run is only masked
+ * at 12+ digits, and a date like 2026-12-12 (8 digits) is untouched.
  */
 object SensitiveMask {
-    // Digit runs with grouping separators; OCR may also misread a digit as
-    // '/' or '-', splitting one card number into two groups — treat those
-    // separators as part of the run so the tail cannot leak.
-    private val longDigits = Regex("""\d[\d \-/]{10,}\d""")
-    private val mobile = Regex("""(?<!\d)1[3-9]\d{9}(?!\d)""")
+    // ONE separator character that may appear inside a printed number:
+    // space, tab, newline/CR, full-width space, dash (half/full width),
+    // slash, dot (half/full width), middle dot, underscore.
+    // NOTE: SEP must stay a bare character class with no quantifier of
+    // its own — writing SEP as "[...]{1,3}" and then "SEP?" makes the
+    // "?" a lazy-quantifier marker, not "optional", so a separator
+    // became mandatory between EVERY digit and continuous/grouped
+    // card numbers (6222021234567890123, 6222.0212.3456.7890) leaked
+    // unmasked. Quantifiers belong at each use site below.
+    private const val SEP = """[ \t\r\n\u3000\-－/／.．·_]"""
+    private const val DIGIT = "[0-9]"
+    // A digit run of 12+ digits: starts and ends with a digit, with
+    // 0-3 separator chars between consecutive digits (0 = continuous,
+    // 1 = grouped 6222 0212 / 6222.0212 / tab / newline / full-width
+    // space, up to 3 = "6222 - 0212" or a CRLF line break). Shorter
+    // runs (dates 2026-12-12, amounts 1234.56, 8-digit ids) never
+    // reach 12 digits and stay readable.
+    private val longDigits = Regex("""$DIGIT(?:${SEP}{0,3}$DIGIT){11,}""")
+    // CN mobile: 11 digits starting 1[3-9], continuous or grouped with
+    // the same separators in ANY grouping (138 0013 8000, 138-0013-8000,
+    // 1380013 8000, full-width digits/spaces after normalisation).
+    // Runs after longDigits, so an 11-digit prefix of a 12+ digit
+    // card/ID number is already masked and cannot match here.
+    private val mobile = Regex("""(?<![0-9])1[3-9](?:${SEP}{0,3}$DIGIT){9}(?![0-9])""")
+
+    /** Full-width digits/punctuation -> half-width, for matching only. */
+    internal fun normalizeFullWidth(text: String): String {
+        val sb = StringBuilder(text.length)
+        for (ch in text) {
+            sb.append(
+                when (ch) {
+                    in '０'..'９' -> '0' + (ch - '０')
+                    '．' -> '.'
+                    '－' -> '-'
+                    '／' -> '/'
+                    else -> ch
+                },
+            )
+        }
+        return sb.toString()
+    }
 
     fun mask(text: String): String {
-        var out = longDigits.replace(text) { match ->
+        // Match on the normalised text; masked output uses half-width
+        // digits, unmasked spans keep the normalised form (full-width
+        // digits elsewhere become half-width — acceptable for an index).
+        var out = normalizeFullWidth(text)
+        out = longDigits.replace(out) { match ->
             val digits = match.value.filter { it.isDigit() }
             if (digits.length >= 12) "**** **** **** " + digits.takeLast(4) else match.value
         }
         out = mobile.replace(out) { match ->
-            match.value.take(3) + "****" + match.value.takeLast(4)
+            val digits = match.value.filter { it.isDigit() }
+            if (digits.length == 11) digits.take(3) + "****" + digits.takeLast(4) else match.value
         }
+        return out
+    }
+}
+
+/**
+ * Minimal EXIF orientation reader/applier (no external dependency):
+ * parses JPEG APP1 "Exif\0\0" TIFF header, IFD0 tag 0x0112.
+ */
+object ExifOrientation {
+    fun read(file: File): Int {
+        file.inputStream().buffered().use { input ->
+            val head = ByteArray(2)
+            if (input.read(head) != 2) return 1
+            // JPEG SOI
+            if (head[0] != 0xFF.toByte() || head[1] != 0xD8.toByte()) return 1
+            while (true) {
+                var marker = input.read()
+                if (marker < 0) return 1
+                if (marker != 0xFF) return 1
+                marker = input.read()
+                if (marker < 0) return 1
+                // Standalone markers without length.
+                if (marker == 0xD8 || marker in 0xD0..0xD7 || marker == 0x01) continue
+                if (marker == 0xDA) return 1 // start of scan: no EXIF found
+                val lenBytes = ByteArray(2)
+                if (input.read(lenBytes) != 2) return 1
+                val length = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
+                if (length < 2) return 1
+                val payload = ByteArray(length - 2)
+                var read = 0
+                while (read < payload.size) {
+                    val n = input.read(payload, read, payload.size - read)
+                    if (n < 0) return 1
+                    read += n
+                }
+                if (marker == 0xE1 && payload.size > 6 &&
+                    payload[0] == 'E'.code.toByte() && payload[1] == 'x'.code.toByte() &&
+                    payload[2] == 'i'.code.toByte() && payload[3] == 'f'.code.toByte() &&
+                    payload[4] == 0.toByte() && payload[5] == 0.toByte()
+                ) {
+                    return parseTiff(payload, 6)
+                }
+            }
+        }
+    }
+
+    private fun parseTiff(bytes: ByteArray, offset: Int): Int {
+        if (offset + 8 > bytes.size) return 1
+        val littleEndian = when {
+            bytes[offset] == 'I'.code.toByte() && bytes[offset + 1] == 'I'.code.toByte() -> true
+            bytes[offset] == 'M'.code.toByte() && bytes[offset + 1] == 'M'.code.toByte() -> false
+            else -> return 1
+        }
+        fun u16(at: Int): Int {
+            if (at + 2 > bytes.size) return -1
+            val a = bytes[at].toInt() and 0xFF
+            val b = bytes[at + 1].toInt() and 0xFF
+            return if (littleEndian) a or (b shl 8) else (a shl 8) or b
+        }
+        fun u32(at: Int): Long {
+            if (at + 4 > bytes.size) return -1
+            var v = 0L
+            for (i in 0 until 4) {
+                val byte = bytes[at + i].toLong() and 0xFF
+                v = if (littleEndian) v or (byte shl (8 * i)) else (v shl 8) or byte
+            }
+            return v
+        }
+        if (u16(offset + 2) != 42) return 1
+        val ifd0 = offset + u32(offset + 4).toInt()
+        if (ifd0 < offset || ifd0 + 2 > bytes.size) return 1
+        val entries = u16(ifd0)
+        if (entries < 0 || entries > 512) return 1
+        for (i in 0 until entries) {
+            val entry = ifd0 + 2 + i * 12
+            if (entry + 12 > bytes.size) break
+            if (u16(entry) == 0x0112) {
+                val value = u16(entry + 8) // SHORT stored inline
+                return if (value in 1..8) value else 1
+            }
+        }
+        return 1
+    }
+
+    /** Return an upright copy for EXIF orientation 2..8 (1 = unchanged). */
+    fun apply(image: BufferedImage, orientation: Int): BufferedImage {
+        if (orientation !in 2..8) return image
+        val w = image.width
+        val h = image.height
+        val swap = orientation in 5..8
+        val outW = if (swap) h else w
+        val outH = if (swap) w else h
+        val out = BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB)
+        val g = out.createGraphics()
+        // Affine transform mapping source pixels to upright destination.
+        val transform = when (orientation) {
+            2 -> java.awt.geom.AffineTransform(-1.0, 0.0, 0.0, 1.0, w.toDouble(), 0.0)
+            3 -> java.awt.geom.AffineTransform(-1.0, 0.0, 0.0, -1.0, w.toDouble(), h.toDouble())
+            4 -> java.awt.geom.AffineTransform(1.0, 0.0, 0.0, -1.0, 0.0, h.toDouble())
+            5 -> java.awt.geom.AffineTransform(0.0, 1.0, 1.0, 0.0, 0.0, 0.0)
+            6 -> java.awt.geom.AffineTransform(0.0, 1.0, -1.0, 0.0, h.toDouble(), 0.0)
+            7 -> java.awt.geom.AffineTransform(0.0, -1.0, -1.0, 0.0, h.toDouble(), w.toDouble())
+            8 -> java.awt.geom.AffineTransform(0.0, -1.0, 1.0, 0.0, 0.0, w.toDouble())
+            else -> java.awt.geom.AffineTransform()
+        }
+        g.transform = transform
+        g.drawImage(image, 0, 0, null)
+        g.dispose()
         return out
     }
 }

@@ -45,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -197,7 +198,7 @@ fun DetailPanel(state: AppState, asset: Asset) {
                 placeholder = { Text("新标签", fontSize = 12.sp) },
                 singleLine = true,
                 shape = RoundedCornerShape(9.dp),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).trackTextFocus(state),
             )
             Spacer(Modifier.width(8.dp))
             Button(onClick = { state.addTag(listOf(asset.id), newTag); newTag = "" }, shape = RoundedCornerShape(9.dp)) {
@@ -375,11 +376,17 @@ fun ImageViewer(state: AppState, asset: Asset) {
     var preview by remember(asset.id) { mutableStateOf<File?>(null) }
     var viewport by remember { mutableStateOf(androidx.compose.ui.geometry.Size.Zero) }
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
+    // Request focus immediately, not after the preview finishes loading,
+    // so Esc/arrow keys work from the first frame.
+    LaunchedEffect(Unit) {
+        try {
+            focusRequester.requestFocus()
+        } catch (e: Exception) { /* dialog closing */ }
+    }
     LaunchedEffect(asset.id) {
         preview = withContext(Dispatchers.IO) {
             try { state.repo.previewPath(asset)?.toFile() } catch (e: Exception) { null }
         }
-        focusRequester.requestFocus()
     }
     fun zoomAt(cursor: Offset, factor: Float) {
         val newScale = (scale * factor).coerceIn(0.5f, 8f)
@@ -479,8 +486,19 @@ private fun TextButtonLight(text: String, onClick: () -> Unit) {
 /** Player creation can fail when mpv natives are missing (dev builds);
  *  degrade to a message instead of crashing the whole window. */
 @Composable
-fun rememberSafeMediampPlayer(): MediampPlayer? =
-    remember { try { MediampPlayer(Unit) } catch (e: Throwable) { null } }
+fun rememberSafeMediampPlayer(): MediampPlayer? {
+    val player = remember { try { MediampPlayer(Unit) } catch (e: Throwable) { null } }
+    // Release native mpv resources when the viewer/mini/hover leaves
+    // composition instead of leaking a player per open.
+    DisposableEffect(player) {
+        onDispose {
+            try {
+                (player as? AutoCloseable)?.close()
+            } catch (e: Throwable) { /* already released */ }
+        }
+    }
+    return player
+}
 
 
 @Composable
@@ -508,16 +526,26 @@ fun VideoPlayer(state: AppState, asset: Asset) {
     val scope = rememberCoroutineScope()
     val playerState by player.state.collectAsState()
     val positionMs by player.currentPositionMillis.collectAsState()
-    var speed by remember(asset.id) { mutableFloatStateOf(1f) }
+    // Speed is shared state so viewer <-> mini player stay consistent.
+    val speed = state.playbackSpeed
     var scrubbing by remember(asset.id) { mutableStateOf<Float?>(null) }
     var scrubFrame by remember(asset.id) { mutableStateOf<File?>(null) }
     val durationMs = (asset.durationMs ?: 0L).coerceAtLeast(1L)
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
 
+    LaunchedEffect(Unit) {
+        try {
+            focusRequester.requestFocus()
+        } catch (e: Exception) { /* dialog closing */ }
+    }
     LaunchedEffect(asset.id) {
-        focusRequester.requestFocus()
         try {
             player.playUri(File(asset.absolutePath).toURI().toString())
+            player.features[PlaybackSpeed]?.set(state.playbackSpeed)
+            if (state.playerStartMs > 0) {
+                delay(350)
+                try { player.seekTo(state.playerStartMs) } catch (e: Exception) { /* ignore */ }
+            }
         } catch (e: Exception) {
             state.message = "播放失败：${e.message ?: "无法打开视频"}"
         }
@@ -617,7 +645,7 @@ fun VideoPlayer(state: AppState, asset: Asset) {
                                 fontWeight = if (speed == s) FontWeight.Bold else FontWeight.Normal,
                                 modifier = Modifier.clip(RoundedCornerShape(6.dp))
                                     .clickable {
-                                        speed = s
+                                        state.playbackSpeed = s
                                         player.features[PlaybackSpeed]?.set(s)
                                     }
                                     .padding(horizontal = 7.dp, vertical = 5.dp),
@@ -638,11 +666,12 @@ fun VideoPlayer(state: AppState, asset: Asset) {
 @Composable
 fun MiniPlayer(state: AppState, asset: Asset, modifier: Modifier = Modifier) {
     val player = rememberSafeMediampPlayer() ?: return
-    val scope = rememberCoroutineScope()
     val playerState by player.state.collectAsState()
+    val positionMs by player.currentPositionMillis.collectAsState()
     LaunchedEffect(asset.id) {
         try {
             player.playUri(File(asset.absolutePath).toURI().toString())
+            player.features[PlaybackSpeed]?.set(state.playbackSpeed)
             if (state.miniStartMs > 0) {
                 delay(350)
                 try { player.seekTo(state.miniStartMs) } catch (e: Exception) { /* ignore */ }
@@ -650,6 +679,12 @@ fun MiniPlayer(state: AppState, asset: Asset, modifier: Modifier = Modifier) {
         } catch (e: Exception) {
             state.message = "小窗播放失败：${e.message ?: "无法打开视频"}"
         }
+    }
+    // Keep shared speed in sync if it changes while the mini player runs.
+    LaunchedEffect(state.playbackSpeed) {
+        try {
+            player.features[PlaybackSpeed]?.set(state.playbackSpeed)
+        } catch (e: Exception) { /* ignore */ }
     }
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -675,8 +710,10 @@ fun MiniPlayer(state: AppState, asset: Asset, modifier: Modifier = Modifier) {
                 Text(asset.fileName, color = Color.White, fontSize = 12.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 TextButtonLight("展开") {
+                    // Preserve progress (and shared speed) into the viewer.
+                    val resumeMs = positionMs
                     state.miniPlayerAsset = null
-                    state.playerAsset = asset
+                    state.openAsset(asset, startMs = resumeMs)
                 }
                 IconButton(onClick = { state.miniPlayerAsset = null }, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Filled.Close, "关闭小窗", tint = Color.White, modifier = Modifier.size(18.dp))

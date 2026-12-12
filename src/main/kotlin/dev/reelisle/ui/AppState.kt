@@ -55,6 +55,80 @@ class TabState(val id: Long, title: String) {
 
 data class ConfirmReq(val title: String, val body: String, val confirmLabel: String, val action: () -> Unit)
 
+/**
+ * Batch-rename naming, shared by the dialog preview and execution so the
+ * preview order/numbering always matches what actually happens.
+ * [ordered] must be in display (current view) order.
+ */
+fun batchRenameNames(ordered: List<Asset>, template: String): List<Pair<Asset, String>> =
+    ordered.mapIndexed { i, asset ->
+        val base = asset.fileName.substringBeforeLast('.', asset.fileName)
+        val ext = asset.fileName.substringAfterLast('.', "")
+        var name = template
+            .replace("{name}", base)
+            .replace("{n}", (i + 1).toString().padStart(3, '0'))
+            .trim()
+        if (name.isBlank()) name = base
+        if (ext.isNotBlank() && !name.endsWith(".$ext", ignoreCase = true)) name = "$name.$ext"
+        asset to name
+    }
+
+/**
+ * Duplicate-deletion guard: every group must keep at least one unchecked
+ * copy. Overlapping groups (an asset in both an exact and an approx
+ * group) are handled jointly: checking is only allowed when every group
+ * containing the asset still has an unchecked member afterwards.
+ */
+fun canCheckDuplicate(assetId: Long, checked: Set<Long>, groups: List<DupGroup>): Boolean {
+    val after = checked + assetId
+    return groups.none { group ->
+        group.assets.any { it.id == assetId } &&
+            group.assets.all { it.id in after }
+    }
+}
+
+/** Drop checks that would leave a group with no keeper (first copy kept). */
+fun enforceDuplicateKeepers(checked: Set<Long>, groups: List<DupGroup>): Set<Long> {
+    var result = checked
+    for (group in groups) {
+        if (group.assets.isNotEmpty() && group.assets.all { it.id in result }) {
+            // Keep the suggested keeper (first in group); if that is also
+            // the only copy of an overlapping group, the loop over that
+            // group will uncheck its own first copy as needed.
+            result = result - group.assets.first().id
+        }
+    }
+    // One pass may not suffice with overlaps; iterate to a fixed point.
+    var changed = true
+    while (changed) {
+        changed = false
+        for (group in groups) {
+            if (group.assets.isNotEmpty() && group.assets.all { it.id in result }) {
+                result = result - group.assets.first().id
+                changed = true
+            }
+        }
+    }
+    return result
+}
+
+/** Chip filter shared by library/AI-category/person/smart views. */
+fun applyChipFilter(list: List<Asset>, chip: String): List<Asset> = when (chip) {
+    "image" -> list.filter { it.mediaType == "image" || it.mediaType == "gif" }
+    "video" -> list.filter { it.mediaType == "video" }
+    "favorite" -> list.filter { it.favorite }
+    "rating4" -> list.filter { it.rating >= 4 }
+    else -> list
+}
+
+fun applyQueryFilter(list: List<Asset>, query: String): List<Asset> {
+    if (query.isBlank()) return list
+    val q = query.lowercase()
+    return list.filter {
+        it.fileName.lowercase().contains(q) || it.tags.any { tag -> tag.lowercase().contains(q) }
+    }
+}
+
 class AppState(
     val repo: LibraryRepository,
     val lan: LanController,
@@ -116,6 +190,8 @@ class AppState(
     var aiCurrentLabel by mutableStateOf<String?>(null)
     var aiCounts by mutableStateOf<Map<String, Int>>(emptyMap())
     var pendingByCategory by mutableStateOf<Map<String, Int>>(emptyMap())
+    /** Assets shown in each AI-category view (pending+accepted), for sidebar counts. */
+    var categoryAssetCounts by mutableStateOf<Map<String, Int>>(emptyMap())
     var persons by mutableStateOf<List<Person>>(emptyList())
     var pendingSuggestions by mutableStateOf<List<Suggestion>>(emptyList())
     var pendingSuggestionAssets by mutableStateOf<Map<Long, Asset>>(emptyMap())
@@ -132,13 +208,53 @@ class AppState(
     var downloadLabel by mutableStateOf<String?>(null)
     var downloadFraction by mutableStateOf<Float?>(null)
 
+    // Modifier state is read from pointer keyboardModifiers at click time
+    // (see AssetCard); these are only a fallback mirror updated by key
+    // events and cleared when the window loses focus.
     var ctrlDown = false
     var shiftDown = false
+
+    /** True while any text field has focus: global shortcuts must not fire. */
+    var textInputFocused by mutableStateOf(false)
+    private var textFocusCount = 0
+
+    fun onTextFocusChanged(focused: Boolean) {
+        textFocusCount = (textFocusCount + if (focused) 1 else -1).coerceAtLeast(0)
+        textInputFocused = textFocusCount > 0
+    }
+    /** Local dialogs (people rename/merge) register here for shortcut guards. */
+    var localModalCount by mutableStateOf(0)
+
+    val modalOpen: Boolean
+        get() = confirm != null || showBatchTag || showBatchRename || showSaveSmart ||
+            showCommandPalette || viewerAsset != null || playerAsset != null ||
+            localModalCount > 0
 
     var hoverAsset by mutableStateOf<Asset?>(null)
     var contextAsset by mutableStateOf<Asset?>(null)
     var contextOffset by mutableStateOf(androidx.compose.ui.unit.IntOffset.Zero)
     var gridColumns = 5
+    /** (asset index, nonce) the grid should scroll to after keyboard focus moves. */
+    var gridScrollRequest by mutableStateOf<Pair<Int, Long>?>(null)
+    private var gridScrollNonce = 0L
+
+    /** Which tab [assets] currently belongs to; stale lists are not operable. */
+    var assetsForTabId by mutableStateOf<Long?>(null)
+    val assetsBelongToActiveTab: Boolean get() = assetsForTabId == activeTabId
+
+    /** Shared playback speed + start position (viewer <-> mini player). */
+    var playbackSpeed by mutableStateOf(1f)
+    var playerStartMs by mutableStateOf(0L)
+
+    /** Explicit SHA-256 verification results per pack id (Settings). */
+    var modelVerified by mutableStateOf<Map<String, Boolean>>(emptyMap())
+    var verifyingPackId by mutableStateOf<String?>(null)
+
+    // Generation guards against out-of-order async completions.
+    private val refreshGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    private val aiRefreshGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    private val detailGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    private val dupGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
     private val closedTabs = ArrayDeque<String>()
 
@@ -159,24 +275,42 @@ class AppState(
 
     /** Reload AI-derived UI state (queue, counts, persons, suggestions). */
     fun refreshAiState() {
+        val gen = aiRefreshGeneration.incrementAndGet()
+        val categoryAtStart = reviewCategory
+        val personAtStart = selectedPersonId
         scope.launch(Dispatchers.IO) {
             try {
                 val queue = ai.queueStats()
                 val counts = ai.store.counts()
                 val pending = ai.store.pendingCountByCategory()
+                val categoryCounts = dev.reelisle.ai.AiCategories.labels.associateWith {
+                    ai.store.assetIdsForCategory(it).size
+                }
                 val people = ai.store.persons()
-                val suggestions = ai.store.pendingSuggestions(reviewCategory)
+                val suggestions = ai.store.pendingSuggestions(categoryAtStart)
                 val suggAssets = suggestions.map { it.assetId }.distinct()
                     .mapNotNull { id -> repo.asset(id)?.let { id to it } }.toMap()
-                val selPerson = selectedPersonId
-                val faces = if (selPerson != null) ai.store.facesForPerson(selPerson) else emptyList()
+                val faces = if (personAtStart != null) {
+                    ai.store.facesForPerson(personAtStart)
+                } else {
+                    emptyList()
+                }
                 val pAssets = faces.map { it.assetId }.distinct()
                     .mapNotNull { id -> repo.asset(id)?.let { id to it } }.toMap()
                 withContext(Dispatchers.Main) {
+                    // Drop stale completions: a newer refresh, a category
+                    // switch or a person switch supersedes this result.
+                    if (gen != aiRefreshGeneration.get()) return@withContext
                     aiQueue = queue; aiCounts = counts; pendingByCategory = pending
-                    persons = people; pendingSuggestions = suggestions
-                    pendingSuggestionAssets = suggAssets
-                    personFaces = faces; personAssets = pAssets
+                    categoryAssetCounts = categoryCounts
+                    persons = people
+                    if (reviewCategory == categoryAtStart) {
+                        pendingSuggestions = suggestions
+                        pendingSuggestionAssets = suggAssets
+                    }
+                    if (selectedPersonId == personAtStart) {
+                        personFaces = faces; personAssets = pAssets
+                    }
                     aiPaused = ai.paused; aiCurrentLabel = ai.currentLabel
                 }
             } catch (e: Exception) {
@@ -202,7 +336,8 @@ class AppState(
         val t = TabState(nextTabId++, dec(parts[0]) ?: "全部素材")
         t.page = try { Page.valueOf(parts[1]) } catch (e: Exception) { Page.Library }
         t.query = dec(parts[2]) ?: ""
-        t.chip = parts[3].ifBlank { "all" }
+        t.chip = parts[3].takeIf { it in setOf("all", "image", "video", "favorite", "rating4") }
+            ?: "all"
         t.tag = dec(parts[4])
         t.rootId = parts[5].toLongOrNull()
         t.smartId = parts[6].toLongOrNull()
@@ -224,6 +359,13 @@ class AppState(
     }
 
     private fun restoreSession() {
+        // Closed tabs restore independently: even when the open-tab session
+        // is missing/corrupt, Ctrl+Shift+T must still work.
+        try {
+            UiPrefs.get("sessionClosed")?.lines()?.filter { it.isNotBlank() }
+                ?.forEach { closedTabs.addLast(it) }
+            while (closedTabs.size > 10) closedTabs.removeFirst()
+        } catch (e: Exception) { /* no closed tabs */ }
         try {
             val saved = UiPrefs.get("sessionTabs")?.lines()?.filter { it.isNotBlank() } ?: return
             val restored = saved.mapNotNull { decodeTab(it) }
@@ -232,9 +374,38 @@ class AppState(
             tabs.addAll(restored)
             val activeIdx = UiPrefs.get("sessionActive")?.toIntOrNull() ?: 0
             activeTabId = tabs[activeIdx.coerceIn(0, tabs.size - 1)].id
-            UiPrefs.get("sessionClosed")?.lines()?.filter { it.isNotBlank() }
-                ?.forEach { closedTabs.addLast(it) }
         } catch (e: Exception) { /* keep default tab */ }
+    }
+
+    /**
+     * Drop tab references that no longer exist (root/tag/smart folder/
+     * person removed, unknown AI category) so a restored tab never shows
+     * a silently-empty scoped view. Called with freshly loaded lists.
+     */
+    private fun validateTabReferences(
+        rootIds: Set<Long>,
+        tagNames: Set<String>,
+        smartIds: Set<Long>,
+        personIds: Set<Long>?,
+    ) {
+        var changed = false
+        for (t in tabs) {
+            if (t.rootId != null && t.rootId !in rootIds) { t.rootId = null; changed = true }
+            if (t.tag != null && t.tag !in tagNames) { t.tag = null; changed = true }
+            if (t.smartId != null && t.smartId !in smartIds) { t.smartId = null; changed = true }
+            if (t.aiCategory != null &&
+                t.aiCategory !in dev.reelisle.ai.AiCategories.labels
+            ) {
+                t.aiCategory = null; changed = true
+            }
+            if (personIds != null && t.personId != null && t.personId !in personIds) {
+                t.personId = null; changed = true
+            }
+            if (t.chip !in setOf("all", "image", "video", "favorite", "rating4")) {
+                t.chip = "all"; changed = true
+            }
+        }
+        if (changed) saveSession()
     }
 
     fun togglePinTab(t: TabState) {
@@ -243,32 +414,55 @@ class AppState(
     }
 
     fun restoreClosedTab() {
-        val line = closedTabs.removeLastOrNull()
-        if (line == null) {
-            message = "没有最近关闭的标签页"
+        while (true) {
+            val line = closedTabs.removeLastOrNull()
+            if (line == null) {
+                message = "没有最近关闭的标签页"
+                return
+            }
+            val t = decodeTab(line) ?: continue // skip corrupt entries
+            tabs.add(t)
+            activeTabId = t.id
+            // refresh() validates references against fresh lists (validating
+            // here against possibly-unloaded lists could clear valid refs).
+            saveSession()
+            refresh()
             return
         }
-        val t = decodeTab(line) ?: return
-        tabs.add(t)
-        activeTabId = t.id
-        saveSession()
-        refresh()
     }
 
-    fun moveFocus(delta: Int) {
-        if (assets.isEmpty()) return
+    fun moveFocus(delta: Int, extendSelection: Boolean = shiftDown) {
+        if (assets.isEmpty() || !assetsBelongToActiveTab) return
         val idx = assets.indexOfFirst { it.id == tab.focusedId }
         val next = if (idx < 0) 0 else (idx + delta).coerceIn(0, assets.size - 1)
         val asset = assets[next]
         tab.focusedId = asset.id
-        tab.anchorId = asset.id
-        if (!shiftDown) tab.selection = setOf(asset.id)
-        else tab.selection = tab.selection + asset.id
+        if (!extendSelection) {
+            tab.anchorId = asset.id
+            tab.selection = setOf(asset.id)
+        } else {
+            val anchorIdx = assets.indexOfFirst { it.id == tab.anchorId }
+            if (anchorIdx >= 0) {
+                val range = assets.subList(minOf(anchorIdx, next), maxOf(anchorIdx, next) + 1)
+                    .map { it.id }.toSet()
+                tab.selection = tab.selection + range
+            } else {
+                tab.anchorId = asset.id
+                tab.selection = tab.selection + asset.id
+            }
+        }
+        // Ask the grid to scroll the newly focused card into view.
+        gridScrollRequest = next to (++gridScrollNonce)
     }
 
     fun selectAllInView() {
+        if (!assetsBelongToActiveTab) return
         tab.selection = assets.map { it.id }.toSet()
         message = "已全选当前视图 ${tab.selection.size} 个素材"
+    }
+
+    fun clearHover(assetId: Long) {
+        if (hoverAsset?.id == assetId) hoverAsset = null
     }
 
     fun contextIds(asset: Asset): List<Long> =
@@ -285,31 +479,132 @@ class AppState(
 
     fun dropOnSmartFolder(ids: Collection<Long>, folder: SmartFolder) {
         if (ids.isEmpty()) return
+        val idList = ids.distinct()
         val rule = try {
             kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
                 .decodeFromString(SmartRule.serializer(), folder.ruleJson)
         } catch (e: Exception) { SmartRule() }
-        val actions = mutableListOf<String>()
         io {
-            rule.tag?.let { repo.setTags(ids, listOf(it), emptyList()); actions += "标签 #$it" }
-            if (rule.favoriteOnly) { repo.setFavorite(ids, true); actions += "收藏" }
-            if (rule.minRating > 0) { repo.setRating(ids, rule.minRating); actions += "${rule.minRating} 星评分" }
-            rule.colorLabel?.let { repo.setColorLabel(ids, it); actions += "颜色标记" }
-            withContext(Dispatchers.Main) {
-                message = when {
-                    actions.isEmpty() ->
-                        "「${folder.name}」的规则无法靠拖放补齐（类型/搜索词条件），未做任何修改"
-                    rule.query.isNotBlank() || rule.mediaType != null ->
-                        "已补齐 ${actions.joinToString("、")}；但「${folder.name}」还有类型/搜索词条件，不保证全部进入"
-                    else -> "已归入「${folder.name}」：${actions.joinToString("、")}（只改索引）"
+            val assetsById = idList.mapNotNull { repo.asset(it) }.associateBy { it.id }
+            val targets = idList.mapNotNull { assetsById[it] }
+            if (targets.isEmpty()) {
+                withContext(Dispatchers.Main) { message = "拖放的素材已不存在，未做修改" }
+                return@io
+            }
+            // Rating: only ever raise to the rule minimum, never lower a
+            // higher existing rating. Colour: never silently overwrite an
+            // existing different colour. Type/query conditions cannot be
+            // satisfied by editing metadata at all.
+            val ratingRaise = if (rule.minRating > 0) {
+                targets.filter { it.rating < rule.minRating }.map { it.id }
+            } else {
+                emptyList()
+            }
+            val colorTargets = rule.colorLabel?.let { color ->
+                targets.filter { it.colorLabel == null }.map { it.id }
+            } ?: emptyList()
+            val colorConflicts = rule.colorLabel?.let { color ->
+                targets.filter { it.colorLabel != null && it.colorLabel != color }
+            } ?: emptyList()
+            val unsatisfiable = buildList {
+                if (rule.query.isNotBlank()) add("搜索词「${rule.query}」")
+                if (rule.mediaType != null) {
+                    val wrongType = targets.count {
+                        when (rule.mediaType) {
+                            "image" -> it.mediaType != "image" && it.mediaType != "gif"
+                            "video" -> it.mediaType != "video"
+                            else -> false
+                        }
+                    }
+                    if (wrongType > 0) add("$wrongType 个素材类型不符")
                 }
             }
-            refresh()
+            val actions = buildList {
+                rule.tag?.let { add("标签 #$it") }
+                if (rule.favoriteOnly) add("收藏")
+                if (ratingRaise.isNotEmpty()) add("${ratingRaise.size} 个提升到 ${rule.minRating} 星")
+                if (colorTargets.isNotEmpty()) add("${colorTargets.size} 个颜色标记")
+            }
+            fun apply(overwriteColor: Boolean) {
+                io {
+                    rule.tag?.let { repo.setTags(idList, listOf(it), emptyList()) }
+                    if (rule.favoriteOnly) repo.setFavorite(idList, true)
+                    if (ratingRaise.isNotEmpty()) repo.setRating(ratingRaise, rule.minRating)
+                    rule.colorLabel?.let { color ->
+                        val colorIds = if (overwriteColor) {
+                            targets.filter { it.colorLabel != color }.map { it.id }
+                        } else {
+                            colorTargets
+                        }
+                        if (colorIds.isNotEmpty()) repo.setColorLabel(colorIds, color)
+                    }
+                    val appliedLabels = actions +
+                        if (overwriteColor && colorConflicts.isNotEmpty()) {
+                            listOf("${colorConflicts.size} 个颜色标记覆盖")
+                        } else {
+                            emptyList()
+                        }
+                    withContext(Dispatchers.Main) {
+                        message = when {
+                            appliedLabels.isEmpty() ->
+                                "「${folder.name}」的规则无法靠拖放补齐，未做任何修改"
+                            unsatisfiable.isNotEmpty() ->
+                                "已补齐可补条件（${appliedLabels.joinToString("、")}）；但仍有" +
+                                    unsatisfiable.joinToString("、") + "，不保证全部进入「${folder.name}」"
+                            else -> "已归入「${folder.name}」：${appliedLabels.joinToString("、")}（只改索引）"
+                        }
+                    }
+                    refresh()
+                }
+            }
+            val needsConfirm = unsatisfiable.isNotEmpty() || colorConflicts.isNotEmpty()
+            if (!needsConfirm) {
+                apply(overwriteColor = false)
+            } else {
+                withContext(Dispatchers.Main) {
+                    confirm = ConfirmReq(
+                        "拖入智能文件夹「${folder.name}」",
+                        buildString {
+                            if (actions.isNotEmpty()) {
+                                append("将补齐：${actions.joinToString("、")}。")
+                            }
+                            if (colorConflicts.isNotEmpty()) {
+                                append(
+                                    "${colorConflicts.size} 个素材已有其他颜色标记，" +
+                                        "确认后将覆盖为规则颜色。",
+                                )
+                            }
+                            if (unsatisfiable.isNotEmpty()) {
+                                append(
+                                    "以下条件无法靠拖放满足：${unsatisfiable.joinToString("、")}，" +
+                                        "这些素材可能不会进入该文件夹。",
+                                )
+                            }
+                            append("只改索引，不动原文件。")
+                        },
+                        "确认归入",
+                    ) { apply(overwriteColor = colorConflicts.isNotEmpty()) }
+                }
+            }
         }
     }
 
-    fun importDropped(files: List<File>) {
+    fun importDropped(files: List<File>, parentScopeConfirmed: Boolean = false) {
         if (files.isEmpty()) return
+        val mediaFiles = files.filter { it.isFile }
+        if (mediaFiles.isNotEmpty() && !parentScopeConfirmed) {
+            // Dropping loose files indexes their whole parent folder(s),
+            // including siblings the user did not drop — confirm scope first.
+            val parents = mediaFiles.mapNotNull { it.parentFile?.absolutePath }.distinct()
+            confirm = ConfirmReq(
+                "拖入文件将索引所在文件夹",
+                "拖入的 ${mediaFiles.size} 个文件会按所在文件夹建索引，同目录的其他素材也会一并收录：\n" +
+                    parents.joinToString("\n") +
+                    "\n只建索引、不复制原文件。确认继续？",
+                "索引这些文件夹",
+            ) { importDropped(files, parentScopeConfirmed = true) }
+            return
+        }
         io {
             val dirs = files.filter { it.isDirectory }
             val mediaFiles = files.filter { it.isFile }
@@ -355,6 +650,16 @@ class AppState(
         } catch (e: Exception) {
             message = "无法在资源管理器中显示：${e.message ?: "不支持"}"
         }
+    }
+
+    /** Switch tabs without ever showing/operating on the previous tab's list. */
+    fun switchTab(id: Long) {
+        if (id == activeTabId) return
+        activeTabId = id
+        // assets still holds the old tab's list until refresh lands;
+        // assetsForTabId mismatch makes it non-operable and hidden.
+        saveSession()
+        refresh()
     }
 
     fun newTab(title: String = "全部素材") {
@@ -403,6 +708,8 @@ class AppState(
         t.personId = personId
         t.selection = emptySet()
         t.focusedId = null
+        t.anchorId = null
+        assetsForTabId = null // previous scope's list is stale from now on
         saveSession()
         refresh()
     }
@@ -417,9 +724,38 @@ class AppState(
         }
     }
 
-    /** Reload sidebar data + active tab assets. Safe to call on every repo.version bump. */
+    /** Immutable filter snapshot so IO work never reads a mutating tab. */
+    private data class TabSnapshot(
+        val tabId: Long,
+        val query: String,
+        val chip: String,
+        val tag: String?,
+        val rootId: Long?,
+        val smartId: Long?,
+        val aiCategory: String?,
+        val personId: Long?,
+    ) {
+        fun matches(t: TabState): Boolean =
+            tabId == t.id && query == t.query && chip == t.chip && tag == t.tag &&
+                rootId == t.rootId && smartId == t.smartId &&
+                aiCategory == t.aiCategory && personId == t.personId
+    }
+
+    private fun snapshotOf(t: TabState) = TabSnapshot(
+        t.id, t.query, t.chip, t.tag, t.rootId, t.smartId, t.aiCategory, t.personId,
+    )
+
+    /**
+     * Reload sidebar data + active tab assets. Safe to call on every
+     * repo.version bump. Generation-guarded: only the latest refresh may
+     * publish, and assets are published only when the tab filter still
+     * matches the snapshot they were loaded for. Publishing prunes the
+     * selection/focus to assets still visible under the current filter.
+     */
     fun refresh() {
-        val t = tab
+        val gen = refreshGeneration.incrementAndGet()
+        val snap = snapshotOf(tab)
+        loading = true
         scope.launch(Dispatchers.IO) {
             try {
                 val newRoots = repo.roots()
@@ -430,94 +766,144 @@ class AppState(
                 val count = repo.assetCount()
                 val installed = ModelCatalog.packs.associate { it.id to modelManager.isInstalled(it) }
                 val downloaded = ModelCatalog.packs.associate { it.id to modelManager.downloadedBytes(it) }
-                val list = loadAssets(t)
+                val personIds = try {
+                    ai.store.persons().map { it.id }.toSet()
+                } catch (e: Exception) {
+                    null
+                }
+                val list = loadAssets(snap)
                 if (aiEnabled) {
                     try { ai.enqueueMissing() } catch (e: Exception) { /* auxiliary */ }
                 }
                 withContext(Dispatchers.Main) {
+                    if (gen != refreshGeneration.get()) return@withContext
                     roots = newRoots; tags = newTags; smartFolders = newSmart
                     devices = newDevices; operations = newOps; totalCount = count
                     modelInstalled = installed; modelDownloadedBytes = downloaded
-                    if (tab.id == t.id) assets = list
+                    modelVerified = modelVerified.filterKeys { installed[it] == true }
+                    validateTabReferences(
+                        newRoots.map { it.id }.toSet(),
+                        newTags.map { it.name }.toSet(),
+                        newSmart.map { it.id }.toSet(),
+                        personIds,
+                    )
+                    if (snap.matches(tab)) {
+                        assets = list
+                        assetsForTabId = snap.tabId
+                        // Filter changed => invisible selections are dropped,
+                        // so batch actions never hit hidden assets.
+                        val visible = list.map { it.id }.toHashSet()
+                        if (tab.selection.any { it !in visible }) {
+                            tab.selection = tab.selection intersect visible
+                        }
+                        if (tab.focusedId != null && tab.focusedId !in visible) {
+                            tab.focusedId = null
+                            tab.anchorId = null
+                        }
+                        if (hoverAsset != null && hoverAsset!!.id !in visible) hoverAsset = null
+                        if (contextAsset != null && contextAsset!!.id !in visible) {
+                            contextAsset = null
+                        }
+                    }
                     lanRunning = lan.running; lanPort = lan.port; lanHttpsPort = lan.httpsPort
+                    loading = false
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { message = "加载失败：${e.message ?: e.javaClass.simpleName}" }
+                withContext(Dispatchers.Main) {
+                    if (gen == refreshGeneration.get()) {
+                        loading = false
+                        message = "加载失败：${e.message ?: e.javaClass.simpleName}"
+                    }
+                }
             }
         }
     }
 
+    /** Re-sync LAN status + library after the window is reopened from tray. */
+    fun onWindowReopened(notice: String? = null) {
+        lanRunning = lan.running
+        lanPort = lan.port
+        lanHttpsPort = lan.httpsPort
+        if (notice != null) message = notice
+        refresh()
+        refreshAiState()
+    }
+
     private var lastSemanticQuery: String? = null
+    private var lastSemanticVersion: Long = -1L
     private var lastSemanticResult: List<Pair<Long, Double>> = emptyList()
 
-    private fun loadAssets(t: TabState): List<Asset> {
-        val aiCategory = t.aiCategory
+    private fun loadAssets(snap: TabSnapshot): List<Asset> {
+        val aiCategory = snap.aiCategory
         if (aiCategory != null) {
             val ids = ai.store.assetIdsForCategory(aiCategory)
-            var list = ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
-            if (t.query.isNotBlank()) {
-                val q = t.query.lowercase()
-                list = list.filter { it.fileName.lowercase().contains(q) }
-            }
-            return list
+            val list = ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
+            return applyChipFilter(applyQueryFilter(list, snap.query), snap.chip)
         }
-        val personId = t.personId
+        val personId = snap.personId
         if (personId != null) {
             val ids = ai.store.assetIdsForPerson(personId)
-            return ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
+            val list = ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
+            return applyChipFilter(applyQueryFilter(list, snap.query), snap.chip)
         }
-        val smart = t.smartId
+        val smart = snap.smartId
         if (smart != null) {
-            var list = repo.smartFolderAssets(smart)
-            if (t.query.isNotBlank()) {
-                val q = t.query.lowercase()
-                list = list.filter { it.fileName.lowercase().contains(q) || it.tags.any { tag -> tag.lowercase().contains(q) } }
-            }
-            return when (t.chip) {
-                "image" -> list.filter { it.mediaType == "image" || it.mediaType == "gif" }
-                "video" -> list.filter { it.mediaType == "video" }
-                "favorite" -> list.filter { it.favorite }
-                "rating4" -> list.filter { it.rating >= 4 }
-                else -> list
-            }
+            val list = repo.smartFolderAssets(smart)
+            return applyChipFilter(applyQueryFilter(list, snap.query), snap.chip)
         }
         val base = repo.assets(
             AssetFilter(
-                query = t.query,
-                mediaType = when (t.chip) { "image" -> "image"; "video" -> "video"; else -> null },
-                favoriteOnly = t.chip == "favorite",
-                minRating = if (t.chip == "rating4") 4 else 0,
-                tag = t.tag,
-                rootId = t.rootId,
-            )
+                query = snap.query,
+                mediaType = when (snap.chip) {
+                    "image" -> "image"; "video" -> "video"; else -> null
+                },
+                favoriteOnly = snap.chip == "favorite",
+                minRating = if (snap.chip == "rating4") 4 else 0,
+                tag = snap.tag,
+                rootId = snap.rootId,
+            ),
         )
         // AI-augmented search: OCR text matches + CLIP semantic matches are
         // appended after exact filename/tag matches, and labelled as such.
-        if (t.query.isBlank() || !aiEnabled || t.tag != null || t.rootId != null) {
+        // They obey the same chip/tag/root scope as the base results.
+        if (snap.query.isBlank() || !aiEnabled) {
             scope.launch(Dispatchers.Main) { aiSearchNote = null }
             return base
         }
-        val ocrIds = try { ai.ocrSearch(t.query) } catch (e: Exception) { emptyList() }
+        val ocrIds = try { ai.ocrSearch(snap.query) } catch (e: Exception) { emptyList() }
         val semantic = try {
-            if (lastSemanticQuery == t.query) lastSemanticResult
-            else ai.semanticSearch(t.query).also {
-                lastSemanticQuery = t.query
-                lastSemanticResult = it
+            // Cache invalidates whenever the library version moves (new /
+            // changed / deleted assets change the embedding set).
+            val version = repo.version.value
+            if (lastSemanticQuery == snap.query && lastSemanticVersion == version) {
+                lastSemanticResult
+            } else {
+                ai.semanticSearch(snap.query).also {
+                    lastSemanticQuery = snap.query
+                    lastSemanticVersion = version
+                    lastSemanticResult = it
+                }
             }
         } catch (e: Exception) { emptyList() }
+        fun inScope(asset: Asset): Boolean {
+            if (asset.status != "active") return false
+            if (snap.tag != null && snap.tag !in asset.tags) return false
+            if (snap.rootId != null && asset.rootId != snap.rootId) return false
+            return applyChipFilter(listOf(asset), snap.chip).isNotEmpty()
+        }
         val seen = base.map { it.id }.toHashSet()
         val extra = ArrayList<Asset>()
         var ocrAdded = 0
         var semanticAdded = 0
         for (id in ocrIds) {
             if (id in seen) continue
-            repo.asset(id)?.takeIf { it.status == "active" }?.let {
+            repo.asset(id)?.takeIf { inScope(it) }?.let {
                 extra.add(it); seen.add(id); ocrAdded++
             }
         }
         for ((id, _) in semantic) {
             if (id in seen) continue
-            repo.asset(id)?.takeIf { it.status == "active" }?.let {
+            repo.asset(id)?.takeIf { inScope(it) }?.let {
                 extra.add(it); seen.add(id); semanticAdded++
             }
         }
@@ -525,7 +911,10 @@ class AppState(
             ocrAdded == 0 && semanticAdded == 0 -> null
             else -> "含 AI 结果：OCR 文字匹配 $ocrAdded 个 · 语义匹配 $semanticAdded 个（本地模型）"
         }
-        scope.launch(Dispatchers.Main) { aiSearchNote = note }
+        scope.launch(Dispatchers.Main) {
+            // Only the still-current query may set the note.
+            if (tab.query == snap.query && tab.id == snap.tabId) aiSearchNote = note
+        }
         return base + extra
     }
 
@@ -586,18 +975,57 @@ class AppState(
         ) { io { repo.removeRoot(root.id); withContext(Dispatchers.Main) { message = "已移除根目录「${root.displayName}」" }; refresh() } }
     }
 
-    fun setFavorite(ids: Collection<Long>, favorite: Boolean) = io { repo.setFavorite(ids, favorite); refresh() }
-    fun setRating(ids: Collection<Long>, rating: Int) = io { repo.setRating(ids, rating); refresh() }
-    fun setColor(ids: Collection<Long>, color: String?) = io { repo.setColorLabel(ids, color); refresh() }
+    fun setFavorite(ids: Collection<Long>, favorite: Boolean) =
+        io { repo.setFavorite(ids, favorite); refresh() }
+
+    fun setRating(ids: Collection<Long>, rating: Int) =
+        io { repo.setRating(ids, rating); refresh() }
+
+    fun setColor(ids: Collection<Long>, color: String?) =
+        io { repo.setColorLabel(ids, color); refresh() }
+
     fun addTag(ids: Collection<Long>, tag: String) {
         if (tag.isBlank()) return
-        io { repo.setTags(ids, listOf(tag.trim()), emptyList()); refresh() }
+        val clean = tag.trim()
+        io {
+            repo.setTags(ids, listOf(clean), emptyList())
+            // Keep AI suggestion state in sync with manual tag edits.
+            try { ai.store.syncTagDecision(ids, clean, tagPresent = true) } catch (e: Exception) {}
+            refresh()
+            refreshAiState()
+        }
     }
-    fun removeTag(ids: Collection<Long>, tag: String) = io { repo.setTags(ids, emptyList(), listOf(tag)); refresh() }
+
+    fun removeTag(ids: Collection<Long>, tag: String) = io {
+        repo.setTags(ids, emptyList(), listOf(tag))
+        try { ai.store.syncTagDecision(ids, tag, tagPresent = false) } catch (e: Exception) {}
+        refresh()
+        refreshAiState()
+    }
+
+    /** Clear selection only on the tab the async batch was started from. */
+    private fun clearSelectionOf(tabId: Long, ids: Set<Long>? = null) {
+        val owner = tabs.firstOrNull { it.id == tabId } ?: return
+        owner.selection = if (ids == null) emptySet() else owner.selection - ids
+        if (owner.focusedId != null && (ids == null || owner.focusedId in ids)) {
+            owner.focusedId = null
+            owner.anchorId = null
+        }
+    }
 
     fun askDelete(ids: Collection<Long>, label: String = "") {
         if (ids.isEmpty()) return
         val idSet = ids.toSet()
+        val ownerTabId = activeTabId
+        // Duplicate guard: never delete every copy of a group.
+        val groups = dupExact + dupApprox
+        if (dupLoaded && groups.any { group ->
+                group.assets.isNotEmpty() && group.assets.all { it.id in idSet }
+            }
+        ) {
+            message = "不能删除每组的全部副本：每组至少保留一份"
+            return
+        }
         confirm = ConfirmReq(
             "删除素材",
             "将 ${idSet.size} 个素材移入回收站？$label 可在操作记录中撤销（回收站被清空后无法恢复）。",
@@ -606,8 +1034,7 @@ class AppState(
             io {
                 repo.trashAssets(idSet)
                 withContext(Dispatchers.Main) {
-                    tab.selection = tab.selection - idSet
-                    if (tab.focusedId in idSet) tab.focusedId = null
+                    clearSelectionOf(ownerTabId, idSet)
                     dupChecked = dupChecked - idSet
                     message = "已将 ${idSet.size} 个素材移入回收站"
                 }
@@ -617,31 +1044,38 @@ class AppState(
         }
     }
 
-    fun batchMove(ids: Collection<Long>) = io {
-        val dir = chooseDirectory("选择移动目标文件夹") ?: return@io
-        val op = repo.moveAssets(ids, dir.toPath())
-        withContext(Dispatchers.Main) { message = op.summary; tab.selection = emptySet() }
-        refresh()
+    fun batchMove(ids: Collection<Long>) {
+        val ownerTabId = activeTabId
+        val idList = ids.toList()
+        io {
+            val dir = chooseDirectory("选择移动目标文件夹") ?: return@io
+            val op = repo.moveAssets(idList, dir.toPath())
+            withContext(Dispatchers.Main) {
+                message = op.summary
+                clearSelectionOf(ownerTabId)
+            }
+            refresh()
+        }
     }
 
-    fun batchRename(ids: List<Long>, template: String) = io {
-        val byId = assets.associateBy { it.id }
-        val names = LinkedHashMap<Long, String>()
-        ids.forEachIndexed { i, id ->
-            val asset = byId[id] ?: return@forEachIndexed
-            val base = asset.fileName.substringBeforeLast('.', asset.fileName)
-            val ext = asset.fileName.substringAfterLast('.', "")
-            var name = template
-                .replace("{name}", base)
-                .replace("{n}", (i + 1).toString().padStart(3, '0'))
-                .trim()
-            if (name.isBlank()) name = base
-            if (ext.isNotBlank() && !name.endsWith(".$ext", ignoreCase = true)) name = "$name.$ext"
-            names[id] = name
+    /**
+     * [ordered] must be in current-view order (see [selectedAssets]);
+     * numbering matches the dialog preview exactly via [batchRenameNames].
+     */
+    fun batchRename(ordered: List<Asset>, template: String) {
+        val ownerTabId = activeTabId
+        io {
+            val names = LinkedHashMap<Long, String>()
+            for ((asset, name) in batchRenameNames(ordered, template)) {
+                names[asset.id] = name
+            }
+            val op = repo.renameAssets(names)
+            withContext(Dispatchers.Main) {
+                message = op.summary
+                clearSelectionOf(ownerTabId)
+            }
+            refresh()
         }
-        val op = repo.renameAssets(names)
-        withContext(Dispatchers.Main) { message = op.summary; tab.selection = emptySet() }
-        refresh()
     }
 
     fun undo(op: OperationRecord) = io {
@@ -655,8 +1089,25 @@ class AppState(
         if (op == null) message = "没有可撤销的操作" else undo(op)
     }
 
-    fun saveSmartFolder(name: String) {
+    /**
+     * Save the current scope as a smart folder. Returns false (saving
+     * nothing) when the current scope cannot be represented by a
+     * [SmartRule] — AI category / person / root / another smart folder —
+     * instead of silently dropping that part of the scope.
+     */
+    fun saveSmartFolder(name: String): Boolean {
         val t = tab
+        val unsupported = buildList {
+            if (t.aiCategory != null) add("AI 类目「${t.aiCategory}」")
+            if (t.personId != null) add("人物范围")
+            if (t.rootId != null) add("根目录范围")
+            if (t.smartId != null) add("智能文件夹范围")
+        }
+        if (unsupported.isNotEmpty()) {
+            message = "当前范围包含智能文件夹无法保存的条件（${unsupported.joinToString("、")}），" +
+                "未保存；请先切换到全部素材再用搜索/筛选保存"
+            return false
+        }
         val rule = SmartRule(
             query = t.query,
             mediaType = when (t.chip) { "image" -> "image"; "video" -> "video"; else -> null },
@@ -669,6 +1120,7 @@ class AppState(
             withContext(Dispatchers.Main) { message = "已保存智能文件夹" }
             refresh()
         }
+        return true
     }
 
     fun deleteSmartFolder(folder: SmartFolder) = io { repo.deleteSmartFolder(folder.id); refresh() }
@@ -701,13 +1153,40 @@ class AppState(
         loadDuplicates()
     }
 
-    fun loadDuplicates() = io {
-        val exact = repo.duplicateGroups("sha256")
-        val approx = repo.duplicateGroups("phash", 5)
-        withContext(Dispatchers.Main) {
-            dupExact = exact; dupApprox = approx; dupLoaded = true
-            message = "精确重复 ${exact.size} 组，近似重复 ${approx.size} 组"
+    fun loadDuplicates() {
+        val gen = dupGeneration.incrementAndGet()
+        io {
+            val exact = repo.duplicateGroups("sha256")
+            val approx = repo.duplicateGroups("phash", 5)
+            withContext(Dispatchers.Main) {
+                if (gen != dupGeneration.get()) return@withContext
+                dupExact = exact; dupApprox = approx; dupLoaded = true
+                // Prune stale checks and re-apply the keep-one-copy rule.
+                val known = (exact + approx).flatMap { g -> g.assets.map { it.id } }.toSet()
+                dupChecked = enforceDuplicateKeepers(dupChecked intersect known, exact + approx)
+                message = "精确重复 ${exact.size} 组，近似重复 ${approx.size} 组"
+            }
         }
+    }
+
+    /** Toggle a duplicate checkbox, refusing to check a group's last keeper. */
+    fun toggleDuplicateChecked(assetId: Long, checked: Boolean) {
+        if (!checked) {
+            dupChecked = dupChecked - assetId
+            return
+        }
+        if (!canCheckDuplicate(assetId, dupChecked, dupExact + dupApprox)) {
+            message = "每组至少保留一份，不能勾选全部副本"
+            return
+        }
+        dupChecked = dupChecked + assetId
+    }
+
+    /** Check every group's extra copies (all but the suggested keeper). */
+    fun checkExtraDuplicates() {
+        val extra = (dupExact + dupApprox)
+            .flatMap { group -> group.assets.drop(1).map { it.id } }.toSet()
+        dupChecked = enforceDuplicateKeepers(extra, dupExact + dupApprox)
     }
 
     fun toggleLan() = io {
@@ -718,13 +1197,22 @@ class AppState(
                 message = "局域网服务已停止"
             }
         } else {
-            val port = lan.start()
+            val port = try {
+                lan.start()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    lanRunning = lan.running; lanPort = lan.port; lanHttpsPort = lan.httpsPort
+                    message = "局域网服务启动失败：${e.message ?: e.javaClass.simpleName}" +
+                        "（检查端口占用或防火墙后重试）"
+                }
+                return@io
+            }
             val cert = lan.certInfo()
             withContext(Dispatchers.Main) {
                 lanRunning = lan.running; lanPort = port; lanHttpsPort = lan.httpsPort
                 certInfo = cert
                 message = when {
-                    !lan.running -> "局域网服务启动失败"
+                    !lan.running -> "局域网服务启动失败（检查端口占用或防火墙后重试）"
                     lan.httpsPort > 0 -> "局域网服务已启动（HTTPS 端口 ${lan.httpsPort}）"
                     else -> "局域网服务已启动，但 HTTPS 端口被占用，仅 HTTP 可用"
                 }
@@ -734,7 +1222,17 @@ class AppState(
     }
 
     fun newPairingCode() = io {
-        if (!lan.running) lan.start()
+        if (!lan.running) {
+            try {
+                lan.start()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    lanRunning = lan.running
+                    message = "局域网服务启动失败：${e.message ?: e.javaClass.simpleName}"
+                }
+                return@io
+            }
+        }
         val code = repo.createPairingCode()
         val cert = lan.certInfo()
         // Pairing QR points at the HTTPS entry; HTTP stays as compatibility.
@@ -842,10 +1340,16 @@ class AppState(
         }
     }
 
-    fun openAsset(asset: Asset) {
+    fun openAsset(asset: Asset, startMs: Long = 0L) {
         tab.focusedId = asset.id
-        if (asset.mediaType == "video") { viewerAsset = null; playerAsset = asset }
-        else { playerAsset = null; viewerAsset = asset }
+        if (asset.mediaType == "video") {
+            viewerAsset = null
+            playerStartMs = startMs
+            playerAsset = asset
+        } else {
+            playerAsset = null
+            viewerAsset = asset
+        }
     }
 
     /** Adjacent asset in the current view, for viewer/player navigation. */
@@ -855,8 +1359,13 @@ class AppState(
         return assets.getOrNull(idx + delta)
     }
 
-    fun focusedAsset(): Asset? = assets.firstOrNull { it.id == tab.focusedId }
-    fun selectedAssets(): List<Asset> = assets.filter { it.id in tab.selection }
+    fun focusedAsset(): Asset? =
+        if (!assetsBelongToActiveTab) null else assets.firstOrNull { it.id == tab.focusedId }
+
+    /** Selected assets in current-view order (batch rename numbering). */
+    fun selectedAssets(): List<Asset> =
+        if (!assetsBelongToActiveTab) emptyList()
+        else assets.filter { it.id in tab.selection }
 
     fun updateAiEnabled(enabled: Boolean) {
         aiEnabled = enabled
@@ -886,8 +1395,9 @@ class AppState(
                     }
                 }
                 ai.releaseEngines()
-                if (aiEnabled) ai.enqueueMissing()
+                if (aiEnabled) ai.enqueueMissing(force = true)
                 withContext(Dispatchers.Main) {
+                    modelVerified = modelVerified + (pack.id to true)
                     message = "「${pack.title}」模型下载完成（已校验 SHA-256），后台索引已排队"
                     if (!aiEnabled) updateAiEnabled(true)
                 }
@@ -895,6 +1405,73 @@ class AppState(
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     message = e.message ?: "模型下载失败，断点已保留，可重试续传"
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    downloadingPackId = null; downloadLabel = null; downloadFraction = null
+                }
+                refresh()
+            }
+        }
+    }
+
+    /**
+     * Verify an installed pack's SHA-256 hashes; offer one-click repair
+     * (re-download only the broken files) when verification fails.
+     */
+    fun verifyModel(pack: ModelPack) {
+        if (verifyingPackId != null || downloadingPackId != null) return
+        verifyingPackId = pack.id
+        io {
+            try {
+                val broken = modelManager.verifyPack(pack)
+                withContext(Dispatchers.Main) {
+                    modelVerified = modelVerified + (pack.id to broken.isEmpty())
+                    if (broken.isEmpty()) {
+                        message = "「${pack.title}」模型校验通过（SHA-256 一致）"
+                    } else {
+                        confirm = ConfirmReq(
+                            "模型文件损坏",
+                            "「${pack.title}」有 ${broken.size} 个文件校验失败（${broken.joinToString("、")}）。" +
+                                "修复将删除损坏文件并重新下载，完好文件保留。",
+                            "修复模型",
+                        ) { repairModel(pack) }
+                    }
+                }
+            } finally {
+                withContext(Dispatchers.Main) { verifyingPackId = null }
+            }
+        }
+    }
+
+    fun repairModel(pack: ModelPack) {
+        if (downloadingPackId != null) return
+        downloadingPackId = pack.id
+        downloadLabel = "正在修复「${pack.title}」模型…"
+        downloadFraction = 0f
+        io {
+            try {
+                ai.releaseEngines()
+                val repaired = modelManager.repairPack(pack) { done, total, fileName ->
+                    scope.launch(Dispatchers.Main) {
+                        downloadLabel = "修复「${pack.title}」$fileName · ${fmtBytes(done)} / ${fmtBytes(total)}"
+                        downloadFraction = if (total > 0) done.toFloat() / total else null
+                    }
+                }
+                ai.releaseEngines()
+                if (aiEnabled) ai.enqueueMissing(force = true)
+                withContext(Dispatchers.Main) {
+                    modelVerified = modelVerified + (pack.id to true)
+                    message = if (repaired.isEmpty()) {
+                        "「${pack.title}」模型完好，无需修复"
+                    } else {
+                        "「${pack.title}」已修复 ${repaired.size} 个文件并通过 SHA-256 校验"
+                    }
+                }
+                refreshAiState()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    message = e.message ?: "模型修复失败，可重试"
                 }
             } finally {
                 withContext(Dispatchers.Main) {
@@ -915,7 +1492,10 @@ class AppState(
             io {
                 ai.releaseEngines()
                 modelManager.deletePack(pack)
-                withContext(Dispatchers.Main) { message = "已删除「${pack.title}」模型" }
+                withContext(Dispatchers.Main) {
+                    modelVerified = modelVerified - pack.id
+                    message = "已删除「${pack.title}」模型"
+                }
                 refreshAiState()
                 refresh()
             }
@@ -942,7 +1522,7 @@ class AppState(
             withContext(Dispatchers.Main) { message = "AI 未启用：先开启并下载模型" }
             return@io
         }
-        ai.enqueueMissing()
+        ai.enqueueMissing(force = true)
         withContext(Dispatchers.Main) { message = "已检查新增/变更素材并排队索引" }
         refreshAiState()
     }
@@ -955,12 +1535,25 @@ class AppState(
             "删除 AI 数据与模型",
         ) {
             io {
+                // Mutually exclusive with downloads inside ModelManager;
+                // the worker is stopped and waited for inside wipeAll.
                 ai.wipeAll()
                 UiPrefs.put("aiEnabled", "false")
                 lastSemanticQuery = null
+                lastSemanticVersion = -1L
                 lastSemanticResult = emptyList()
                 withContext(Dispatchers.Main) {
                     aiEnabled = false
+                    aiPaused = false
+                    aiCurrentLabel = null
+                    modelVerified = emptyMap()
+                    selectedPersonId = null
+                    personFaces = emptyList()
+                    personAssets = emptyMap()
+                    detailSuggestions = emptyList()
+                    detailPersons = emptyList()
+                    detailOcr = null
+                    aiSearchNote = null
                     message = "AI 已关闭，索引与模型已删除"
                 }
                 refreshAiState()
@@ -969,66 +1562,169 @@ class AppState(
         }
     }
 
+    /**
+     * A suggestion decision is bound to the file version it was computed
+     * for: if the file changed since, accepting/rejecting the stale
+     * suggestion must not write tags or suppress the new version's
+     * suggestion. Returns true when the decision may proceed.
+     */
+    private fun suggestionVersionCurrent(suggestion: Suggestion): Boolean {
+        if (suggestion.fileMtimeMs == 0L && suggestion.fileSizeBytes == 0L) return true
+        val asset = repo.asset(suggestion.assetId) ?: return false
+        return asset.mtimeMs == suggestion.fileMtimeMs &&
+            asset.sizeBytes == suggestion.fileSizeBytes
+    }
+
+    private fun refreshDetailIfShowing(assetId: Long) {
+        if (detailAiAssetId == assetId) loadDetailAi(assetId)
+    }
+
     /** Accepting a suggestion is the only path that writes a formal tag. */
     fun acceptSuggestion(suggestion: Suggestion) = io {
-        repo.setTags(listOf(suggestion.assetId), listOf(suggestion.category), emptyList(), actor = "ai-confirmed")
+        if (!suggestionVersionCurrent(suggestion)) {
+            withContext(Dispatchers.Main) {
+                message = "素材已变更，这条建议已过期，未写入标签；重新索引后会生成新建议"
+            }
+            ai.enqueueMissing(force = true)
+            refreshAiState()
+            refreshDetailIfShowing(suggestion.assetId)
+            return@io
+        }
+        repo.setTags(
+            listOf(suggestion.assetId), listOf(suggestion.category),
+            emptyList(), actor = "ai-confirmed",
+        )
         ai.store.setSuggestionStatus(suggestion.assetId, suggestion.category, "accepted")
         withContext(Dispatchers.Main) {
             message = "已接受分类「${suggestion.category}」，写入正式标签"
         }
         refreshAiState()
+        refreshDetailIfShowing(suggestion.assetId)
         refresh()
     }
 
     fun rejectSuggestion(suggestion: Suggestion) = io {
+        if (!suggestionVersionCurrent(suggestion)) {
+            withContext(Dispatchers.Main) {
+                message = "素材已变更，这条建议已过期，未记录拒绝；重新索引后会生成新建议"
+            }
+            ai.enqueueMissing(force = true)
+            refreshAiState()
+            refreshDetailIfShowing(suggestion.assetId)
+            return@io
+        }
         ai.store.setSuggestionStatus(suggestion.assetId, suggestion.category, "rejected")
         withContext(Dispatchers.Main) {
             message = "已拒绝「${suggestion.category}」建议，重扫不会再建议这一项"
         }
         refreshAiState()
+        refreshDetailIfShowing(suggestion.assetId)
     }
 
     fun batchAcceptSuggestions() {
-        val list = pendingSuggestions
-        if (list.isEmpty()) return
-        confirm = ConfirmReq(
-            "批量接受 AI 分类建议",
-            "将 ${list.size} 条建议${reviewCategory?.let { "（类目「$it」）" } ?: ""}写入正式标签？" +
-                "只改索引标签，不移动不删除原文件；之后仍可在标签里移除。",
-            "全部接受",
-        ) {
-            io {
-                for (s in list) {
-                    repo.setTags(listOf(s.assetId), listOf(s.category), emptyList(), actor = "ai-confirmed")
-                    ai.store.setSuggestionStatus(s.assetId, s.category, "accepted")
-                }
-                withContext(Dispatchers.Main) { message = "已接受 ${list.size} 条分类建议" }
-                refreshAiState()
-                refresh()
+        val category = reviewCategory
+        io {
+            // Full pending set (paged), not just the 500 shown in the list.
+            val all = ai.store.allPendingSuggestions(category)
+            if (all.isEmpty()) {
+                withContext(Dispatchers.Main) { message = "没有待确认的建议" }
+                return@io
+            }
+            withContext(Dispatchers.Main) {
+                confirm = ConfirmReq(
+                    "批量接受 AI 分类建议",
+                    "将全部 ${all.size} 条建议${category?.let { "（类目「$it」）" } ?: ""}写入正式标签？" +
+                        "只改索引标签，不移动不删除原文件；之后仍可在标签里移除。" +
+                        "已过期（文件已变更）的建议会跳过并报告。",
+                    "全部接受",
+                ) { executeBatchAccept(all, category) }
             }
         }
+    }
+
+    private fun executeBatchAccept(captured: List<Suggestion>, category: String?) = io {
+        // Re-check still-pending so a decision made while the confirm was
+        // open is not overwritten.
+        val stillPending = ai.store.allPendingSuggestions(category)
+            .map { it.assetId to it.category }.toHashSet()
+        val current = captured.filter { (it.assetId to it.category) in stillPending }
+        var accepted = 0
+        var skippedStale = 0
+        var failed = 0
+        val applied = ArrayList<Pair<Long, String>>()
+        // Group by category and write tags in chunks.
+        for ((category, group) in current.groupBy { it.category }) {
+            for (chunk in group.chunked(200)) {
+                val fresh = ArrayList<Suggestion>()
+                for (s in chunk) {
+                    if (suggestionVersionCurrent(s)) fresh.add(s) else skippedStale++
+                }
+                if (fresh.isEmpty()) continue
+                try {
+                    repo.setTags(
+                        fresh.map { it.assetId }, listOf(category),
+                        emptyList(), actor = "ai-confirmed",
+                    )
+                    applied.addAll(fresh.map { it.assetId to it.category })
+                    accepted += fresh.size
+                } catch (e: Exception) {
+                    failed += fresh.size
+                }
+            }
+        }
+        if (applied.isNotEmpty()) {
+            ai.store.setSuggestionStatuses(applied, "accepted")
+        }
+        withContext(Dispatchers.Main) {
+            message = buildString {
+                append("已接受 $accepted 条分类建议")
+                if (skippedStale > 0) append("，跳过已过期 $skippedStale 条")
+                if (failed > 0) append("，失败 $failed 条")
+            }
+        }
+        refreshAiState()
+        refresh()
     }
 
     fun batchRejectSuggestions() {
-        val list = pendingSuggestions
-        if (list.isEmpty()) return
-        confirm = ConfirmReq(
-            "批量拒绝 AI 分类建议",
-            "拒绝 ${list.size} 条建议${reviewCategory?.let { "（类目「$it」）" } ?: ""}？" +
-                "拒绝记录会保留，重扫不会再建议这些项；不影响正式标签。",
-            "全部拒绝",
-        ) {
-            io {
-                for (s in list) {
-                    ai.store.setSuggestionStatus(s.assetId, s.category, "rejected")
-                }
-                withContext(Dispatchers.Main) { message = "已拒绝 ${list.size} 条分类建议" }
-                refreshAiState()
+        val category = reviewCategory
+        io {
+            val all = ai.store.allPendingSuggestions(category)
+            if (all.isEmpty()) {
+                withContext(Dispatchers.Main) { message = "没有待确认的建议" }
+                return@io
+            }
+            withContext(Dispatchers.Main) {
+                confirm = ConfirmReq(
+                    "批量拒绝 AI 分类建议",
+                    "拒绝全部 ${all.size} 条建议${category?.let { "（类目「$it」）" } ?: ""}？" +
+                        "拒绝记录会保留，重扫不会再建议这些项；不影响正式标签。",
+                    "全部拒绝",
+                ) { executeBatchReject(all, category) }
             }
         }
     }
 
+    private fun executeBatchReject(captured: List<Suggestion>, category: String?) = io {
+        val stillPending = ai.store.allPendingSuggestions(category)
+            .map { it.assetId to it.category }.toHashSet()
+        val keys = captured
+            .filter { (it.assetId to it.category) in stillPending }
+            .map { it.assetId to it.category }
+        var rejected = 0
+        for (chunk in keys.chunked(500)) {
+            rejected += ai.store.setSuggestionStatuses(chunk, "rejected")
+        }
+        withContext(Dispatchers.Main) {
+            message = "已拒绝 $rejected 条分类建议" +
+                if (rejected < captured.size) "（${captured.size - rejected} 条已处理/过期）" else ""
+        }
+        refreshAiState()
+    }
+
     fun loadDetailAi(assetId: Long) {
+        val gen = detailGeneration.incrementAndGet()
+        detailAiAssetId = assetId
         scope.launch(Dispatchers.IO) {
             try {
                 val suggestions = ai.store.suggestionsForAsset(assetId)
@@ -1038,7 +1734,10 @@ class AppState(
                     .distinct().mapNotNull { peopleById[it] }
                 val ocr = ai.store.ocrForAsset(assetId)
                 withContext(Dispatchers.Main) {
-                    detailAiAssetId = assetId
+                    // Only the latest request for the still-shown asset applies.
+                    if (gen != detailGeneration.get() || detailAiAssetId != assetId) {
+                        return@withContext
+                    }
                     detailSuggestions = suggestions
                     detailPersons = people
                     detailOcr = ocr
@@ -1072,16 +1771,23 @@ class AppState(
         }
     }
 
-    fun splitPersonFaces(faceIds: Collection<Long>) = io {
-        if (faceIds.isEmpty()) return@io
-        val newId = ai.store.splitFaces(faceIds)
-        withContext(Dispatchers.Main) {
-            message = "已拆分为新人物分组"
-            if (newId > 0) selectedPersonId = newId
+    fun splitPersonFaces(faceIds: Collection<Long>, expectedPersonId: Long? = selectedPersonId) =
+        io {
+            if (faceIds.isEmpty()) return@io
+            // Store validates every face still belongs to the expected
+            // person; stale selections change nothing.
+            val newId = ai.store.splitFaces(faceIds, expectedPersonId)
+            withContext(Dispatchers.Main) {
+                if (newId > 0) {
+                    message = "已拆分为新人物分组"
+                    selectedPersonId = newId
+                } else {
+                    message = "勾选的人脸已不属于当前人物，未拆分（请重新勾选）"
+                }
+            }
+            refreshAiState()
+            refresh()
         }
-        refreshAiState()
-        refresh()
-    }
 
     fun removeAssetFromPerson(assetId: Long, person: Person) = io {
         ai.store.excludeAssetFromPerson(assetId, person.id)

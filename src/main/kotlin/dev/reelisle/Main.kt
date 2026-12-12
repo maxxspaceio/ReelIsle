@@ -1,6 +1,8 @@
 package dev.reelisle
 
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -69,23 +71,39 @@ fun main(args: Array<String>) {
     }
 
     UiPrefs.load(dataDir)
+    // Probe the tray before promising close-to-tray: Compose support flag,
+    // AWT SystemTray support, and a successfully created/validated icon.
+    val trayProbe = probeTray()
+    UiPrefs.trayAvailable = trayProbe.available
+    UiPrefs.trayUnavailableReason = trayProbe.reason
+    val initialNotice = if (!trayProbe.available && UiPrefs.closeToTray) {
+        "系统托盘不可用（${trayProbe.reason ?: "未知原因"}），关闭窗口将直接退出应用；" +
+            "设置中的「关闭到托盘」已禁用"
+    } else {
+        null
+    }
     application {
         val windowState = rememberWindowState(width = 1440.dp, height = 900.dp)
         var windowVisible by remember { mutableStateOf(true) }
+        var trayNotice by remember { mutableStateOf(initialNotice) }
+        var focusClearNonce by remember { mutableLongStateOf(0L) }
         val trayState = rememberTrayState()
-        val trayIcon = remember { BitmapPainter(makeTrayIconBitmap()) }
+        val trayIcon = remember {
+            trayProbe.iconBitmap?.let { BitmapPainter(it) }
+        }
 
         fun exitApp() {
+            try { UiPrefs.flush() } catch (e: Exception) { /* shutting down */ }
             try { lan.stop() } catch (e: Exception) { /* shutting down */ }
             try { repo.stopWatching() } catch (e: Exception) { /* shutting down */ }
             try { repo.close() } catch (e: Exception) { /* shutting down */ }
             exitApplication()
         }
 
-        // System tray: closing the window hides it here while the LAN service keeps running.
-        // On platforms without a tray, Compose logs to stderr and the window close falls back to exit
-        // only when close-to-tray is disabled in Settings.
-        if (isTraySupported) Tray(
+        // System tray: closing the window only hides it. The LAN service
+        // keeps whatever state the user left it in — closing to tray
+        // never starts it implicitly.
+        if (trayProbe.available && trayIcon != null) Tray(
             state = trayState,
             icon = trayIcon,
             tooltip = "映屿 ReelIsle",
@@ -98,13 +116,13 @@ fun main(args: Array<String>) {
 
         Window(
             onCloseRequest = {
-                if (UiPrefs.closeToTray && isTraySupported) {
-                    windowVisible = false
-                    if (!lan.running) {
-                        thread(name = "reelisle-lan-tray", isDaemon = true) {
-                            try { lan.start() } catch (e: Exception) { /* surfaced in UI on reopen */ }
-                        }
+                if (UiPrefs.effectiveCloseToTray) {
+                    trayNotice = if (lan.running) {
+                        "已最小化到托盘，局域网服务继续运行"
+                    } else {
+                        "已最小化到托盘（局域网服务未启动，未自动开启）"
                     }
+                    windowVisible = false
                 } else {
                     exitApp()
                 }
@@ -113,9 +131,64 @@ fun main(args: Array<String>) {
             state = windowState,
             visible = windowVisible,
         ) {
-            ReelIsleApp(repo, lan)
+            // Clear stuck modifier state when the window loses focus.
+            DisposableEffect(window) {
+                val listener = object : java.awt.event.WindowFocusListener {
+                    override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {}
+                    override fun windowLostFocus(e: java.awt.event.WindowEvent?) {
+                        focusClearNonce++
+                        UiPrefs.flush()
+                    }
+                }
+                window.addWindowFocusListener(listener)
+                onDispose { window.removeWindowFocusListener(listener) }
+            }
+            ReelIsleApp(
+                repo, lan,
+                windowVisible = windowVisible,
+                trayNotice = trayNotice,
+                focusClearNonce = focusClearNonce,
+            )
         }
     }
+}
+
+private data class TrayProbe(
+    val available: Boolean,
+    val reason: String?,
+    val iconBitmap: ImageBitmap?,
+)
+
+/**
+ * Verify the tray can actually be used: Compose flag + AWT support +
+ * icon creation with sane dimensions. Any failure disables close-to-tray
+ * (with a visible reason) instead of hiding the window irretrievably.
+ */
+private fun probeTray(): TrayProbe {
+    // Compose's isTraySupported itself can throw UnsatisfiedLinkError on
+    // systems missing AWT native libs (found in Xvfb audit run) — the
+    // probe must never crash startup.
+    val composeSupported = try {
+        isTraySupported
+    } catch (e: Throwable) {
+        return TrayProbe(false, "系统托盘不可用：${e.javaClass.simpleName}", null)
+    }
+    if (!composeSupported) return TrayProbe(false, "当前平台不支持系统托盘", null)
+    val awtSupported = try {
+        java.awt.SystemTray.isSupported()
+    } catch (e: Throwable) {
+        false
+    }
+    if (!awtSupported) return TrayProbe(false, "系统托盘服务不可用", null)
+    val bitmap = try {
+        makeTrayIconBitmap()
+    } catch (e: Throwable) {
+        return TrayProbe(false, "托盘图标创建失败：${e.message ?: e.javaClass.simpleName}", null)
+    }
+    if (bitmap.width <= 0 || bitmap.height <= 0) {
+        return TrayProbe(false, "托盘图标尺寸无效", null)
+    }
+    return TrayProbe(true, null, bitmap)
 }
 
 private data class Options(val dataDir: Path, val seedRoots: List<Path>)

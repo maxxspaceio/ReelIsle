@@ -27,10 +27,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -68,6 +70,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -79,6 +82,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draganddrop.DragAndDropEvent
@@ -99,8 +103,10 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -121,8 +127,48 @@ import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.io.File
 
+/** Track text-field focus so global shortcuts never fire while typing. */
+fun Modifier.trackTextFocus(state: AppState): Modifier =
+    this.onFocusChanged { state.onTextFocusChanged(it.isFocused) }
+
+/** Dialog text field that grabs focus on open and reports it to [state]. */
 @Composable
-fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
+fun AutoFocusTextField(
+    state: AppState,
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String? = null,
+    placeholder: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        try {
+            focusRequester.requestFocus()
+        } catch (e: Exception) { /* dialog closing */ }
+    }
+    val labelContent: @Composable (() -> Unit)? =
+        label?.let { text -> { Text(text) } }
+    val placeholderContent: @Composable (() -> Unit)? =
+        placeholder?.let { text -> { Text(text) } }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = labelContent,
+        placeholder = placeholderContent,
+        singleLine = true,
+        modifier = modifier.focusRequester(focusRequester).trackTextFocus(state),
+    )
+}
+
+@Composable
+fun ReelIsleApp(
+    repo: LibraryRepository,
+    lan: LanController,
+    windowVisible: Boolean = true,
+    trayNotice: String? = null,
+    focusClearNonce: Long = 0L,
+) {
     val scope = rememberCoroutineScope()
     val state = remember { AppState(repo, lan, scope) }
     val version by repo.version.collectAsState()
@@ -131,6 +177,18 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
 
     LaunchedEffect(Unit) { state.refresh(); focusRequester.requestFocus() }
     LaunchedEffect(version) { if (version > 0) state.refresh() }
+    // Reopening from the tray refreshes LAN/library status and surfaces
+    // any notice (e.g. tray unavailable) instead of showing stale state.
+    LaunchedEffect(windowVisible, trayNotice) {
+        if (windowVisible) state.onWindowReopened(trayNotice)
+    }
+    // Window lost focus: modifier mirror must not stick.
+    LaunchedEffect(focusClearNonce) {
+        if (focusClearNonce > 0) {
+            state.ctrlDown = false
+            state.shiftDown = false
+        }
+    }
     // Re-query when the active tab's filter changes (debounced for typing).
     LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page, tab.masonry, tab.aiCategory, tab.personId) {
         state.saveSession()
@@ -145,7 +203,6 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(
                 Modifier.fillMaxSize()
-                    .externalFileDropTarget(state)
                     .focusRequester(focusRequester)
                     .focusable()
                     .onPreviewKeyEvent { event -> handleCtrlKey(state, event) }
@@ -154,7 +211,8 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
                     Sidebar(state)
                     Box(Modifier.width(1.dp).fillMaxHeight().background(Line))
-                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                    // External file drop only on the main area, never the sidebar.
+                    Column(Modifier.weight(1f).fillMaxHeight().externalFileDropTarget(state)) {
                         TabBar(state)
                         when (tab.page) {
                             Page.Library -> LibraryPage(state, Modifier.weight(1f))
@@ -186,10 +244,16 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
     }
 }
 
+/**
+ * Preview-phase Ctrl shortcuts. Never fire while a text field has focus
+ * (typing must not trigger tab/palette/undo commands) or while any modal
+ * (dialog, command palette, viewer, player) is open.
+ */
 private fun handleCtrlKey(state: AppState, event: androidx.compose.ui.input.key.KeyEvent): Boolean {
     state.ctrlDown = event.isCtrlPressed
     state.shiftDown = event.isShiftPressed
     if (event.type != KeyEventType.KeyDown || !event.isCtrlPressed) return false
+    if (state.textInputFocused || state.modalOpen) return false
     return when (event.key) {
         Key.K -> { state.showCommandPalette = true; true }
         Key.T -> { if (event.isShiftPressed) state.restoreClosedTab() else state.newTab(); true }
@@ -199,22 +263,28 @@ private fun handleCtrlKey(state: AppState, event: androidx.compose.ui.input.key.
     }
 }
 
-/** Bubble-phase keys: text fields consume their own input first, so typing is unaffected. */
+/**
+ * Bubble-phase keys. Single-key asset commands only run on the Library
+ * page, never while typing or while a modal/viewer/player is open.
+ * Ctrl+A additionally requires no dialog and no mini player.
+ */
 private fun handleKey(state: AppState, event: androidx.compose.ui.input.key.KeyEvent): Boolean {
     if (event.type != KeyEventType.KeyDown) return false
+    if (state.textInputFocused || state.modalOpen) return false
+    if (state.tab.page != Page.Library) return false
     if (event.isCtrlPressed) {
-        // Bubble phase: text fields consume Ctrl+A themselves first.
+        if (state.miniPlayerAsset != null) return false
         return if (event.key == Key.A) { state.selectAllInView(); true } else false
     }
-    if (state.viewerAsset != null || state.playerAsset != null) return false
     val tab = state.tab
     val focused = state.focusedAsset()
     val ratingKeys = listOf(Key.One, Key.Two, Key.Three, Key.Four, Key.Five)
+    val extend = event.isShiftPressed
     return when {
-        event.key == Key.DirectionLeft -> { state.moveFocus(-1); true }
-        event.key == Key.DirectionRight -> { state.moveFocus(1); true }
-        event.key == Key.DirectionUp -> { state.moveFocus(-state.gridColumns); true }
-        event.key == Key.DirectionDown -> { state.moveFocus(state.gridColumns); true }
+        event.key == Key.DirectionLeft -> { state.moveFocus(-1, extend); true }
+        event.key == Key.DirectionRight -> { state.moveFocus(1, extend); true }
+        event.key == Key.DirectionUp -> { state.moveFocus(-state.gridColumns, extend); true }
+        event.key == Key.DirectionDown -> { state.moveFocus(state.gridColumns, extend); true }
         (event.key == Key.Spacebar || event.key == Key.Enter) && focused != null -> {
             state.openAsset(focused); true
         }
@@ -222,7 +292,8 @@ private fun handleKey(state: AppState, event: androidx.compose.ui.input.key.KeyE
             state.setFavorite(listOf(focused.id), !focused.favorite); true
         }
         event.key == Key.Delete -> {
-            val ids = if (tab.selection.isNotEmpty()) tab.selection else focused?.let { setOf(it.id) } ?: emptySet()
+            val ids = if (tab.selection.isNotEmpty()) tab.selection
+            else focused?.let { setOf(it.id) } ?: emptySet()
             if (ids.isNotEmpty()) { state.askDelete(ids); true } else false
         }
         focused != null && event.key in ratingKeys -> {
@@ -353,7 +424,9 @@ private fun Sidebar(state: AppState) {
                         state.refreshAiState()
                     }
                     dev.reelisle.ai.AiCategories.labels.forEach { category ->
-                        val count = state.pendingByCategory[category] ?: 0
+                        // Count = assets in the category view (pending+accepted),
+                        // matching what clicking actually shows.
+                        val count = state.categoryAssetCounts[category] ?: 0
                         NavRow(Icons.Filled.Label, "AI · $category", if (count > 0) count else null,
                             tab.page == Page.Library && tab.aiCategory == category) {
                             state.openLibrary("AI 类目 · $category", aiCategory = category)
@@ -498,7 +571,7 @@ private fun TabBar(state: AppState) {
             Row(
                 Modifier.clip(RoundedCornerShape(topStart = 9.dp, topEnd = 9.dp))
                     .background(if (active) MaterialTheme.colorScheme.background else Color.Transparent)
-                    .clickable { state.activeTabId = t.id; state.saveSession(); state.refresh() }
+                    .clickable { state.switchTab(t.id) }
                     .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -535,13 +608,43 @@ private fun TabBar(state: AppState) {
 @Composable
 private fun LibraryPage(state: AppState, modifier: Modifier) {
     val tab = state.tab
-    Box(modifier) {
+    val density = LocalDensity.current
+    var containerWidthPx by remember { mutableStateOf(0) }
+    var containerOrigin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    val gridState = rememberLazyGridState()
+    val staggeredState = rememberLazyStaggeredGridState()
+
+    // Column count for arrow-key navigation, derived exactly like the
+    // Adaptive grids below: width is in px, cell size in dp, so convert
+    // through the current density; recompute when density/mode changes.
+    LaunchedEffect(containerWidthPx, UiPrefs.densityDp, tab.masonry, density.density) {
+        if (containerWidthPx > 0) {
+            val widthDp = containerWidthPx / density.density
+            val availableDp = (widthDp - 36f).coerceAtLeast(1f) // horizontal padding
+            val cellDp = if (tab.masonry) UiPrefs.densityDp else UiPrefs.densityDp * 0.9f
+            val spacingDp = 12f
+            state.gridColumns = maxOf(
+                1,
+                ((availableDp + spacingDp) / (cellDp + spacingDp)).toInt(),
+            )
+        }
+    }
+    // Keyboard focus moves scroll the focused card into view.
+    LaunchedEffect(state.gridScrollRequest, tab.masonry) {
+        val request = state.gridScrollRequest ?: return@LaunchedEffect
+        val index = request.first.coerceIn(0, maxOf(0, state.assets.size - 1))
+        try {
+            if (tab.masonry) staggeredState.animateScrollToItem(index)
+            else gridState.animateScrollToItem(index)
+        } catch (e: Exception) { /* list changed under us */ }
+    }
+
+    Box(
+        modifier.onGloballyPositioned { containerOrigin = it.positionInRoot() },
+    ) {
     Column(
         Modifier.fillMaxSize()
-            .onSizeChanged { size ->
-                val densityPx = UiPrefs.densityDp * 1.6f
-                state.gridColumns = maxOf(1, (size.width / densityPx).toInt())
-            }
+            .onSizeChanged { size -> containerWidthPx = size.width }
             .onPointerEvent(PointerEventType.Scroll) { event ->
                 if (event.keyboardModifiers.isCtrlPressed) {
                     val delta = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
@@ -559,7 +662,12 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
             Column(Modifier.weight(1f)) {
                 Text(tab.title, style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "${state.assets.size} 个素材" + (state.aiSearchNote?.let { " · $it" } ?: ""),
+                    if (state.assetsBelongToActiveTab) {
+                        "${state.assets.size} 个素材" +
+                            (state.aiSearchNote?.let { " · $it" } ?: "")
+                    } else {
+                        "加载中…"
+                    },
                     color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -570,7 +678,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
                 leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(17.dp)) },
                 singleLine = true,
                 shape = RoundedCornerShape(50),
-                modifier = Modifier.width(300.dp),
+                modifier = Modifier.width(300.dp).trackTextFocus(state),
             )
             Spacer(Modifier.width(10.dp))
             Pill("瀑布流", tab.masonry) { tab.masonry = true }
@@ -592,7 +700,12 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
         }
         Spacer(Modifier.height(10.dp))
 
-        if (state.roots.isEmpty()) {
+        if (!state.assetsBelongToActiveTab) {
+            // Tab switched / scope changed: never show the previous list.
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("加载中…", color = Muted, fontSize = 13.sp)
+            }
+        } else if (state.roots.isEmpty()) {
             EmptyLibrary(state, Modifier.weight(1f))
         } else if (state.assets.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -609,26 +722,32 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
         } else if (tab.masonry) {
             LazyVerticalStaggeredGrid(
                 columns = StaggeredGridCells.Adaptive(UiPrefs.densityDp.dp),
+                state = staggeredState,
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalItemSpacing = 12.dp,
                 modifier = Modifier.weight(1f),
             ) {
-                staggeredItems(state.assets, key = { it.id }) { asset -> AssetCard(state, asset, masonry = true) }
+                staggeredItems(state.assets, key = { it.id }) { asset ->
+                    AssetCard(state, asset, masonry = true, containerOrigin = containerOrigin)
+                }
             }
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive((UiPrefs.densityDp * 0.9f).dp),
+                state = gridState,
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                gridItems(state.assets, key = { it.id }) { asset -> AssetCard(state, asset, masonry = false) }
+                gridItems(state.assets, key = { it.id }) { asset ->
+                    AssetCard(state, asset, masonry = false, containerOrigin = containerOrigin)
+                }
             }
         }
 
-        if (tab.selection.size >= 2) BatchBar(state)
+        if (state.assetsBelongToActiveTab && tab.selection.size >= 2) BatchBar(state)
     }
     HoverPreview(state)
     AssetContextMenu(state)
@@ -793,7 +912,13 @@ private fun BatchBar(state: AppState) {
 
 @OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
+private fun AssetCard(
+    state: AppState,
+    asset: Asset,
+    masonry: Boolean,
+    containerOrigin: androidx.compose.ui.geometry.Offset =
+        androidx.compose.ui.geometry.Offset.Zero,
+) {
     val tab = state.tab
     val selected = asset.id in tab.selection
     val focused = tab.focusedId == asset.id
@@ -808,6 +933,10 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
     var hovering by remember(asset.id) { mutableStateOf(false) }
     var hoverReady by remember(asset.id) { mutableStateOf(false) }
     var cardPos by remember(asset.id) { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    // Modifiers captured from the pointer event itself at press time —
+    // never from a possibly-stale key-event mirror.
+    var pressCtrl by remember(asset.id) { mutableStateOf(false) }
+    var pressShift by remember(asset.id) { mutableStateOf(false) }
     LaunchedEffect(hovering) {
         if (hovering) {
             delay(500)
@@ -815,8 +944,13 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
             if (asset.mediaType != "video") state.hoverAsset = asset
         } else {
             hoverReady = false
-            if (state.hoverAsset?.id == asset.id) state.hoverAsset = null
+            state.clearHover(asset.id)
         }
+    }
+    // Card leaving composition (filter/tab change, scroll recycle) must
+    // not leave a stale hover preview behind.
+    DisposableEffect(asset.id) {
+        onDispose { state.clearHover(asset.id) }
     }
     Column(
         Modifier.clip(RoundedCornerShape(12.dp))
@@ -830,15 +964,23 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
             .onPointerEvent(PointerEventType.Enter) { hovering = true }
             .onPointerEvent(PointerEventType.Exit) { hovering = false }
             .onPointerEvent(PointerEventType.Press) { event ->
+                pressCtrl = event.keyboardModifiers.isCtrlPressed
+                pressShift = event.keyboardModifiers.isShiftPressed
+                state.ctrlDown = pressCtrl
+                state.shiftDown = pressShift
                 if (event.button == PointerButton.Secondary) {
                     if (asset.id !in tab.selection) {
                         tab.selection = setOf(asset.id)
                         tab.focusedId = asset.id
+                        tab.anchorId = asset.id
                     }
                     val p = event.changes.firstOrNull()?.position
                     if (p != null) {
+                        // Relative to the LibraryPage container that hosts
+                        // the context menu, not the window root.
                         state.contextOffset = androidx.compose.ui.unit.IntOffset(
-                            (cardPos.x + p.x).toInt(), (cardPos.y + p.y).toInt(),
+                            (cardPos.x + p.x - containerOrigin.x).toInt(),
+                            (cardPos.y + p.y - containerOrigin.y).toInt(),
                         )
                     }
                     state.contextAsset = asset
@@ -854,7 +996,7 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
                 )
             }
             .combinedClickable(
-                onClick = { onCardClick(state, asset) },
+                onClick = { onCardClick(state, asset, pressCtrl, pressShift) },
                 onDoubleClick = { state.openAsset(asset) },
             )
     ) {
@@ -951,24 +1093,24 @@ private fun toggleSelect(state: AppState, asset: Asset) {
     tab.anchorId = asset.id
 }
 
-private fun onCardClick(state: AppState, asset: Asset) {
+private fun onCardClick(state: AppState, asset: Asset, ctrl: Boolean, shift: Boolean) {
     val tab = state.tab
     when {
-        state.shiftDown && tab.anchorId != null -> {
+        shift && tab.anchorId != null -> {
             val ids = state.assets.map { it.id }
             val a = ids.indexOf(tab.anchorId)
             val b = ids.indexOf(asset.id)
             if (a >= 0 && b >= 0) {
-                val range = ids.subList(minOf(a, b), maxOf(a, b) + 1).toSet()
-                tab.selection = tab.selection + range
+                tab.selection = ids.subList(minOf(a, b), maxOf(a, b) + 1).toSet()
             }
             tab.focusedId = asset.id
         }
-        state.ctrlDown -> toggleSelect(state, asset)
+        ctrl -> toggleSelect(state, asset)
         else -> {
+            // Plain click always single-selects, even from a multi-selection.
             tab.focusedId = asset.id
             tab.anchorId = asset.id
-            if (tab.selection.size <= 1) tab.selection = setOf(asset.id)
+            tab.selection = setOf(asset.id)
         }
     }
 }
@@ -1042,7 +1184,7 @@ private fun Dialogs(state: AppState) {
             onDismissRequest = { state.showBatchTag = false },
             title = { Text("为 ${state.tab.selection.size} 个素材加标签") },
             text = {
-                OutlinedTextField(tag, { tag = it }, label = { Text("标签名") }, singleLine = true,
+                AutoFocusTextField(state, tag, { tag = it }, label = "标签名",
                     modifier = Modifier.fillMaxWidth())
             },
             confirmButton = {
@@ -1061,23 +1203,25 @@ private fun Dialogs(state: AppState) {
             title = { Text("批量重命名 ${state.tab.selection.size} 个素材") },
             text = {
                 Column {
-                    OutlinedTextField(template, { template = it }, label = { Text("命名模板") }, singleLine = true,
+                    AutoFocusTextField(state, template, { template = it }, label = "命名模板",
                         modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
                     Text("{n} 为序号（001 起），{name} 为原文件名；扩展名自动保留。", color = Muted, fontSize = 12.sp)
-                    val preview = state.selectedAssets().take(3)
-                    preview.forEachIndexed { i, a ->
-                        val ext = a.fileName.substringAfterLast('.', "")
-                        val base = template.replace("{name}", a.fileName.substringBeforeLast('.', a.fileName))
-                            .replace("{n}", (i + 1).toString().padStart(3, '0'))
-                        Text("${a.fileName} → $base${if (ext.isNotBlank()) ".$ext" else ""}",
+                    // Same order + numbering as execution (shared helper).
+                    val ordered = state.selectedAssets()
+                    batchRenameNames(ordered, template).take(3).forEach { (a, newName) ->
+                        Text("${a.fileName} → $newName",
                             color = Faint, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (ordered.size > 3) {
+                        Text("…共 ${ordered.size} 个，按当前视图顺序编号",
+                            color = Faint, fontSize = 12.sp)
                     }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    state.batchRename(state.tab.selection.toList(), template)
+                    state.batchRename(state.selectedAssets(), template)
                     state.showBatchRename = false
                 }) { Text("重命名") }
             },
@@ -1091,14 +1235,18 @@ private fun Dialogs(state: AppState) {
             title = { Text("保存为智能文件夹") },
             text = {
                 Column {
-                    OutlinedTextField(name, { name = it }, label = { Text("名称") }, singleLine = true,
+                    AutoFocusTextField(state, name, { name = it }, label = "名称",
                         modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
                     Text("将保存当前搜索与筛选条件，打开时实时查询，不复制文件。", color = Muted, fontSize = 12.sp)
                 }
             },
             confirmButton = {
-                Button(onClick = { state.saveSmartFolder(name); state.showSaveSmart = false }) { Text("保存") }
+                Button(onClick = {
+                    // Unsupported scope: keep the dialog open with the reason
+                    // in the status bar instead of silently dropping scope.
+                    if (state.saveSmartFolder(name)) state.showSaveSmart = false
+                }) { Text("保存") }
             },
             dismissButton = { TextButton(onClick = { state.showSaveSmart = false }) { Text("取消") } },
         )
@@ -1139,23 +1287,75 @@ private fun CommandPalette(state: AppState) {
     val filtered = if (query.isBlank()) commands
         else commands.filter { it.title.contains(query, ignoreCase = true) || it.hint.contains(query, ignoreCase = true) }
 
+    var selectedIndex by remember { mutableStateOf(0) }
+    LaunchedEffect(query) { selectedIndex = 0 }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(selectedIndex) {
+        if (filtered.isNotEmpty()) {
+            try {
+                listState.animateScrollToItem(selectedIndex.coerceIn(0, filtered.size - 1))
+            } catch (e: Exception) { /* list changed */ }
+        }
+    }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        try {
+            focusRequester.requestFocus()
+        } catch (e: Exception) { /* dialog closing */ }
+    }
+
     Dialog(onDismissRequest = { state.showCommandPalette = false }) {
         Surface(shape = RoundedCornerShape(16.dp), color = Panel2, modifier = Modifier.width(560.dp)) {
             Column(Modifier.padding(14.dp)) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("输入命令…") },
+                    placeholder = { Text("输入命令…（↑↓ 选择，Enter 执行）") },
                     leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(17.dp)) },
                     singleLine = true,
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .trackTextFocus(state)
+                        .onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (event.key) {
+                                Key.DirectionDown -> {
+                                    if (filtered.isNotEmpty()) {
+                                        selectedIndex = (selectedIndex + 1)
+                                            .coerceAtMost(filtered.size - 1)
+                                    }
+                                    true
+                                }
+                                Key.DirectionUp -> {
+                                    selectedIndex = (selectedIndex - 1).coerceAtLeast(0)
+                                    true
+                                }
+                                Key.Enter -> {
+                                    val cmd = filtered.getOrNull(selectedIndex)
+                                    if (cmd != null) {
+                                        state.showCommandPalette = false
+                                        cmd.run(state)
+                                    }
+                                    true
+                                }
+                                Key.Escape -> {
+                                    state.showCommandPalette = false
+                                    true
+                                }
+                                else -> false
+                            }
+                        },
                 )
                 Spacer(Modifier.height(8.dp))
-                LazyColumn(Modifier.height(380.dp)) {
-                    items(filtered, key = { it.title }) { cmd ->
+                LazyColumn(state = listState, modifier = Modifier.height(380.dp)) {
+                    items(filtered.size, key = { filtered[it].title }) { index ->
+                        val cmd = filtered[index]
                         Row(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (index == selectedIndex) Panel3 else Color.Transparent,
+                                )
                                 .clickable { state.showCommandPalette = false; cmd.run(state) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,

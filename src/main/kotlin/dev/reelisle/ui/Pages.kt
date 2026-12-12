@@ -41,6 +41,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -496,11 +497,9 @@ fun DuplicatesPage(state: AppState, modifier: Modifier) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("精确重复 ${state.dupExact.size} 组 · 近似重复 ${state.dupApprox.size} 组",
                             fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                        TextButton(onClick = {
-                            val extra = (state.dupExact + state.dupApprox)
-                                .flatMap { group -> group.assets.drop(1).map { it.id } }.toSet()
-                            state.dupChecked = extra
-                        }) { Text("勾选每组多余副本") }
+                        TextButton(onClick = { state.checkExtraDuplicates() }) {
+                            Text("勾选每组多余副本")
+                        }
                     }
                 }
                 if (state.dupExact.isEmpty() && state.dupApprox.isEmpty()) {
@@ -535,7 +534,7 @@ private fun DupGroupCard(state: AppState, group: DupGroup, label: String) {
                 Checkbox(
                     checked = asset.id in state.dupChecked,
                     onCheckedChange = { checked ->
-                        state.dupChecked = if (checked) state.dupChecked + asset.id else state.dupChecked - asset.id
+                        state.toggleDuplicateChecked(asset.id, checked)
                     },
                 )
                 DupThumb(state, asset)
@@ -704,15 +703,23 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                         Column(Modifier.weight(1f)) {
                             Text("关闭窗口时最小化到系统托盘", fontSize = 14.sp)
                             Text(
-                                "开启后点关闭只隐藏窗口，局域网服务继续运行（未启动时自动启动），手机仍可访问；" +
-                                    "从托盘菜单可重新打开或真正退出。关闭此项则点关闭直接退出应用。",
-                                color = Muted, fontSize = 12.sp,
+                                if (UiPrefs.trayAvailable) {
+                                    "开启后点关闭只隐藏窗口到托盘；局域网服务保持当前状态（不会自动启动），" +
+                                        "从托盘菜单可重新打开或真正退出。关闭此项则点关闭直接退出应用。"
+                                } else {
+                                    "系统托盘不可用" +
+                                        (UiPrefs.trayUnavailableReason?.let { "（$it）" } ?: "") +
+                                        "，此项已禁用：点关闭将直接退出应用，避免窗口隐藏后无法找回。"
+                                },
+                                color = if (UiPrefs.trayAvailable) Muted else Color(0xFFF2C94C),
+                                fontSize = 12.sp,
                             )
                         }
                         Spacer(Modifier.width(12.dp))
                         Switch(
-                            checked = UiPrefs.closeToTray,
+                            checked = UiPrefs.effectiveCloseToTray,
                             onCheckedChange = { UiPrefs.updateCloseToTray(it) },
+                            enabled = UiPrefs.trayAvailable,
                         )
                     }
                     Spacer(Modifier.height(16.dp))
@@ -796,12 +803,23 @@ private fun AiSettingsCard(state: AppState) {
                         }
                         Text(
                             when {
-                                installed -> "已下载"
+                                state.verifyingPackId == pack.id -> "校验中…"
+                                installed && state.modelVerified[pack.id] == true ->
+                                    "已下载 · SHA-256 校验通过"
+                                installed && state.modelVerified[pack.id] == false ->
+                                    "已下载 · 校验失败待修复"
+                                installed -> "已下载（未校验）"
                                 downloading -> "下载中"
                                 downloaded > 0 -> "已下载 ${fmtBytes(downloaded)}（可续传）"
                                 else -> "未下载"
                             },
-                            color = if (installed) BrandBright else Faint, fontSize = 12.sp,
+                            color = when {
+                                installed && state.modelVerified[pack.id] == false ->
+                                    Color(0xFFF2C94C)
+                                installed -> BrandBright
+                                else -> Faint
+                            },
+                            fontSize = 12.sp,
                         )
                     }
                     Spacer(Modifier.height(6.dp))
@@ -836,6 +854,17 @@ private fun AiSettingsCard(state: AppState) {
                                 Text(if (downloaded > 0) "继续下载（续传）" else "下载模型")
                             }
                         } else {
+                            OutlinedButton(
+                                onClick = { state.verifyModel(pack) },
+                                enabled = state.downloadingPackId == null &&
+                                    state.verifyingPackId == null,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    if (state.verifyingPackId == pack.id) "校验中…"
+                                    else "校验并修复",
+                                )
+                            }
                             OutlinedButton(
                                 onClick = { state.deleteModel(pack) },
                                 shape = RoundedCornerShape(10.dp),
@@ -901,22 +930,31 @@ private fun AiSettingsCard(state: AppState) {
 @Composable
 fun AiReviewPage(state: AppState, modifier: Modifier) {
     LaunchedEffect(Unit) { state.refreshAiState() }
+    val pendingTotal = state.reviewCategory
+        ?.let { state.pendingByCategory[it] ?: 0 }
+        ?: state.pendingByCategory.values.sum()
     Column(modifier) {
         PageHeader(
             "AI 分类建议",
-            "本地中文 CLIP 的零样本建议，只作参考：接受后才写入正式标签；拒绝后重扫不再建议同一项。不移动、不删除原文件。",
+            "本地中文 CLIP 的零样本建议，只作参考：接受后才写入正式标签；拒绝后重扫不再建议同一项。" +
+                "不移动、不删除原文件。待确认共 $pendingTotal 条" +
+                if (pendingTotal > state.pendingSuggestions.size) {
+                    "（列表显示前 ${state.pendingSuggestions.size} 条，批量操作处理全部）"
+                } else {
+                    ""
+                } + "。",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { state.batchRejectSuggestions() },
-                    enabled = state.pendingSuggestions.isNotEmpty(),
+                    enabled = pendingTotal > 0,
                     shape = RoundedCornerShape(10.dp),
-                ) { Text("批量拒绝") }
+                ) { Text("批量拒绝（全部 $pendingTotal）") }
                 Button(
                     onClick = { state.batchAcceptSuggestions() },
-                    enabled = state.pendingSuggestions.isNotEmpty(),
+                    enabled = pendingTotal > 0,
                     shape = RoundedCornerShape(10.dp),
-                ) { Text("批量接受（写标签）") }
+                ) { Text("批量接受（全部 $pendingTotal）") }
             }
         }
         if (!state.aiEnabled || state.modelInstalled["clip"] != true) {
@@ -1051,6 +1089,8 @@ fun PeoplePage(state: AppState, modifier: Modifier) {
     var renameText by remember { mutableStateOf("") }
     var mergeFrom by remember { mutableStateOf<dev.reelisle.ai.Person?>(null) }
     val splitChecked = remember { androidx.compose.runtime.mutableStateListOf<Long>() }
+    // Split selection belongs to one person only: switching person clears it.
+    LaunchedEffect(state.selectedPersonId) { splitChecked.clear() }
 
     Column(modifier) {
         PageHeader(
@@ -1116,7 +1156,13 @@ fun PeoplePage(state: AppState, modifier: Modifier) {
                             ) { Text("在素材库查看全部") }
                             Spacer(Modifier.width(8.dp))
                             OutlinedButton(
-                                onClick = { state.splitPersonFaces(splitChecked.toList()); splitChecked.clear() },
+                                onClick = {
+                                    state.splitPersonFaces(
+                                        splitChecked.toList(),
+                                        expectedPersonId = selected.id,
+                                    )
+                                    splitChecked.clear()
+                                },
                                 enabled = splitChecked.isNotEmpty(),
                                 shape = RoundedCornerShape(9.dp),
                             ) { Text("勾选拆为新人物（${splitChecked.size}）") }
@@ -1175,16 +1221,17 @@ fun PeoplePage(state: AppState, modifier: Modifier) {
     }
 
     renameTarget?.let { person ->
+        DisposableEffect(Unit) {
+            state.localModalCount++
+            onDispose { state.localModalCount-- }
+        }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { renameTarget = null },
             title = { Text("命名人物") },
             text = {
-                androidx.compose.material3.OutlinedTextField(
-                    value = renameText,
-                    onValueChange = { renameText = it },
-                    label = { Text("名字") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                AutoFocusTextField(
+                    state, renameText, { renameText = it },
+                    label = "名字", modifier = Modifier.fillMaxWidth(),
                 )
             },
             confirmButton = {
@@ -1199,6 +1246,10 @@ fun PeoplePage(state: AppState, modifier: Modifier) {
         )
     }
     mergeFrom?.let { from ->
+        DisposableEffect(Unit) {
+            state.localModalCount++
+            onDispose { state.localModalCount-- }
+        }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { mergeFrom = null },
             title = { Text("合并「${from.name ?: "未命名人物"}」到…") },
