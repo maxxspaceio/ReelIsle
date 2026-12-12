@@ -2111,6 +2111,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         )
         var renamed = 0
         var skipped = 0
+        var lastError: String? = null
         for (asset in assets) {
             val current = currentAsset(asset.id)
             val before = current?.let { fileStateJson(it) } ?: fileStateJson(asset)
@@ -2144,6 +2145,11 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 val destOccupied = Files.exists(dest) && !caseOnly
                 val canRename = Files.exists(source) && !destOccupied &&
                     newName != current.fileName && !dbConflict
+                if (!canRename) {
+                    lastError = "canRename=false exists=${Files.exists(source)} " +
+                        "destOccupied=$destOccupied dbConflict=$dbConflict " +
+                        "current=${current.fileName} new=$newName"
+                }
                 var done = false
                 if (canRename) {
                     try {
@@ -2166,6 +2172,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                         done = true
                     } catch (e: Exception) {
                         done = false
+                        lastError = "${e.javaClass.simpleName}: ${e.message}"
                     }
                 }
                 if (done) {
@@ -2209,7 +2216,8 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             else -> "partial"
         }
         val summary = "重命名 $renamed 个素材" +
-            if (skipped > 0) "（跳过 $skipped 个：冲突或名称无效）" else ""
+            if (skipped > 0) "（跳过 $skipped 个：冲突或名称无效" +
+                (lastError?.let { "；$it" } ?: "") + "）" else ""
         finishOperation(opId, status, summary)
         return operationRecord(opId)
     }

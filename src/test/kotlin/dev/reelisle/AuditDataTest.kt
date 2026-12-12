@@ -304,7 +304,7 @@ class AuditDataTest {
         }
         // Case-only rename works (temp-name two-step).
         val ok = repo.renameAssets(mapOf(asset.id to "Photo.jpg"))
-        assertEquals("done", ok.status)
+        assertEquals("done", ok.status, ok.summary)
         assertEquals("Photo.jpg", repo.asset(asset.id)!!.fileName)
         assertTrue(Files.exists(media.resolve("Photo.jpg")))
         // And its undo works too.

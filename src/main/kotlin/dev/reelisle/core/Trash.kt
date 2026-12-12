@@ -79,11 +79,29 @@ object Trash {
         if (Files.exists(dest)) {
             throw java.nio.file.FileAlreadyExistsException(dest.toString())
         }
+        // Windows: transient locks (antivirus, indexer, thumbnailer) can
+        // make a plain rename fail with AccessDenied for a few hundred ms;
+        // retry briefly before falling through to the copy path.
+        var lastMoveError: Exception? = null
+        for (attempt in 0 until 6) {
+            try {
+                Files.move(source, dest)
+                return
+            } catch (e: java.nio.file.FileAlreadyExistsException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                lastMoveError = e
+                if (!Files.exists(source)) throw e
+                try { Thread.sleep(100L * (attempt + 1)) } catch (ignored: InterruptedException) {
+                    Thread.currentThread().interrupt(); throw e
+                }
+            } catch (e: Exception) {
+                lastMoveError = e
+                break
+            }
+        }
         try {
-            Files.move(source, dest)
-            return
-        } catch (e: java.nio.file.FileAlreadyExistsException) {
-            throw e
+            throw lastMoveError ?: java.io.IOException("move failed: $source -> $dest")
         } catch (e: Exception) {
             // Cross-device or unsupported: fall through to copy path.
             if (!Files.exists(source)) throw e
