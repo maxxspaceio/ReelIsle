@@ -153,6 +153,12 @@ data class TagsRequest(val add: List<String> = emptyList(), val remove: List<Str
 data class FavoriteRequest(val favorite: Boolean? = null)
 
 @Serializable
+data class RatingRequest(val rating: Int? = null)
+
+@Serializable
+data class ColorRequest(val colorLabel: String? = null)
+
+@Serializable
 data class DeleteAssetDto(val deleted: Boolean, val id: Long, val operation: OperationRecord? = null)
 
 @Serializable
@@ -190,6 +196,9 @@ private fun TranscodeJob.toDto() = TranscodeDto(
 // ---------------------------------------------------------------------------
 
 private val DeviceKey = AttributeKey<DeviceInfo>("reelisle-device")
+
+/** Colour labels shared with the desktop palette (ui/Theme.kt ColorLabels). */
+val COLOR_LABELS = setOf("red", "orange", "yellow", "green", "blue", "purple", "gray")
 private const val TOKEN_COOKIE = "reelisle_token"
 
 /**
@@ -632,6 +641,53 @@ fun Application.reelisleModule(
                 return@put
             }
             call.respond(ApiResponse(data = (updated ?: asset.copy(favorite = favorite)).toDto()))
+        }
+
+        // Rating / colour label: index-only changes, synced to desktop via SSE
+        // (repo bumps AssetUpdated through LibraryChanged). Same validation as
+        // the desktop colour palette.
+        put("/api/v1/assets/{id}/rating") {
+            val asset = call.assetOr404(repo) ?: return@put
+            val request = runCatching { call.receive<RatingRequest>() }.getOrNull()
+            val rating = request?.rating
+            if (rating == null || rating !in 0..5) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "评分需为 0–5")
+                return@put
+            }
+            val updated = runCatching {
+                io {
+                    repo.setRating(listOf(asset.id), rating, actor = "device:${device.id}")
+                    repo.asset(asset.id)
+                }
+            }.getOrElse {
+                call.respondError(HttpStatusCode.InternalServerError, "internal", "更新评分失败")
+                return@put
+            }
+            call.respond(ApiResponse(data = (updated ?: asset.copy(rating = rating)).toDto()))
+        }
+
+        put("/api/v1/assets/{id}/color") {
+            val asset = call.assetOr404(repo) ?: return@put
+            val request = runCatching { call.receive<ColorRequest>() }.getOrNull()
+            if (request == null) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
+                return@put
+            }
+            val color = request.colorLabel?.trim()?.takeIf { it.isNotEmpty() }
+            if (color != null && color !in COLOR_LABELS) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "颜色标记无效")
+                return@put
+            }
+            val updated = runCatching {
+                io {
+                    repo.setColorLabel(listOf(asset.id), color, actor = "device:${device.id}")
+                    repo.asset(asset.id)
+                }
+            }.getOrElse {
+                call.respondError(HttpStatusCode.InternalServerError, "internal", "更新颜色标记失败")
+                return@put
+            }
+            call.respond(ApiResponse(data = (updated ?: asset.copy(colorLabel = color)).toDto()))
         }
 
         delete("/api/v1/assets/{id}") {

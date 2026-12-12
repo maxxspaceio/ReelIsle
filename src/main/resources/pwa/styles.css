@@ -206,3 +206,26 @@ input:focus { outline: 2px solid var(--brand); outline-offset: 0; }
 }
 .https-btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 600; }
 .https-note { font-size: 12px; color: var(--muted); margin: 10px 0 0; line-height: 1.6; }
+
+/* Rating + colour labels */
+.rating-row { display: flex; gap: 4px; }
+.rating-row button { font-size: 30px; line-height: 1; padding: 4px 6px; color: var(--muted); }
+.rating-row button.on { color: #f2c94c; }
+.color-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.color-dot {
+  width: 30px; height: 30px; border-radius: 50%; border: 2px solid transparent;
+  padding: 0; flex: 0 0 auto;
+}
+.color-dot.on { border-color: #fff; box-shadow: 0 0 0 2px var(--brand); }
+.color-clear {
+  padding: 7px 13px; border-radius: 999px; background: var(--surface-2);
+  border: 1px solid var(--border); color: var(--muted); font-size: 14px;
+}
+.tile .color-badge {
+  position: absolute; right: 6px; top: 6px; width: 12px; height: 12px; border-radius: 50%;
+  border: 1px solid rgba(255,255,255,.75);
+}
+.tile .rating-badge {
+  position: absolute; left: 5px; bottom: 5px; background: rgba(0,0,0,.62); color: #f2c94c;
+  font-size: 11px; padding: 2px 6px; border-radius: 6px; line-height: 1.4;
+}

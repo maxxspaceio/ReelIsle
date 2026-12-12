@@ -146,4 +146,44 @@ class LanEnhanceTest {
         }
         repo.close()
     }
+
+    @Test fun ratingAndColorViaApi() = runBlocking {
+        val media = tmp.resolve("media4"); Files.createDirectories(media)
+        val img = BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB)
+        ImageIO.write(img, "jpg", media.resolve("b.jpg").toFile())
+        val repo = createRepository(tmp.resolve("data4"))
+        val root = repo.addRoot(media); repo.scanRoot(root.id)
+        val asset = repo.assets().single()
+        val paired = repo.pair(repo.createPairingCode(), "phone", null)!!
+        testApplication {
+            application { reelisleModule(repo, TranscodeService(repo)) }
+            fun HttpRequestBuilder.auth() { header(HttpHeaders.Authorization, "Bearer ${paired.token}") }
+            val r = client.put("/api/v1/assets/${asset.id}/rating") {
+                auth(); contentType(ContentType.Application.Json); setBody("""{"rating":4}""")
+            }
+            assertEquals(HttpStatusCode.OK, r.status)
+            assertEquals(4, repo.asset(asset.id)!!.rating)
+            val bad = client.put("/api/v1/assets/${asset.id}/rating") {
+                auth(); contentType(ContentType.Application.Json); setBody("""{"rating":9}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, bad.status)
+            val c = client.put("/api/v1/assets/${asset.id}/color") {
+                auth(); contentType(ContentType.Application.Json); setBody("""{"colorLabel":"green"}""")
+            }
+            assertEquals(HttpStatusCode.OK, c.status)
+            assertEquals("green", repo.asset(asset.id)!!.colorLabel)
+            val badColor = client.put("/api/v1/assets/${asset.id}/color") {
+                auth(); contentType(ContentType.Application.Json); setBody("""{"colorLabel":"pink"}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, badColor.status)
+            val clear = client.put("/api/v1/assets/${asset.id}/color") {
+                auth(); contentType(ContentType.Application.Json); setBody("""{"colorLabel":null}""")
+            }
+            assertEquals(HttpStatusCode.OK, clear.status)
+            assertNull(repo.asset(asset.id)!!.colorLabel)
+            // delete still default-off
+            assertEquals(HttpStatusCode.Forbidden, client.delete("/api/v1/assets/${asset.id}") { auth() }.status)
+        }
+        repo.close()
+    }
 }

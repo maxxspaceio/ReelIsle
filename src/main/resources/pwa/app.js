@@ -5,6 +5,13 @@
    依赖配对时服务端下发的 HttpOnly cookie（同源自动携带）。 */
 
 var TOKEN_KEY = 'reelisle.token';
+var COLOR_HEX = {
+  red: '#E5484D', orange: '#F08A24', yellow: '#F2C94C', green: '#4CAF7D',
+  blue: '#4A90D9', purple: '#9B6DD6', gray: '#8A9499'
+};
+var COLOR_NAMES = {
+  red: '红', orange: '橙', yellow: '黄', green: '绿', blue: '蓝', purple: '紫', gray: '灰'
+};
 var DEVICE_KEY = 'reelisle.device';
 
 var state = {
@@ -308,8 +315,13 @@ function renderGrid() {
     var badge = a.mediaType === 'video'
       ? '<span class="badge">▶ ' + esc(fmtDuration(a.durationMs)) + '</span>' : '';
     var fav = a.favorite ? '<span class="fav-badge">♥</span>' : '';
+    var colorBadge = a.colorLabel
+      ? '<span class="color-badge" style="background:' + (COLOR_HEX[a.colorLabel] || '#888') + '"></span>' : '';
+    var ratingBadge = a.rating > 0
+      ? '<span class="rating-badge">★' + a.rating + '</span>' : '';
     return '<button type="button" class="tile" data-index="' + i + '" aria-label="' + esc(a.fileName) + '">' +
-      '<img loading="lazy" src="/api/v1/assets/' + a.id + '/thumb?size=256" alt="">' + fav + badge + '</button>';
+      '<img loading="lazy" src="/api/v1/assets/' + a.id + '/thumb?size=256" alt="">' +
+      fav + colorBadge + ratingBadge + badge + '</button>';
   }).join('');
   grid.innerHTML = html;
   $('gridEmpty').hidden = state.assets.length > 0;
@@ -451,6 +463,8 @@ function renderDetail(asset, keepMedia) {
   if (asset.relPath) lines.push(asset.relPath);
   $('detailMeta').textContent = lines.filter(Boolean).join(' · ');
 
+  renderRatingColors(asset);
+
   var tags = asset.tags || [];
   $('detailTags').innerHTML = tags.length ? tags.map(function (t) {
     return '<span class="tag-chip">' + esc(t) +
@@ -472,6 +486,39 @@ function toggleFavorite() {
   api('/api/v1/assets/' + asset.id + '/favorite', {
     method: 'PUT', body: { favorite: !asset.favorite }
   }).then(updateDetailAsset).catch(function (err) { toast(err.message || '操作失败'); });
+}
+
+function renderRatingColors(asset) {
+  var rating = asset.rating || 0;
+  $('detailRating').innerHTML = [1, 2, 3, 4, 5].map(function (n) {
+    return '<button type="button" data-rating="' + n + '" class="' +
+      (n <= rating ? 'on' : '') + '" aria-label="' + n + ' 星">' +
+      (n <= rating ? '★' : '☆') + '</button>';
+  }).join('') + (rating > 0
+    ? '<button type="button" data-rating="0" class="color-clear">清除</button>' : '');
+  $('detailColors').innerHTML = Object.keys(COLOR_HEX).map(function (name) {
+    return '<button type="button" data-color="' + name + '" title="' + COLOR_NAMES[name] +
+      '" aria-label="' + COLOR_NAMES[name] + '色标记" class="color-dot' +
+      (asset.colorLabel === name ? ' on' : '') +
+      '" style="background:' + COLOR_HEX[name] + '"></button>';
+  }).join('') + (asset.colorLabel
+    ? '<button type="button" data-color="" class="color-clear">清除颜色</button>' : '');
+}
+
+function setRating(rating) {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  api('/api/v1/assets/' + asset.id + '/rating', {
+    method: 'PUT', body: { rating: rating }
+  }).then(updateDetailAsset).catch(function (err) { toast(err.message || '评分失败'); });
+}
+
+function setColor(color) {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  api('/api/v1/assets/' + asset.id + '/color', {
+    method: 'PUT', body: { colorLabel: color || null }
+  }).then(updateDetailAsset).catch(function (err) { toast(err.message || '颜色标记失败'); });
 }
 
 function changeTags(add, remove) {
@@ -708,6 +755,14 @@ function init() {
 
   $('detailClose').addEventListener('click', closeDetail);
   $('detailFavorite').addEventListener('click', toggleFavorite);
+  $('detailRating').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-rating]');
+    if (btn) setRating(Number(btn.dataset.rating));
+  });
+  $('detailColors').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-color]');
+    if (btn) setColor(btn.dataset.color || null);
+  });
   $('detailDelete').addEventListener('click', deleteCurrent);
   $('detailPrev').addEventListener('click', function () { openDetail(state.detailIndex - 1); });
   $('detailNext').addEventListener('click', function () {
