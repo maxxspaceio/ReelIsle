@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -98,6 +99,8 @@ import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -631,7 +634,8 @@ private fun AssetContextMenu(state: AppState) {
     val asset = state.contextAsset ?: return
     val ids = state.contextIds(asset)
     val multi = ids.size > 1
-    Box(Modifier.fillMaxSize().padding(start = 220.dp, top = 120.dp)) {
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.offset { state.contextOffset }) {
         DropdownMenu(expanded = true, onDismissRequest = { state.contextAsset = null }) {
             DropdownMenuItem(
                 text = { Text(if (asset.mediaType == "video") "播放" else "打开") },
@@ -690,6 +694,7 @@ private fun AssetContextMenu(state: AppState) {
                 text = { Text("删除", color = MaterialTheme.colorScheme.error) },
                 onClick = { state.contextAsset = null; state.askDelete(ids) },
             )
+        }
         }
     }
 }
@@ -758,6 +763,7 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
 
     var hovering by remember(asset.id) { mutableStateOf(false) }
     var hoverReady by remember(asset.id) { mutableStateOf(false) }
+    var cardPos by remember(asset.id) { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
     LaunchedEffect(hovering) {
         if (hovering) {
             delay(500)
@@ -776,6 +782,7 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
                 color = if (selected || focused) BrandBright else Line,
                 shape = RoundedCornerShape(12.dp),
             )
+            .onGloballyPositioned { cardPos = it.positionInRoot() }
             .onPointerEvent(PointerEventType.Enter) { hovering = true }
             .onPointerEvent(PointerEventType.Exit) { hovering = false }
             .onPointerEvent(PointerEventType.Press) { event ->
@@ -783,6 +790,12 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
                     if (asset.id !in tab.selection) {
                         tab.selection = setOf(asset.id)
                         tab.focusedId = asset.id
+                    }
+                    val p = event.changes.firstOrNull()?.position
+                    if (p != null) {
+                        state.contextOffset = androidx.compose.ui.unit.IntOffset(
+                            (cardPos.x + p.x).toInt(), (cardPos.y + p.y).toInt(),
+                        )
                     }
                     state.contextAsset = asset
                 }
@@ -877,7 +890,7 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
 
 @Composable
 private fun HoverVideoPreview(asset: Asset) {
-    val player = org.openani.mediamp.compose.rememberMediampPlayer()
+    val player = rememberSafeMediampPlayer() ?: return
     LaunchedEffect(asset.id) {
         try {
             player.features[org.openani.mediamp.features.AudioLevelController]?.setMute(true)

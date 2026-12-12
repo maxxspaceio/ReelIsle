@@ -88,6 +88,7 @@ class AppState(
 
     var hoverAsset by mutableStateOf<Asset?>(null)
     var contextAsset by mutableStateOf<Asset?>(null)
+    var contextOffset by mutableStateOf(androidx.compose.ui.unit.IntOffset.Zero)
     var gridColumns = 5
 
     private val closedTabs = ArrayDeque<String>()

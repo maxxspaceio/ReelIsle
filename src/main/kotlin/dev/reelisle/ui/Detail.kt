@@ -85,7 +85,7 @@ import kotlinx.coroutines.withContext
 import org.openani.mediamp.compose.MediampPlayerSurface
 import org.openani.mediamp.playUri
 import org.openani.mediamp.togglePlayWhenReady
-import org.openani.mediamp.compose.rememberMediampPlayer
+import org.openani.mediamp.MediampPlayer
 import org.openani.mediamp.features.PlaybackSpeed
 import java.io.File
 
@@ -414,9 +414,35 @@ private fun TextButtonLight(text: String, onClick: () -> Unit) {
 
 // ---------------------------------------------------------------- video player
 
+/** Player creation can fail when mpv natives are missing (dev builds);
+ *  degrade to a message instead of crashing the whole window. */
+@Composable
+fun rememberSafeMediampPlayer(): MediampPlayer? =
+    remember { try { MediampPlayer(Unit) } catch (e: Throwable) { null } }
+
+
 @Composable
 fun VideoPlayer(state: AppState, asset: Asset) {
-    val player = rememberMediampPlayer()
+    val player = rememberSafeMediampPlayer()
+    if (player == null) {
+        Dialog(onDismissRequest = { state.playerAsset = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().padding(24.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(asset.fileName, color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        TextButtonLight("关闭") { state.playerAsset = null }
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text("播放器组件不可用（缺少 mpv 原生库），无法播放此视频。",
+                            color = Color.White, fontSize = 14.sp)
+                    }
+                    FilmStrip(state, asset)
+                }
+            }
+        }
+        return
+    }
     val scope = rememberCoroutineScope()
     val playerState by player.state.collectAsState()
     val positionMs by player.currentPositionMillis.collectAsState()
@@ -549,7 +575,7 @@ fun VideoPlayer(state: AppState, asset: Asset) {
 /** In-app picture-in-picture: small always-on-top-of-content player in the main window corner. */
 @Composable
 fun MiniPlayer(state: AppState, asset: Asset, modifier: Modifier = Modifier) {
-    val player = rememberMediampPlayer()
+    val player = rememberSafeMediampPlayer() ?: return
     val scope = rememberCoroutineScope()
     val playerState by player.state.collectAsState()
     LaunchedEffect(asset.id) {
