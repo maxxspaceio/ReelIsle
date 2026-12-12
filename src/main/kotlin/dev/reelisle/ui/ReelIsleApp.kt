@@ -2,7 +2,9 @@ package dev.reelisle.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,8 +47,11 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -79,6 +84,11 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,6 +96,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil3.compose.AsyncImage
+import org.openani.mediamp.playUri
 import dev.reelisle.data.LibraryRepository
 import dev.reelisle.lan.LanController
 import dev.reelisle.model.Asset
@@ -170,11 +181,23 @@ private fun handleCtrlKey(state: AppState, event: androidx.compose.ui.input.key.
 
 /** Bubble-phase keys: text fields consume their own input first, so typing is unaffected. */
 private fun handleKey(state: AppState, event: androidx.compose.ui.input.key.KeyEvent): Boolean {
-    if (event.type != KeyEventType.KeyDown || event.isCtrlPressed) return false
+    if (event.type != KeyEventType.KeyDown) return false
+    if (event.isCtrlPressed) {
+        // Bubble phase: text fields consume Ctrl+A themselves first.
+        return if (event.key == Key.A) { state.selectAllInView(); true } else false
+    }
+    if (state.viewerAsset != null || state.playerAsset != null) return false
     val tab = state.tab
     val focused = state.focusedAsset()
     val ratingKeys = listOf(Key.One, Key.Two, Key.Three, Key.Four, Key.Five)
     return when {
+        event.key == Key.DirectionLeft -> { state.moveFocus(-1); true }
+        event.key == Key.DirectionRight -> { state.moveFocus(1); true }
+        event.key == Key.DirectionUp -> { state.moveFocus(-state.gridColumns); true }
+        event.key == Key.DirectionDown -> { state.moveFocus(state.gridColumns); true }
+        (event.key == Key.Spacebar || event.key == Key.Enter) && focused != null -> {
+            state.openAsset(focused); true
+        }
         event.key == Key.F && focused != null -> {
             state.setFavorite(listOf(focused.id), !focused.favorite); true
         }
@@ -382,10 +405,27 @@ private fun TabBar(state: AppState) {
     }
 }
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun LibraryPage(state: AppState, modifier: Modifier) {
     val tab = state.tab
-    Column(modifier) {
+    Box(modifier) {
+    Column(
+        Modifier.fillMaxSize()
+            .onSizeChanged { size ->
+                val densityPx = UiPrefs.densityDp * 1.6f
+                state.gridColumns = maxOf(1, (size.width / densityPx).toInt())
+            }
+            .onPointerEvent(PointerEventType.Scroll) { event ->
+                if (event.keyboardModifiers.isCtrlPressed) {
+                    val delta = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+                    if (delta != 0f) {
+                        UiPrefs.updateDensity(UiPrefs.densityDp + if (delta < 0) 14f else -14f)
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
+    ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -439,7 +479,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
             }
         } else if (tab.masonry) {
             LazyVerticalStaggeredGrid(
-                columns = StaggeredGridCells.Adaptive(210.dp),
+                columns = StaggeredGridCells.Adaptive(UiPrefs.densityDp.dp),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalItemSpacing = 12.dp,
@@ -449,7 +489,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(190.dp),
+                columns = GridCells.Adaptive((UiPrefs.densityDp * 0.9f).dp),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -460,6 +500,115 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
         }
 
         if (tab.selection.size >= 2) BatchBar(state)
+    }
+    HoverPreview(state)
+    AssetContextMenu(state)
+    }
+}
+
+@Composable
+private fun HoverPreview(state: AppState) {
+    val asset = state.hoverAsset ?: return
+    if (asset.mediaType == "video") return // video previews play inside the card
+    var preview by remember(asset.id, asset.mtimeMs) { mutableStateOf<File?>(null) }
+    LaunchedEffect(asset.id, asset.mtimeMs) {
+        preview = withContext(Dispatchers.IO) {
+            try { (state.repo.previewPath(asset) ?: state.repo.thumbnailPath(asset, 512))?.toFile() }
+            catch (e: Exception) { null }
+        }
+    }
+    Box(Modifier.fillMaxSize().padding(18.dp), contentAlignment = Alignment.BottomEnd) {
+        Surface(
+            shape = RoundedCornerShape(14.dp), color = Panel2, shadowElevation = 14.dp,
+            modifier = Modifier.width(440.dp).border(1.dp, Line, RoundedCornerShape(14.dp)),
+        ) {
+            Column {
+                val file = preview ?: File(asset.absolutePath)
+                AsyncImage(file, asset.fileName,
+                    Modifier.fillMaxWidth().aspectRatio(asset.aspect().coerceIn(0.7f, 1.9f))
+                        .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)),
+                    contentScale = ContentScale.Crop)
+                Row(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(asset.fileName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(
+                        listOfNotNull(
+                            if (asset.width != null && asset.height != null) "${asset.width}×${asset.height}" else null,
+                            fmtBytes(asset.sizeBytes),
+                        ).joinToString(" · "),
+                        color = Muted, fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssetContextMenu(state: AppState) {
+    val asset = state.contextAsset ?: return
+    val ids = state.contextIds(asset)
+    val multi = ids.size > 1
+    Box(Modifier.fillMaxSize().padding(start = 220.dp, top = 120.dp)) {
+        DropdownMenu(expanded = true, onDismissRequest = { state.contextAsset = null }) {
+            DropdownMenuItem(
+                text = { Text(if (asset.mediaType == "video") "播放" else "打开") },
+                onClick = { state.contextAsset = null; state.openAsset(asset) },
+                enabled = !multi,
+            )
+            DropdownMenuItem(
+                text = { Text(if (asset.favorite) "取消收藏" else "收藏") },
+                onClick = { state.contextAsset = null; state.setFavorite(ids, !asset.favorite) },
+            )
+            DropdownMenuItem(
+                text = { Text("加标签…") },
+                onClick = {
+                    state.contextAsset = null
+                    state.tab.selection = ids.toSet()
+                    state.showBatchTag = true
+                },
+            )
+            DropdownMenuItem(
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("评分  ", fontSize = 14.sp)
+                        for (star in 1..5) {
+                            Icon(
+                                if (star <= asset.rating) Icons.Filled.Star else Icons.Filled.StarBorder,
+                                "评分 $star",
+                                tint = if (star <= asset.rating) Color(0xFFF2C94C) else Faint,
+                                modifier = Modifier.size(20.dp).clickable {
+                                    state.contextAsset = null
+                                    state.setRating(ids, star)
+                                },
+                            )
+                        }
+                    }
+                },
+                onClick = {},
+            )
+            DropdownMenuItem(
+                text = { Text("移动到…") },
+                onClick = { state.contextAsset = null; state.batchMove(ids) },
+            )
+            DropdownMenuItem(
+                text = { Text("重命名…") },
+                onClick = {
+                    state.contextAsset = null
+                    state.tab.selection = ids.toSet()
+                    state.showBatchRename = true
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("在资源管理器中显示") },
+                onClick = { state.contextAsset = null; state.revealInExplorer(asset) },
+                enabled = !multi,
+            )
+            DropdownMenuItem(
+                text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                onClick = { state.contextAsset = null; state.askDelete(ids) },
+            )
+        }
     }
 }
 
@@ -511,6 +660,7 @@ private fun BatchBar(state: AppState) {
 
 // ---------------------------------------------------------------- cards
 
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
     val tab = state.tab
@@ -524,6 +674,18 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
     }
     val imageFile = thumb ?: if (asset.mediaType != "video") File(asset.absolutePath) else null
 
+    var hovering by remember(asset.id) { mutableStateOf(false) }
+    var hoverReady by remember(asset.id) { mutableStateOf(false) }
+    LaunchedEffect(hovering) {
+        if (hovering) {
+            delay(500)
+            hoverReady = true
+            if (asset.mediaType != "video") state.hoverAsset = asset
+        } else {
+            hoverReady = false
+            if (state.hoverAsset?.id == asset.id) state.hoverAsset = null
+        }
+    }
     Column(
         Modifier.clip(RoundedCornerShape(12.dp))
             .background(Panel)
@@ -532,14 +694,30 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
                 color = if (selected || focused) BrandBright else Line,
                 shape = RoundedCornerShape(12.dp),
             )
-            .clickable { onCardClick(state, asset) }
+            .onPointerEvent(PointerEventType.Enter) { hovering = true }
+            .onPointerEvent(PointerEventType.Exit) { hovering = false }
+            .onPointerEvent(PointerEventType.Press) { event ->
+                if (event.button == PointerButton.Secondary) {
+                    if (asset.id !in tab.selection) {
+                        tab.selection = setOf(asset.id)
+                        tab.focusedId = asset.id
+                    }
+                    state.contextAsset = asset
+                }
+            }
+            .combinedClickable(
+                onClick = { onCardClick(state, asset) },
+                onDoubleClick = { state.openAsset(asset) },
+            )
     ) {
         Box(
             Modifier.fillMaxWidth()
                 .then(if (masonry) Modifier.aspectRatio(asset.aspect()) else Modifier.aspectRatio(1.25f))
                 .background(Panel3)
         ) {
-            if (imageFile != null) {
+            if (asset.mediaType == "video" && hoverReady) {
+                HoverVideoPreview(asset)
+            } else if (imageFile != null) {
                 AsyncImage(
                     model = imageFile,
                     contentDescription = asset.fileName,
@@ -604,6 +782,18 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
             }
         }
     }
+}
+
+@Composable
+private fun HoverVideoPreview(asset: Asset) {
+    val player = org.openani.mediamp.compose.rememberMediampPlayer()
+    LaunchedEffect(asset.id) {
+        try {
+            player.features[org.openani.mediamp.features.AudioLevelController]?.setMute(true)
+            player.playUri(File(asset.absolutePath).toURI().toString())
+        } catch (e: Exception) { /* preview is best-effort */ }
+    }
+    org.openani.mediamp.compose.MediampPlayerSurface(player, Modifier.fillMaxSize())
 }
 
 private fun toggleSelect(state: AppState, asset: Asset) {

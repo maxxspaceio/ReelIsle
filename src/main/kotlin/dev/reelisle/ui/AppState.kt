@@ -85,6 +85,45 @@ class AppState(
     var ctrlDown = false
     var shiftDown = false
 
+    var hoverAsset by mutableStateOf<Asset?>(null)
+    var contextAsset by mutableStateOf<Asset?>(null)
+    var gridColumns = 5
+
+    init { UiPrefs.load(repo.dataDir) }
+
+    fun moveFocus(delta: Int) {
+        if (assets.isEmpty()) return
+        val idx = assets.indexOfFirst { it.id == tab.focusedId }
+        val next = if (idx < 0) 0 else (idx + delta).coerceIn(0, assets.size - 1)
+        val asset = assets[next]
+        tab.focusedId = asset.id
+        tab.anchorId = asset.id
+        if (!shiftDown) tab.selection = setOf(asset.id)
+        else tab.selection = tab.selection + asset.id
+    }
+
+    fun selectAllInView() {
+        tab.selection = assets.map { it.id }.toSet()
+        message = "已全选当前视图 ${tab.selection.size} 个素材"
+    }
+
+    fun contextIds(asset: Asset): List<Long> =
+        if (asset.id in tab.selection && tab.selection.size > 1) tab.selection.toList() else listOf(asset.id)
+
+    fun revealInExplorer(asset: Asset) {
+        val file = File(asset.absolutePath)
+        try {
+            val os = System.getProperty("os.name").lowercase()
+            when {
+                os.contains("win") -> ProcessBuilder("explorer.exe", "/select,", file.absolutePath).start()
+                os.contains("mac") -> ProcessBuilder("open", "-R", file.absolutePath).start()
+                else -> java.awt.Desktop.getDesktop().browseFileDirectory(file)
+            }
+        } catch (e: Exception) {
+            message = "无法在资源管理器中显示：${e.message ?: "不支持"}"
+        }
+    }
+
     fun newTab(title: String = "全部素材") {
         val t = TabState(nextTabId++, title)
         tabs.add(t)
