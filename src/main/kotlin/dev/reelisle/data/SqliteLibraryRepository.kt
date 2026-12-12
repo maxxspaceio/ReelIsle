@@ -1998,7 +1998,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     false
                 }
                 val canMove = Files.exists(source) && !Files.exists(dest) &&
-                    dest != source && !dbConflict
+                    dest.toString() != source.toString() && !dbConflict
                 var done = false
                 if (canMove) {
                     try {
@@ -2509,7 +2509,9 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                             (afterRoot == null || current.rootId == afterRoot)
                     }
                     if (!stateMatches) return "conflict"
-                    if (from == to) return "undone"
+                    // Path.equals is case-insensitive on Windows: a
+                    // case-only rename back must not look like a no-op.
+                    if (from.toString() == to.toString()) return "undone"
                     // #8: DB conflict at the destination checked BEFORE
                     // moving the file back.
                     val beforeRoot = before.long("rootId")
@@ -2540,7 +2542,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     if (Files.exists(to) && !caseOnlyBack) return "conflict"
                     try {
                         to.parent?.let { Files.createDirectories(it) }
-                        if (caseOnlyBack && from != to) {
+                        if (caseOnlyBack && from.toString() != to.toString()) {
                             val tmp = from.resolveSibling(
                                 ".reelisle-rename-${java.util.UUID.randomUUID()}-${to.fileName}",
                             )
