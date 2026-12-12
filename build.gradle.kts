@@ -25,6 +25,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.zxing.core)
+    // Local AI inference; the jar bundles win-x64/linux-x64/macOS native libs.
+    implementation(libs.onnxruntime)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.ktor.server.test.host)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
