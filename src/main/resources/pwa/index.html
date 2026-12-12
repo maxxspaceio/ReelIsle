@@ -110,6 +110,14 @@
         <div class="kv"><span>连接状态</span><strong id="meConn">—</strong></div>
       </div>
       <p class="hint">权限由电脑端按这台设备单独设置：删除与上传默认关闭，改动即时生效。删除的素材会进入电脑回收站，可在电脑上撤销；评分、颜色、标签与收藏只改电脑上的索引，不动原文件。</p>
+      <h2 class="section-title">上传到电脑</h2>
+      <div class="card upload-card">
+        <p id="uploadHint" class="hint"></p>
+        <label class="primary-btn upload-pick" for="uploadInput">选择照片 / 视频上传</label>
+        <input id="uploadInput" type="file" accept="image/*,video/*" multiple hidden>
+        <div id="uploadList"></div>
+        <p class="hint">分片上传（每片 2 MB），中断后重新选择同一文件可断点续传；失败可重试。文件真实保存在电脑导入目录并自动索引，重名自动改名。</p>
+      </div>
       <button id="disconnectButton" class="danger-btn" type="button">断开配对</button>
     </section>
   </main>

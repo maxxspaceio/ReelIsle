@@ -228,6 +228,34 @@ fun LanPage(state: AppState, modifier: Modifier) {
                 }
             }
             item {
+                Card(Modifier.fillMaxWidth()) {
+                    Text("手机上传导入目录", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        state.uploadInboxPath ?: "加载中…",
+                        fontSize = 13.sp, color = BrandBright,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "手机上传的照片/视频真实保存在这个目录" +
+                            (if (state.uploadInboxCustom) "（自定义）" else "（默认：库内 Inbox，无库时在数据目录并自动建根）") +
+                            "，保存后自动扫描索引；重名自动改名不覆盖。上传权限按设备单独开启、默认关闭，在下方设备卡里打开。" +
+                            "支持断点续传：中断后在手机上重新选择同一文件即可从已传分片继续。",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = { state.chooseUploadInbox() },
+                            shape = RoundedCornerShape(10.dp),
+                        ) { Text("更改目录") }
+                        if (state.uploadInboxCustom) {
+                            TextButton(onClick = { state.resetUploadInbox() }) { Text("恢复默认") }
+                        }
+                    }
+                }
+            }
+            item {
                 Text("已配对设备", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                     modifier = Modifier.padding(top = 6.dp))
             }

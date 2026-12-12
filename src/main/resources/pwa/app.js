@@ -263,6 +263,7 @@ function loadSummary() {
     $('meCanBrowse').textContent = state.canBrowse ? '已开启' : '已被电脑关闭';
     $('meCanUpload').textContent = state.canUpload ? '已开启' : '未开启（电脑端设置）';
     if (!state.canBrowse) toast('这台设备的浏览权限已被电脑关闭');
+    updateUploadHint(data);
     if (state.detailAsset) $('detailDelete').hidden = !state.canDelete;
   }).catch(function () { /* 断线提示由 setConnected 处理 */ });
 }
@@ -600,6 +601,175 @@ function pollTranscode(assetId, job) {
   }, 1500);
 }
 
+/* ---------------- Upload (chunked, resumable) ---------------- */
+
+var UPLOAD_RESUME_KEY = 'reelisle.uploads';
+var uploadItems = [];
+
+function updateUploadHint(summary) {
+  var el = $('uploadHint');
+  if (!el) return;
+  var label = summary && summary.uploadInboxLabel;
+  var maxMb = summary && summary.maxUploadBytes
+    ? Math.round(summary.maxUploadBytes / 1048576) : 2048;
+  el.textContent = state.canUpload
+    ? '将保存到电脑「' + (label || 'Inbox') + '」并自动索引。单文件上限 ' + maxMb + ' MB。'
+    : '这台设备未开启上传权限。请在电脑「局域网」页的设备卡里为这台设备打开「上传到电脑」。';
+}
+
+function resumeMap() {
+  try { return JSON.parse(localStorage.getItem(UPLOAD_RESUME_KEY) || '{}'); }
+  catch (e) { return {}; }
+}
+function saveResumeMap(map) {
+  try { localStorage.setItem(UPLOAD_RESUME_KEY, JSON.stringify(map)); } catch (e) { /* ignore */ }
+}
+function resumeKey(file) { return file.name + '|' + file.size + '|' + file.lastModified; }
+
+function renderUploads() {
+  $('uploadList').innerHTML = uploadItems.map(function (item, i) {
+    var pct = Math.round((item.progress || 0) * 100);
+    var actions = '';
+    if (item.status === 'failed') {
+      actions = '<div class="upload-actions">' +
+        '<button type="button" data-upload-retry="' + i + '">重试（断点续传）</button>' +
+        '<button type="button" data-upload-remove="' + i + '">移除</button></div>';
+    } else if (item.status === 'done') {
+      actions = '<div class="upload-actions">' +
+        '<button type="button" data-upload-remove="' + i + '">移除</button></div>';
+    }
+    return '<div class="upload-item">' +
+      '<div class="upload-name">' + esc(item.file.name) + '</div>' +
+      '<div class="upload-meta">' + esc(item.message || '') + '</div>' +
+      '<div class="upload-bar"><div style="width:' + pct + '%"></div></div>' +
+      actions + '</div>';
+  }).join('');
+}
+
+function putChunk(uploadId, index, blob, onProgress) {
+  return new Promise(function (resolve, reject) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('PUT', '/api/v1/uploads/' + encodeURIComponent(uploadId) + '/chunks/' + index);
+    if (state.token) xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = function (e) {
+      if (e.lengthComputable) onProgress(e.loaded);
+    };
+    xhr.onload = function () {
+      var json = null;
+      try { json = JSON.parse(xhr.responseText); } catch (e) { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(json && json.data);
+      else reject(new Error((json && json.error && json.error.message) ||
+        ('分片上传失败（' + xhr.status + '）')));
+    };
+    xhr.onerror = function () { reject(new Error('网络中断')); };
+    xhr.send(blob);
+  });
+}
+
+function uploadOne(item) {
+  var file = item.file;
+  item.status = 'uploading';
+  item.message = '准备上传…';
+  renderUploads();
+  var map = resumeMap();
+  var key = resumeKey(file);
+  var sessionPromise;
+  if (map[key]) {
+    // Resume: ask the desktop which chunks it already has.
+    sessionPromise = api('/api/v1/uploads/' + encodeURIComponent(map[key]))
+      .catch(function () { return null; })
+      .then(function (existing) {
+        if (existing && existing.sizeBytes === file.size) return existing;
+        return api('/api/v1/uploads', {
+          method: 'POST', body: { fileName: file.name, sizeBytes: file.size }
+        });
+      });
+  } else {
+    sessionPromise = api('/api/v1/uploads', {
+      method: 'POST', body: { fileName: file.name, sizeBytes: file.size }
+    });
+  }
+  return sessionPromise.then(function (session) {
+    map[key] = session.uploadId;
+    saveResumeMap(map);
+    var received = {};
+    (session.receivedChunks || []).forEach(function (i) { received[i] = true; });
+    var doneBytes = 0;
+    var chain = Promise.resolve();
+    var sendChunk = function (index) {
+      var start = index * session.chunkSize;
+      var blob = file.slice(start, Math.min(file.size, start + session.chunkSize));
+      var attempt = function (tries) {
+        return putChunk(session.uploadId, index, blob, function (loaded) {
+          item.progress = Math.min(0.99, (doneBytes + loaded) / file.size);
+          item.message = '上传中 ' + Math.round(item.progress * 100) + '% · ' +
+            fmtSize(doneBytes + loaded) + ' / ' + fmtSize(file.size);
+          renderUploads();
+        }).catch(function (err) {
+          if (tries < 3) {
+            item.message = '分片重试中（' + (tries + 1) + '/3）…';
+            renderUploads();
+            return new Promise(function (r) { setTimeout(r, 800 * tries); })
+              .then(function () { return attempt(tries + 1); });
+          }
+          throw err;
+        });
+      };
+      return attempt(1).then(function () { doneBytes += blob.size; });
+    };
+    for (var i = 0; i < session.chunkCount; i++) {
+      (function (index) {
+        if (received[index]) {
+          doneBytes += Math.min(session.chunkSize, file.size - index * session.chunkSize);
+          item.progress = doneBytes / file.size;
+          item.message = '断点续传：已跳过已传分片，继续上传…';
+          renderUploads();
+        } else {
+          chain = chain.then(function () { return sendChunk(index); });
+        }
+      })(i);
+    }
+    return chain.then(function () {
+      item.message = '正在保存到电脑并索引…';
+      item.progress = 0.99;
+      renderUploads();
+      return api('/api/v1/uploads/' + encodeURIComponent(session.uploadId) + '/complete',
+        { method: 'POST' });
+    });
+  }).then(function (result) {
+    var m = resumeMap();
+    delete m[key];
+    saveResumeMap(m);
+    item.status = 'done';
+    item.progress = 1;
+    item.message = '已保存到电脑「' + result.savedTo + '」并完成索引';
+    renderUploads();
+    toast('上传完成：' + result.fileName);
+    loadSummary();
+    scheduleRefresh('library.changed', {});
+  }).catch(function (err) {
+    item.status = 'failed';
+    item.message = '上传失败：' + (err.message || '网络错误') +
+      '。已传分片保留在电脑上，点重试可断点续传。';
+    renderUploads();
+  });
+}
+
+function queueUploads(files) {
+  if (!state.canUpload) {
+    toast('未开启上传权限，请先在电脑上为这台设备开启');
+    switchTab('me');
+    return;
+  }
+  Array.prototype.forEach.call(files, function (file) {
+    var item = { file: file, status: 'queued', progress: 0, message: '排队中…' };
+    uploadItems.push(item);
+    renderUploads();
+    uploadOne(item);
+  });
+}
+
 /* ---------------- Realtime (SSE) ---------------- */
 
 function startEvents() {
@@ -803,6 +973,20 @@ function init() {
     if (state.serverInfo && state.serverInfo.httpsUrl) location.href = state.serverInfo.httpsUrl + '/';
   });
   loadServerInfo();
+
+  $('uploadInput').addEventListener('change', function (e) {
+    queueUploads(e.target.files);
+    e.target.value = '';
+  });
+  $('uploadList').addEventListener('click', function (e) {
+    var retry = e.target.closest('[data-upload-retry]');
+    var remove = e.target.closest('[data-upload-remove]');
+    if (retry) uploadOne(uploadItems[Number(retry.dataset.uploadRetry)]);
+    if (remove) {
+      uploadItems.splice(Number(remove.dataset.uploadRemove), 1);
+      renderUploads();
+    }
+  });
 
   $('disconnectButton').addEventListener('click', function () {
     if (!confirm('断开与这台电脑的配对？之后需要重新扫码配对。')) return;

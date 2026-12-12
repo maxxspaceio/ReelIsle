@@ -8,6 +8,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import dev.reelisle.data.LibraryRepository
 import dev.reelisle.lan.CertInfo
 import dev.reelisle.lan.LanController
+import dev.reelisle.lan.UploadInbox
 import dev.reelisle.model.Asset
 import dev.reelisle.model.AssetFilter
 import dev.reelisle.model.DeviceInfo
@@ -85,6 +86,8 @@ class AppState(
     var certInfo by mutableStateOf<CertInfo?>(null)
     var pairingCode by mutableStateOf<String?>(null)
     var pairingUrl by mutableStateOf<String?>(null)
+    var uploadInboxPath by mutableStateOf<String?>(null)
+    var uploadInboxCustom by mutableStateOf(false)
 
     var ctrlDown = false
     var shiftDown = false
@@ -595,7 +598,34 @@ class AppState(
 
     fun loadCertInfo() = io {
         val cert = lan.certInfo()
-        withContext(Dispatchers.Main) { certInfo = cert; lanHttpsPort = lan.httpsPort }
+        val inbox = UploadInbox.resolve(repo).toString()
+        val custom = UploadInbox.isCustom(repo)
+        withContext(Dispatchers.Main) {
+            certInfo = cert; lanHttpsPort = lan.httpsPort
+            uploadInboxPath = inbox; uploadInboxCustom = custom
+        }
+    }
+
+    fun chooseUploadInbox() = io {
+        val dir = chooseDirectory("选择手机上传导入目录") ?: return@io
+        repo.setSetting(UploadInbox.SETTING_KEY, dir.absolutePath)
+        UploadInbox.ensureIndexed(repo, dir.toPath())
+        val inbox = UploadInbox.resolve(repo).toString()
+        withContext(Dispatchers.Main) {
+            uploadInboxPath = inbox; uploadInboxCustom = true
+            message = "手机上传将保存到 $inbox"
+        }
+        refresh()
+    }
+
+    fun resetUploadInbox() = io {
+        repo.setSetting(UploadInbox.SETTING_KEY, null)
+        val inbox = UploadInbox.resolve(repo).toString()
+        withContext(Dispatchers.Main) {
+            uploadInboxPath = inbox; uploadInboxCustom = false
+            message = "手机上传恢复默认目录 $inbox"
+        }
+        refresh()
     }
 
     fun regenerateCertificate() {

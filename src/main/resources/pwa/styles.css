@@ -229,3 +229,18 @@ input:focus { outline: 2px solid var(--brand); outline-offset: 0; }
   position: absolute; left: 5px; bottom: 5px; background: rgba(0,0,0,.62); color: #f2c94c;
   font-size: 11px; padding: 2px 6px; border-radius: 6px; line-height: 1.4;
 }
+
+/* Upload */
+.upload-card { padding: 14px 16px; }
+.upload-pick { display: block; text-align: center; cursor: pointer; }
+.upload-item { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.upload-item:last-child { border-bottom: none; }
+.upload-name { font-size: 14px; word-break: break-all; }
+.upload-meta { color: var(--muted); font-size: 12px; margin-top: 3px; line-height: 1.5; }
+.upload-bar { height: 6px; background: var(--surface-2); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+.upload-bar > div { height: 100%; background: var(--brand-bright); width: 0; transition: width .2s; }
+.upload-actions { display: flex; gap: 8px; margin-top: 8px; }
+.upload-actions button {
+  padding: 7px 14px; border-radius: 9px; background: var(--surface-2);
+  border: 1px solid var(--border); font-size: 13px;
+}

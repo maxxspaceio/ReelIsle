@@ -4,6 +4,7 @@ import dev.reelisle.data.createRepository
 import dev.reelisle.lan.LanRuntimeInfo
 import dev.reelisle.lan.TlsCertStore
 import dev.reelisle.lan.TranscodeService
+import dev.reelisle.lan.UploadService
 import dev.reelisle.lan.reelisleModule
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -183,6 +184,104 @@ class LanEnhanceTest {
             assertNull(repo.asset(asset.id)!!.colorLabel)
             // delete still default-off
             assertEquals(HttpStatusCode.Forbidden, client.delete("/api/v1/assets/${asset.id}") { auth() }.status)
+        }
+        repo.close()
+    }
+
+    @Test fun chunkedUploadResumeDedupeAndValidation() = runBlocking {
+        val repo = createRepository(tmp.resolve("data5"))
+        val paired = repo.pair(repo.createPairingCode(), "phone", null)!!
+        // Small chunk size so a tiny JPEG spans multiple chunks.
+        val uploads = UploadService(repo.dataDir, chunkSize = 64)
+        val img = BufferedImage(120, 90, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics(); g.color = Color.ORANGE; g.fillRect(0, 0, 120, 90); g.dispose()
+        val jpgFile = tmp.resolve("phone.jpg")
+        ImageIO.write(img, "jpg", jpgFile.toFile())
+        val bytes = Files.readAllBytes(jpgFile)
+        assertTrue(bytes.size > 128, "need multi-chunk fixture, was ${bytes.size}")
+
+        testApplication {
+            application { reelisleModule(repo, TranscodeService(repo), uploads = uploads) }
+            fun HttpRequestBuilder.auth() { header(HttpHeaders.Authorization, "Bearer ${paired.token}") }
+
+            // Upload permission default off.
+            val denied = client.post("/api/v1/uploads") {
+                auth(); contentType(ContentType.Application.Json)
+                setBody("""{"fileName":"phone.jpg","sizeBytes":${bytes.size}}""")
+            }
+            assertEquals(HttpStatusCode.Forbidden, denied.status)
+
+            repo.setDevicePermissions(paired.device.id, canBrowse = true, canDelete = false, canUpload = true)
+
+            // Bad extension + oversize rejected before any bytes move.
+            val badExt = client.post("/api/v1/uploads") {
+                auth(); contentType(ContentType.Application.Json)
+                setBody("""{"fileName":"evil.exe","sizeBytes":10}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, badExt.status)
+            val oversize = client.post("/api/v1/uploads") {
+                auth(); contentType(ContentType.Application.Json)
+                setBody("""{"fileName":"big.mp4","sizeBytes":${UploadService.MAX_UPLOAD_BYTES + 1}}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, oversize.status)
+
+            suspend fun createSession(): Pair<String, Int> {
+                val resp = client.post("/api/v1/uploads") {
+                    auth(); contentType(ContentType.Application.Json)
+                    setBody("""{"fileName":"phone.jpg","sizeBytes":${bytes.size}}""")
+                }
+                assertEquals(HttpStatusCode.Created, resp.status)
+                val body = resp.bodyAsText()
+                val id = Regex(""""uploadId"\s*:\s*"([^"]+)"""").find(body)!!.groupValues[1]
+                val count = Regex(""""chunkCount"\s*:\s*(\d+)""").find(body)!!.groupValues[1].toInt()
+                return id to count
+            }
+            suspend fun putChunk(id: String, index: Int) {
+                val from = index * 64
+                val slice = bytes.copyOfRange(from, minOf(bytes.size, from + 64))
+                val resp = client.put("/api/v1/uploads/$id/chunks/$index") {
+                    auth(); contentType(ContentType.Application.OctetStream); setBody(slice)
+                }
+                assertEquals(HttpStatusCode.OK, resp.status, "chunk $index")
+            }
+
+            val (id, count) = createSession()
+            assertTrue(count >= 3)
+            putChunk(id, 0)
+            // Simulate drop + resume: status shows chunk 0, send the rest.
+            val status = client.get("/api/v1/uploads/$id") { auth() }
+            assertTrue(status.bodyAsText().contains("0"), "received chunks reported")
+            for (i in 1 until count) putChunk(id, i)
+            val done = client.post("/api/v1/uploads/$id/complete") { auth() }
+            assertEquals(HttpStatusCode.OK, done.status)
+            assertTrue(done.bodyAsText().contains("Inbox/phone.jpg"), done.bodyAsText())
+            // Landed in default Inbox (data dir, auto root) and indexed.
+            val inbox = repo.dataDir.resolve("Inbox")
+            assertTrue(Files.isRegularFile(inbox.resolve("phone.jpg")))
+            assertEquals(1, repo.assets().count { it.fileName == "phone.jpg" })
+
+            // Same name again: de-duplicated, never overwritten.
+            val (id2, count2) = createSession()
+            for (i in 0 until count2) putChunk(id2, i)
+            val done2 = client.post("/api/v1/uploads/$id2/complete") { auth() }
+            assertEquals(HttpStatusCode.OK, done2.status)
+            assertTrue(Files.isRegularFile(inbox.resolve("phone (1).jpg")))
+            assertTrue(Files.isRegularFile(inbox.resolve("phone.jpg")))
+
+            // Content sniff: text renamed to .jpg is refused at complete.
+            val fake = "not a jpeg at all, just text padding........".toByteArray()
+            val fakeResp = client.post("/api/v1/uploads") {
+                auth(); contentType(ContentType.Application.Json)
+                setBody("""{"fileName":"fake.jpg","sizeBytes":${fake.size}}""")
+            }
+            val fakeId = Regex(""""uploadId"\s*:\s*"([^"]+)"""")
+                .find(fakeResp.bodyAsText())!!.groupValues[1]
+            client.put("/api/v1/uploads/$fakeId/chunks/0") {
+                auth(); contentType(ContentType.Application.OctetStream); setBody(fake)
+            }
+            val fakeDone = client.post("/api/v1/uploads/$fakeId/complete") { auth() }
+            assertEquals(HttpStatusCode.BadRequest, fakeDone.status)
+            assertFalse(Files.exists(inbox.resolve("fake.jpg")))
         }
         repo.close()
     }

@@ -104,6 +104,8 @@ data class SummaryDto(
     val recent: List<AssetDto> = emptyList(),
     val canBrowse: Boolean = true,
     val canUpload: Boolean = false,
+    val uploadInboxLabel: String? = null,
+    val maxUploadBytes: Long = 0,
     val secure: Boolean = false,
     val httpsUrl: String? = null,
     val httpUrl: String? = null,
@@ -120,6 +122,26 @@ data class ServerInfoDto(
 
 @Serializable
 data class MigrationTicketDto(val ticket: String, val httpsUrl: String?, val expiresAtMs: Long)
+
+@Serializable
+data class UploadCreateRequest(val fileName: String = "", val sizeBytes: Long = 0)
+
+@Serializable
+data class UploadSessionDto(
+    val uploadId: String, val fileName: String, val sizeBytes: Long,
+    val chunkSize: Int, val chunkCount: Int, val receivedChunks: List<Int>,
+    val inboxLabel: String? = null, val maxBytes: Long = 0,
+)
+
+@Serializable
+data class UploadCompleteDto(
+    val fileName: String, val savedTo: String, val sizeBytes: Long,
+    val asset: AssetDto? = null,
+)
+
+private fun UploadSession.toDto(inboxLabel: String?, maxBytes: Long) = UploadSessionDto(
+    uploadId, fileName, sizeBytes, chunkSize, chunkCount, receivedChunks, inboxLabel, maxBytes,
+)
 
 @Serializable
 data class RootDto(
@@ -322,6 +344,7 @@ fun Application.reelisleModule(
     repo: LibraryRepository,
     transcode: TranscodeService,
     runtime: LanRuntimeInfo = LanRuntimeInfo(),
+    uploads: UploadService = UploadService(repo.dataDir),
 ) {
     install(ContentNegotiation) {
         json(
@@ -363,7 +386,7 @@ fun Application.reelisleModule(
         // Browse permission off: only summary/events/self/migration stay reachable
         // so the phone can show why it cannot browse. Checked per request against
         // the DB, so desktop permission changes apply immediately.
-        if (!device.canBrowse && path !in setOf(
+        if (!device.canBrowse && !path.startsWith("/api/v1/uploads") && path !in setOf(
                 "/api/v1/library/summary", "/api/v1/events",
                 "/api/v1/device/self", "/api/v1/migration-ticket",
             )
@@ -485,6 +508,10 @@ fun Application.reelisleModule(
                         canDelete = currentDevice.canDelete, device = currentDevice, recent = recent,
                         canBrowse = currentDevice.canBrowse,
                         canUpload = currentDevice.canUpload,
+                        uploadInboxLabel = runCatching {
+                            UploadInbox.label(repo, UploadInbox.resolve(repo))
+                        }.getOrNull(),
+                        maxUploadBytes = uploads.maxBytes,
                         secure = call.isSecureRequest(),
                         httpsUrl = runtime.httpsBaseUrl(),
                         httpUrl = runtime.httpBaseUrl(),
@@ -704,6 +731,113 @@ fun Application.reelisleModule(
                 return@delete
             }
             call.respond(ApiResponse(data = DeleteAssetDto(deleted = true, id = asset.id, operation = operation)))
+        }
+
+        // ---- Phone upload (chunked, resumable; permission default off) ------
+        post("/api/v1/uploads") {
+            if (!device.canUpload) {
+                call.respondError(HttpStatusCode.Forbidden, "upload_not_allowed", "该设备未开启上传权限，请在电脑「局域网」页开启")
+                return@post
+            }
+            val request = runCatching { call.receive<UploadCreateRequest>() }.getOrNull()
+            if (request == null) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
+                return@post
+            }
+            val session = runCatching {
+                io { uploads.create(device.id, request.fileName, request.sizeBytes) }
+            }.getOrElse { e ->
+                call.respondError(
+                    HttpStatusCode.BadRequest, "upload_rejected",
+                    (e as? UploadException)?.message ?: "无法创建上传",
+                )
+                return@post
+            }
+            val label = runCatching { io { UploadInbox.label(repo, UploadInbox.resolve(repo)) } }
+                .getOrNull()
+            call.respond(
+                HttpStatusCode.Created,
+                ApiResponse(data = session.toDto(label, uploads.maxBytes)),
+            )
+        }
+
+        get("/api/v1/uploads/{id}") {
+            val session = io { uploads.session(call.parameters["id"].orEmpty(), device.id) }
+            if (session == null) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "上传会话不存在或已过期")
+                return@get
+            }
+            call.respond(ApiResponse(data = session.toDto(null, uploads.maxBytes)))
+        }
+
+        put("/api/v1/uploads/{id}/chunks/{index}") {
+            if (!device.canUpload) {
+                call.respondError(HttpStatusCode.Forbidden, "upload_not_allowed", "该设备未开启上传权限")
+                return@put
+            }
+            val index = call.parameters["index"]?.toIntOrNull()
+            if (index == null) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "分片序号无效")
+                return@put
+            }
+            val bytes = runCatching { call.receive<ByteArray>() }.getOrNull()
+            if (bytes == null || bytes.size > uploads.chunkSize) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "分片数据无效")
+                return@put
+            }
+            val session = runCatching {
+                io { uploads.putChunk(call.parameters["id"].orEmpty(), device.id, index, bytes) }
+            }.getOrElse { e ->
+                call.respondError(
+                    HttpStatusCode.BadRequest, "upload_rejected",
+                    (e as? UploadException)?.message ?: "分片保存失败",
+                )
+                return@put
+            }
+            call.respond(ApiResponse(data = session.toDto(null, uploads.maxBytes)))
+        }
+
+        post("/api/v1/uploads/{id}/complete") {
+            if (!device.canUpload) {
+                call.respondError(HttpStatusCode.Forbidden, "upload_not_allowed", "该设备未开启上传权限")
+                return@post
+            }
+            val uploadId = call.parameters["id"].orEmpty()
+            val outcome = runCatching {
+                io {
+                    val inbox = UploadInbox.resolve(repo)
+                    val result = uploads.complete(uploadId, device.id, inbox)
+                    val root = UploadInbox.ensureIndexed(repo, inbox)
+                    val rel = java.nio.file.Path.of(root.absPath).toAbsolutePath().normalize()
+                        .relativize(result.savedPath.toAbsolutePath().normalize())
+                        .toString().replace('\\', '/')
+                    val asset = repo.assets(AssetFilter(rootId = root.id, limit = 30_000))
+                        .firstOrNull { it.relPath == rel }
+                    Triple(result, UploadInbox.label(repo, inbox), asset)
+                }
+            }.getOrElse { e ->
+                call.respondError(
+                    HttpStatusCode.BadRequest, "upload_rejected",
+                    (e as? UploadException)?.message ?: "上传完成处理失败",
+                )
+                return@post
+            }
+            val (result, label, asset) = outcome
+            call.respond(
+                ApiResponse(
+                    data = UploadCompleteDto(
+                        fileName = result.fileName,
+                        savedTo = "$label/${result.fileName}",
+                        sizeBytes = result.sizeBytes,
+                        asset = asset?.toDto(),
+                    ),
+                ),
+            )
+        }
+
+        delete("/api/v1/uploads/{id}") {
+            io { uploads.abort(call.parameters["id"].orEmpty(), device.id) }
+            call.respond(ApiResponse(data = RevokeSelfDto(revoked = true, deviceId = device.id)))
         }
 
         // ---- Transcode ------------------------------------------------------
