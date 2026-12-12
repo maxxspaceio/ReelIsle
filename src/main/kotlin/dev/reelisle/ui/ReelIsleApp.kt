@@ -35,6 +35,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -129,7 +132,7 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
     LaunchedEffect(Unit) { state.refresh(); focusRequester.requestFocus() }
     LaunchedEffect(version) { if (version > 0) state.refresh() }
     // Re-query when the active tab's filter changes (debounced for typing).
-    LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page, tab.masonry) {
+    LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page, tab.masonry, tab.aiCategory, tab.personId) {
         state.saveSession()
         delay(180)
         state.refresh()
@@ -159,6 +162,8 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
                             Page.Duplicates -> DuplicatesPage(state, Modifier.weight(1f))
                             Page.Operations -> OperationsPage(state, Modifier.weight(1f))
                             Page.Settings -> SettingsPage(state, Modifier.weight(1f))
+                            Page.AiReview -> AiReviewPage(state, Modifier.weight(1f))
+                            Page.People -> PeoplePage(state, Modifier.weight(1f))
                         }
                     }
                     if (tab.page == Page.Library) {
@@ -326,6 +331,42 @@ private fun Sidebar(state: AppState) {
                 }
                 NavRow(Icons.Filled.Devices, "局域网", null, tab.page == Page.Lan) {
                     state.openPage(Page.Lan, "局域网")
+                }
+            }
+            item {
+                SectionLabel("本地 AI")
+                val anyModel = state.modelInstalled.values.any { it }
+                if (!state.aiEnabled || !anyModel) {
+                    NavRow(Icons.Filled.AutoAwesome, "AI 未启用 · 去下载模型", null, false) {
+                        state.openPage(Page.Settings, "设置")
+                    }
+                } else {
+                    val pendingTotal = state.pendingByCategory.values.sum()
+                    NavRow(Icons.Filled.AutoAwesome, "AI 分类建议", if (pendingTotal > 0) pendingTotal else null,
+                        tab.page == Page.AiReview) {
+                        state.openPage(Page.AiReview, "AI 分类建议")
+                        state.refreshAiState()
+                    }
+                    NavRow(Icons.Filled.People, "人物", if (state.persons.isNotEmpty()) state.persons.size else null,
+                        tab.page == Page.People) {
+                        state.openPage(Page.People, "人物")
+                        state.refreshAiState()
+                    }
+                    dev.reelisle.ai.AiCategories.labels.forEach { category ->
+                        val count = state.pendingByCategory[category] ?: 0
+                        NavRow(Icons.Filled.Label, "AI · $category", if (count > 0) count else null,
+                            tab.page == Page.Library && tab.aiCategory == category) {
+                            state.openLibrary("AI 类目 · $category", aiCategory = category)
+                        }
+                    }
+                    if (state.aiQueue.pending > 0) {
+                        Text(
+                            "AI 索引中：待处理 ${state.aiQueue.pending}" +
+                                if (state.aiPaused) "（已暂停）" else "",
+                            color = Faint, fontSize = 11.sp,
+                            modifier = Modifier.padding(start = 18.dp, top = 4.dp, bottom = 2.dp),
+                        )
+                    }
                 }
             }
             if (state.smartFolders.isNotEmpty()) {
@@ -517,12 +558,15 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(tab.title, style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("${state.assets.size} 个素材", color = Muted, fontSize = 12.sp)
+                Text(
+                    "${state.assets.size} 个素材" + (state.aiSearchNote?.let { " · $it" } ?: ""),
+                    color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
             OutlinedTextField(
                 value = tab.query,
                 onValueChange = { tab.query = it },
-                placeholder = { Text("搜索文件名、标签、路径", fontSize = 13.sp) },
+                placeholder = { Text(if (state.aiEnabled) "搜索文件名、标签、OCR 文字或语义（如：一碗拉面）" else "搜索文件名、标签、路径", fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(17.dp)) },
                 singleLine = true,
                 shape = RoundedCornerShape(50),
@@ -948,9 +992,17 @@ private fun StatusBar(state: AppState) {
                 Spacer(Modifier.width(14.dp))
                 Text("已选 ${state.tab.selection.size}", color = BrandBright, fontSize = 12.sp)
             }
+            if (state.aiEnabled && (state.aiQueue.pending > 0 || state.aiPaused)) {
+                Spacer(Modifier.width(14.dp))
+                Text(
+                    "AI 索引 待处理 ${state.aiQueue.pending}" + if (state.aiPaused) "（已暂停）" else "",
+                    color = BrandBright, fontSize = 12.sp,
+                    modifier = Modifier.clickable { state.openPage(Page.Settings, "设置") },
+                )
+            }
             Spacer(Modifier.width(14.dp))
             Text(
-                state.progressLabel ?: state.message ?: "就绪",
+                state.progressLabel ?: state.aiCurrentLabel ?: state.message ?: "就绪",
                 color = if (state.progressLabel != null) BrandBright else Muted,
                 fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),

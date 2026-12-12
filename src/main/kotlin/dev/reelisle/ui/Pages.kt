@@ -1,6 +1,8 @@
 package dev.reelisle.ui
 
 import androidx.compose.foundation.Image
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -53,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import dev.reelisle.ai.ModelCatalog
 import dev.reelisle.model.Asset
 import dev.reelisle.model.DupGroup
 import kotlinx.coroutines.Dispatchers
@@ -721,6 +725,7 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                     )
                 }
             }
+            item { AiSettingsCard(state) }
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Text("快捷键", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
@@ -751,5 +756,530 @@ private fun StatRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Text(label, color = Faint, fontSize = 13.sp, modifier = Modifier.width(150.dp))
         Text(value, fontSize = 13.sp, modifier = Modifier.weight(1f))
+    }
+}
+
+// ---------------------------------------------------------------- AI settings
+
+@Composable
+private fun AiSettingsCard(state: AppState) {
+    Card(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("本地 AI（分类 / 人脸 / OCR / 语义搜索）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(
+                    "全部在本机推理，不上传任何图片。模型不随安装包分发，下载到数据目录后才启用；" +
+                        "未下载模型时 AI 明确未启用，不会用启发式冒充。分类只作建议，确认前不写正式标签、不移动不删除原文件。",
+                    color = Muted, fontSize = 12.sp,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = state.aiEnabled, onCheckedChange = { state.updateAiEnabled(it) })
+        }
+        if (!state.aiEnabled) {
+            Spacer(Modifier.height(8.dp))
+            Text("AI 未启用。开启并下载下方模型后，后台会自动索引新增/变更素材（可暂停）。",
+                color = Color(0xFFF2C94C), fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+        ModelCatalog.packs.forEach { pack ->
+            val installed = state.modelInstalled[pack.id] == true
+            val downloaded = state.modelDownloadedBytes[pack.id] ?: 0L
+            val downloading = state.downloadingPackId == pack.id
+            Surface(shape = RoundedCornerShape(10.dp), color = Panel2,
+                modifier = Modifier.fillMaxWidth().border(1.dp, Line, RoundedCornerShape(10.dp))) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(pack.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(pack.purpose, color = Muted, fontSize = 12.sp)
+                        }
+                        Text(
+                            when {
+                                installed -> "已下载"
+                                downloading -> "下载中"
+                                downloaded > 0 -> "已下载 ${fmtBytes(downloaded)}（可续传）"
+                                else -> "未下载"
+                            },
+                            color = if (installed) BrandBright else Faint, fontSize = 12.sp,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text("模型：${pack.modelName}", color = Faint, fontSize = 11.sp)
+                    Text("许可：${pack.license} · 大小：${fmtBytes(pack.totalBytes)} · 来源：${pack.sourcePage}",
+                        color = Faint, fontSize = 11.sp)
+                    pack.files.forEach { f ->
+                        Text("${f.fileName} · ${fmtBytes(f.sizeBytes)} · SHA-256 ${f.sha256.take(16)}…",
+                            color = Faint, fontSize = 11.sp)
+                    }
+                    if (downloading) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(state.downloadLabel ?: "下载中…", color = Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { state.downloadFraction ?: 0f },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text("镜像优先、多源轮换、断点续传；校验 SHA-256 后才启用。",
+                            color = Faint, fontSize = 11.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (!installed) {
+                            Button(
+                                onClick = { state.downloadModel(pack) },
+                                enabled = state.downloadingPackId == null,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Icon(Icons.Filled.Download, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (downloaded > 0) "继续下载（续传）" else "下载模型")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { state.deleteModel(pack) },
+                                shape = RoundedCornerShape(10.dp),
+                            ) { Text("删除模型") }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("后台索引队列", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "待处理 ${state.aiQueue.queued} · 进行中 ${state.aiQueue.running} · 已完成 ${state.aiQueue.done}" +
+                " · 失败 ${state.aiQueue.failed}" +
+                (state.aiCurrentLabel?.let { " · $it" } ?: "") +
+                if (state.aiPaused) " · 已暂停" else "",
+            color = Muted, fontSize = 12.sp,
+        )
+        Text(
+            "已索引：分类建议 ${state.aiCounts["suggestions"] ?: 0} 条 · 语义向量 ${state.aiCounts["embeddings"] ?: 0} 个" +
+                " · 人脸 ${state.aiCounts["faces"] ?: 0} 张 / 人物 ${state.aiCounts["persons"] ?: 0} 组" +
+                " · OCR ${state.aiCounts["ocr"] ?: 0} 个。只处理新增/变更素材，断点可续跑。",
+            color = Faint, fontSize = 11.sp,
+        )
+        if (state.aiQueue.pending > 0) {
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = {
+                    if (state.aiQueue.total > 0) state.aiQueue.done.toFloat() / state.aiQueue.total else 0f
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = { state.enqueueAiNow() }, shape = RoundedCornerShape(10.dp)) {
+                Text("立即索引新增/变更")
+            }
+            OutlinedButton(
+                onClick = { state.updateAiPaused(!state.aiPaused) },
+                shape = RoundedCornerShape(10.dp),
+            ) { Text(if (state.aiPaused) "继续索引" else "暂停索引") }
+            if (state.aiQueue.failed > 0) {
+                OutlinedButton(onClick = { state.retryFailedAi() }, shape = RoundedCornerShape(10.dp)) {
+                    Text("重试失败任务（${state.aiQueue.failed}）")
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        OutlinedButton(onClick = { state.wipeAi() }, shape = RoundedCornerShape(10.dp)) {
+            Text("一键关闭并删除 AI 索引与模型", color = MaterialTheme.colorScheme.error)
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("模型存放在 ${state.modelManager.modelsDir}，可随时删除；删除模型不影响原文件、标签与已确认的分类。",
+            color = Faint, fontSize = 11.sp)
+    }
+}
+
+// ---------------------------------------------------------------- AI review
+
+@Composable
+fun AiReviewPage(state: AppState, modifier: Modifier) {
+    LaunchedEffect(Unit) { state.refreshAiState() }
+    Column(modifier) {
+        PageHeader(
+            "AI 分类建议",
+            "本地中文 CLIP 的零样本建议，只作参考：接受后才写入正式标签；拒绝后重扫不再建议同一项。不移动、不删除原文件。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { state.batchRejectSuggestions() },
+                    enabled = state.pendingSuggestions.isNotEmpty(),
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("批量拒绝") }
+                Button(
+                    onClick = { state.batchAcceptSuggestions() },
+                    enabled = state.pendingSuggestions.isNotEmpty(),
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("批量接受（写标签）") }
+            }
+        }
+        if (!state.aiEnabled || state.modelInstalled["clip"] != true) {
+            AiNotEnabledHint(state)
+            return@Column
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 22.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Pill("全部待确认 ${state.pendingByCategory.values.sum()}", state.reviewCategory == null) {
+                state.reviewCategory = null
+                state.refreshAiState()
+            }
+            state.pendingByCategory.entries.sortedByDescending { it.value }.forEach { (cat, count) ->
+                Pill("$cat $count", state.reviewCategory == cat) {
+                    state.reviewCategory = cat
+                    state.refreshAiState()
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        if (state.pendingSuggestions.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("没有待确认的建议", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        if (state.aiQueue.pending > 0) "AI 索引进行中（待处理 ${state.aiQueue.pending}），完成后建议会出现在这里。"
+                        else "新增素材后后台会自动分类；也可以在设置里点「立即索引」。",
+                        color = Muted, fontSize = 13.sp,
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(state.pendingSuggestions, key = { "${it.assetId}-${it.category}" }) { suggestion ->
+                    val asset = state.pendingSuggestionAssets[suggestion.assetId]
+                    Surface(
+                        shape = RoundedCornerShape(12.dp), color = Panel,
+                        modifier = Modifier.fillMaxWidth().border(1.dp, Line, RoundedCornerShape(12.dp)),
+                    ) {
+                        Row(
+                            Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (asset != null) {
+                                var thumb by remember(asset.id, asset.mtimeMs) { mutableStateOf<File?>(null) }
+                                LaunchedEffect(asset.id, asset.mtimeMs) {
+                                    thumb = withContext(Dispatchers.IO) {
+                                        try { state.repo.thumbnailPath(asset, 256)?.toFile() }
+                                        catch (e: Exception) { null }
+                                    }
+                                }
+                                Box(
+                                    Modifier.size(64.dp).clip(RoundedCornerShape(9.dp)).background(Panel3),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    val file = thumb ?: if (asset.mediaType != "video") File(asset.absolutePath) else null
+                                    if (file != null) {
+                                        AsyncImage(file, asset.fileName, Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop)
+                                    }
+                                }
+                                Spacer(Modifier.width(12.dp))
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(asset?.fileName ?: "素材 #${suggestion.assetId}",
+                                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    "建议类目「${suggestion.category}」· 置信度 ${(suggestion.confidence * 100).toInt()}%" +
+                                        " · 相似度 ${"%.3f".format(suggestion.similarity)} · 来源 ${suggestion.model}（本地）",
+                                    color = Muted, fontSize = 12.sp,
+                                )
+                                if (asset != null && asset.tags.isNotEmpty()) {
+                                    Text("现有标签：${asset.tags.joinToString("、")}",
+                                        color = Faint, fontSize = 11.sp)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { state.rejectSuggestion(suggestion) },
+                                shape = RoundedCornerShape(9.dp),
+                            ) { Text("拒绝") }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { state.acceptSuggestion(suggestion) },
+                                shape = RoundedCornerShape(9.dp),
+                            ) {
+                                Icon(Icons.Filled.Check, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("接受并打标签")
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(16.dp)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiNotEnabledHint(state: AppState) {
+    Box(Modifier.fillMaxWidth().padding(22.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("本地 AI 未启用", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "未下载模型前不会做任何 AI 处理，也不会用启发式冒充。请到设置下载模型后开启。",
+                color = Muted, fontSize = 13.sp,
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = { state.openPage(Page.Settings, "设置") },
+                shape = RoundedCornerShape(10.dp),
+            ) { Text("去设置下载模型") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- people
+
+@Composable
+fun PeoplePage(state: AppState, modifier: Modifier) {
+    LaunchedEffect(Unit) { state.refreshAiState() }
+    var renameTarget by remember { mutableStateOf<dev.reelisle.ai.Person?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var mergeFrom by remember { mutableStateOf<dev.reelisle.ai.Person?>(null) }
+    val splitChecked = remember { androidx.compose.runtime.mutableStateListOf<Long>() }
+
+    Column(modifier) {
+        PageHeader(
+            "人物",
+            "本地人脸检测 + 特征聚类（YuNet + SFace），不上传。误判可移出（重新检测不会加回），分组可命名、合并、拆分。",
+        )
+        if (!state.aiEnabled || state.modelInstalled["face"] != true) {
+            AiNotEnabledHint(state)
+            return@Column
+        }
+        if (state.persons.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("还没有人物分组", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        if (state.aiQueue.pending > 0) "人脸索引进行中（待处理 ${state.aiQueue.pending}）…"
+                        else "索引完成后，照片里的人会自动聚成组。",
+                        color = Muted, fontSize = 13.sp,
+                    )
+                }
+            }
+            return@Column
+        }
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item {
+                // Person cards in rows of 4.
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    state.persons.chunked(4).forEach { rowPeople ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            rowPeople.forEach { person ->
+                                PersonCard(state, person, Modifier.weight(1f),
+                                    onRename = { renameTarget = person; renameText = person.name ?: "" },
+                                    onMerge = { mergeFrom = person },
+                                )
+                            }
+                            repeat(4 - rowPeople.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                }
+            }
+            val selected = state.persons.firstOrNull { it.id == state.selectedPersonId }
+            if (selected != null) {
+                item {
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(selected.name ?: "未命名人物", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text("${selected.assetCount} 个素材 · ${selected.faceCount} 张人脸 · 来源 YuNet + SFace（本地）",
+                                    color = Muted, fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    state.openLibrary(
+                                        "人物 · ${selected.name ?: "未命名"}",
+                                        personId = selected.id,
+                                    )
+                                },
+                                shape = RoundedCornerShape(9.dp),
+                            ) { Text("在素材库查看全部") }
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = { state.splitPersonFaces(splitChecked.toList()); splitChecked.clear() },
+                                enabled = splitChecked.isNotEmpty(),
+                                shape = RoundedCornerShape(9.dp),
+                            ) { Text("勾选拆为新人物（${splitChecked.size}）") }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text("勾选误判/不同的人脸可拆分；「移出」后重新检测不会把该素材加回此人。",
+                            color = Faint, fontSize = 11.sp)
+                        Spacer(Modifier.height(8.dp))
+                        state.personFaces.forEach { face ->
+                            val asset = state.personAssets[face.assetId]
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = face.id in splitChecked,
+                                    onCheckedChange = { checked ->
+                                        if (checked) splitChecked.add(face.id) else splitChecked.remove(face.id)
+                                    },
+                                )
+                                if (asset != null) {
+                                    var thumb by remember(asset.id, asset.mtimeMs) { mutableStateOf<File?>(null) }
+                                    LaunchedEffect(asset.id, asset.mtimeMs) {
+                                        thumb = withContext(Dispatchers.IO) {
+                                            try { state.repo.thumbnailPath(asset, 256)?.toFile() }
+                                            catch (e: Exception) { null }
+                                        }
+                                    }
+                                    Box(
+                                        Modifier.size(52.dp).clip(RoundedCornerShape(8.dp)).background(Panel3),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        val file = thumb ?: if (asset.mediaType != "video") File(asset.absolutePath) else null
+                                        if (file != null) {
+                                            AsyncImage(file, asset.fileName, Modifier.fillMaxSize(),
+                                                contentScale = ContentScale.Crop)
+                                        }
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(asset?.fileName ?: "素材 #${face.assetId}", fontSize = 13.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("检测置信度 ${(face.score * 100).toInt()}%", color = Faint, fontSize = 11.sp)
+                                }
+                                TextButton(onClick = { state.removeAssetFromPerson(face.assetId, selected) }) {
+                                    Text("移出此人", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            item { Spacer(Modifier.height(16.dp)) }
+        }
+    }
+
+    renameTarget?.let { person ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("命名人物") },
+            text = {
+                androidx.compose.material3.OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("名字") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    state.renamePerson(person, renameText)
+                    renameTarget = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            },
+        )
+    }
+    mergeFrom?.let { from ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { mergeFrom = null },
+            title = { Text("合并「${from.name ?: "未命名人物"}」到…") },
+            text = {
+                Column {
+                    state.persons.filter { it.id != from.id }.forEach { target ->
+                        TextButton(onClick = {
+                            state.mergePerson(target, from)
+                            mergeFrom = null
+                        }) {
+                            Text("${target.name ?: "未命名人物"}（${target.assetCount} 个素材）")
+                        }
+                    }
+                    if (state.persons.size <= 1) {
+                        Text("没有其他人物可合并。", color = Muted, fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { mergeFrom = null }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PersonCard(
+    state: AppState,
+    person: dev.reelisle.ai.Person,
+    modifier: Modifier,
+    onRename: () -> Unit,
+    onMerge: () -> Unit,
+) {
+    val selected = state.selectedPersonId == person.id
+    Surface(
+        shape = RoundedCornerShape(14.dp), color = Panel,
+        modifier = modifier.border(
+            if (selected) 2.dp else 1.dp,
+            if (selected) BrandBright else Line,
+            RoundedCornerShape(14.dp),
+        ),
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            val coverId = person.coverAssetId
+            var cover by remember(coverId) { mutableStateOf<File?>(null) }
+            LaunchedEffect(coverId) {
+                cover = withContext(Dispatchers.IO) {
+                    try {
+                        val asset = coverId?.let { state.repo.asset(it) }
+                        asset?.let { (state.repo.thumbnailPath(it, 512) ?: state.repo.previewPath(it))?.toFile() }
+                    } catch (e: Exception) { null }
+                }
+            }
+            Box(
+                Modifier.fillMaxWidth().height(120.dp).clip(RoundedCornerShape(10.dp)).background(Panel3)
+                    .clickable {
+                        state.selectedPersonId = if (selected) null else person.id
+                        state.refreshAiState()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (cover != null) {
+                    AsyncImage(cover, person.name ?: "人物", Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop)
+                } else {
+                    Text("👤", fontSize = 34.sp)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(person.name ?: "未命名人物", fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${person.assetCount} 个素材 · ${person.faceCount} 张脸", color = Muted, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton(onClick = onRename) { Text("命名", fontSize = 12.sp) }
+                TextButton(onClick = onMerge) { Text("合并", fontSize = 12.sp) }
+                TextButton(onClick = { state.deletePersonGroup(person) }) {
+                    Text("删除组", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
     }
 }

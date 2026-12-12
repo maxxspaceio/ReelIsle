@@ -42,6 +42,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -201,6 +202,67 @@ fun DetailPanel(state: AppState, asset: Asset) {
             Spacer(Modifier.width(8.dp))
             Button(onClick = { state.addTag(listOf(asset.id), newTag); newTag = "" }, shape = RoundedCornerShape(9.dp)) {
                 Text("添加")
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+
+        // ---- Local AI (suggestions / people / OCR), source + confidence ----
+        LaunchedEffect(asset.id, state.aiQueue.done) { state.loadDetailAi(asset.id) }
+        Text("本地 AI", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        if (!state.aiEnabled || state.modelInstalled.values.none { it }) {
+            Text("AI 未启用（设置中下载模型后开启；未启用时不做任何推测）", color = Faint, fontSize = 12.sp)
+        } else if (state.detailAiAssetId != asset.id) {
+            Text("加载中…", color = Faint, fontSize = 12.sp)
+        } else {
+            val suggestions = state.detailSuggestions
+            if (suggestions.isEmpty()) {
+                Text("暂无分类建议（可能尚未索引）", color = Faint, fontSize = 12.sp)
+            }
+            suggestions.forEach { suggestion ->
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 3.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "「${suggestion.category}」置信度 ${(suggestion.confidence * 100).toInt()}%" +
+                                when (suggestion.status) {
+                                    "accepted" -> " · 已接受"
+                                    "rejected" -> " · 已拒绝"
+                                    else -> " · 待确认"
+                                },
+                            fontSize = 12.sp,
+                        )
+                        Text("来源 ${suggestion.model} · 相似度 ${"%.3f".format(suggestion.similarity)}",
+                            color = Faint, fontSize = 11.sp)
+                    }
+                    if (suggestion.status == "pending") {
+                        TextButton(onClick = { state.rejectSuggestion(suggestion) }) {
+                            Text("拒绝", fontSize = 12.sp)
+                        }
+                        TextButton(onClick = { state.acceptSuggestion(suggestion) }) {
+                            Text("接受", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+            if (state.detailPersons.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "人物：" + state.detailPersons.joinToString("、") { it.name ?: "未命名人物" } +
+                        "（YuNet + SFace 本地聚类）",
+                    fontSize = 12.sp,
+                )
+                TextButton(onClick = { state.openPage(Page.People, "人物"); state.refreshAiState() }) {
+                    Text("在人物页管理", fontSize = 12.sp)
+                }
+            }
+            val ocr = state.detailOcr
+            if (ocr != null && ocr.text.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text("OCR 文字（PP-OCRv4 本地 · 置信度 ${(ocr.confidence * 100).toInt()}% · 长卡号/证件号已遮蔽）",
+                    color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(ocr.text, fontSize = 12.sp)
             }
         }
         Spacer(Modifier.height(18.dp))

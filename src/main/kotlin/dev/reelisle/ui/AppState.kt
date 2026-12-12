@@ -5,6 +5,14 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
+import dev.reelisle.ai.AiService
+import dev.reelisle.ai.ModelCatalog
+import dev.reelisle.ai.ModelManager
+import dev.reelisle.ai.ModelPack
+import dev.reelisle.ai.OcrRecord
+import dev.reelisle.ai.Person
+import dev.reelisle.ai.QueueStats
+import dev.reelisle.ai.Suggestion
 import dev.reelisle.data.LibraryRepository
 import dev.reelisle.lan.CertInfo
 import dev.reelisle.lan.LanController
@@ -26,7 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class Page { Library, Lan, Duplicates, Operations, Settings }
+enum class Page { Library, Lan, Duplicates, Operations, Settings, AiReview, People }
 
 class TabState(val id: Long, title: String) {
     var title by mutableStateOf(title)
@@ -36,6 +44,8 @@ class TabState(val id: Long, title: String) {
     var tag by mutableStateOf<String?>(null)
     var rootId by mutableStateOf<Long?>(null)
     var smartId by mutableStateOf<Long?>(null)
+    var aiCategory by mutableStateOf<String?>(null)
+    var personId by mutableStateOf<Long?>(null)
     var masonry by mutableStateOf(true)
     var pinned by mutableStateOf(false)
     var selection by mutableStateOf<Set<Long>>(emptySet())
@@ -95,6 +105,33 @@ class AppState(
     var uploadInboxPath by mutableStateOf<String?>(null)
     var uploadInboxCustom by mutableStateOf(false)
 
+    // ---- Local AI (models downloaded on demand, inference on-device) ----
+    val modelManager = ModelManager(repo.dataDir)
+    var aiEnabled by mutableStateOf(false)
+    var modelInstalled by mutableStateOf<Map<String, Boolean>>(emptyMap())
+    var modelDownloadedBytes by mutableStateOf<Map<String, Long>>(emptyMap())
+    val ai = AiService(repo, modelManager)
+    var aiQueue by mutableStateOf(QueueStats())
+    var aiPaused by mutableStateOf(ai.paused)
+    var aiCurrentLabel by mutableStateOf<String?>(null)
+    var aiCounts by mutableStateOf<Map<String, Int>>(emptyMap())
+    var pendingByCategory by mutableStateOf<Map<String, Int>>(emptyMap())
+    var persons by mutableStateOf<List<Person>>(emptyList())
+    var pendingSuggestions by mutableStateOf<List<Suggestion>>(emptyList())
+    var pendingSuggestionAssets by mutableStateOf<Map<Long, Asset>>(emptyMap())
+    var reviewCategory by mutableStateOf<String?>(null)
+    var selectedPersonId by mutableStateOf<Long?>(null)
+    var personFaces by mutableStateOf<List<dev.reelisle.ai.FaceRecord>>(emptyList())
+    var personAssets by mutableStateOf<Map<Long, Asset>>(emptyMap())
+    var detailAiAssetId by mutableStateOf<Long?>(null)
+    var detailSuggestions by mutableStateOf<List<Suggestion>>(emptyList())
+    var detailPersons by mutableStateOf<List<Person>>(emptyList())
+    var detailOcr by mutableStateOf<OcrRecord?>(null)
+    var aiSearchNote by mutableStateOf<String?>(null)
+    var downloadingPackId by mutableStateOf<String?>(null)
+    var downloadLabel by mutableStateOf<String?>(null)
+    var downloadFraction by mutableStateOf<Float?>(null)
+
     var ctrlDown = false
     var shiftDown = false
 
@@ -107,7 +144,45 @@ class AppState(
 
     init {
         UiPrefs.load(repo.dataDir)
+        aiEnabled = UiPrefs.get("aiEnabled") == "true"
         restoreSession()
+        ai.onStateChanged = {
+            scope.launch(Dispatchers.Main) { refreshAiState() }
+        }
+        if (aiEnabled) {
+            io {
+                ai.setEnabled(true)
+                refreshAiState()
+            }
+        }
+    }
+
+    /** Reload AI-derived UI state (queue, counts, persons, suggestions). */
+    fun refreshAiState() {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val queue = ai.queueStats()
+                val counts = ai.store.counts()
+                val pending = ai.store.pendingCountByCategory()
+                val people = ai.store.persons()
+                val suggestions = ai.store.pendingSuggestions(reviewCategory)
+                val suggAssets = suggestions.map { it.assetId }.distinct()
+                    .mapNotNull { id -> repo.asset(id)?.let { id to it } }.toMap()
+                val selPerson = selectedPersonId
+                val faces = if (selPerson != null) ai.store.facesForPerson(selPerson) else emptyList()
+                val pAssets = faces.map { it.assetId }.distinct()
+                    .mapNotNull { id -> repo.asset(id)?.let { id to it } }.toMap()
+                withContext(Dispatchers.Main) {
+                    aiQueue = queue; aiCounts = counts; pendingByCategory = pending
+                    persons = people; pendingSuggestions = suggestions
+                    pendingSuggestionAssets = suggAssets
+                    personFaces = faces; personAssets = pAssets
+                    aiPaused = ai.paused; aiCurrentLabel = ai.currentLabel
+                }
+            } catch (e: Exception) {
+                // AI state is auxiliary; library UI must keep working.
+            }
+        }
     }
 
     private fun encodeTab(t: TabState): String {
@@ -116,6 +191,7 @@ class AppState(
             enc(t.title), t.page.name, enc(t.query), t.chip, enc(t.tag),
             t.rootId?.toString() ?: "", t.smartId?.toString() ?: "",
             t.masonry.toString(), t.pinned.toString(),
+            enc(t.aiCategory), t.personId?.toString() ?: "",
         ).joinToString("|")
     }
 
@@ -132,6 +208,10 @@ class AppState(
         t.smartId = parts[6].toLongOrNull()
         t.masonry = parts[7].toBooleanStrictOrNull() ?: true
         t.pinned = parts[8].toBooleanStrictOrNull() ?: false
+        if (parts.size > 10) {
+            t.aiCategory = dec(parts[9])
+            t.personId = parts[10].toLongOrNull()
+        }
         return t
     }
 
@@ -308,7 +388,10 @@ class AppState(
         refresh()
     }
 
-    fun openLibrary(title: String, chip: String = "all", tag: String? = null, rootId: Long? = null, smartId: Long? = null) {
+    fun openLibrary(
+        title: String, chip: String = "all", tag: String? = null, rootId: Long? = null,
+        smartId: Long? = null, aiCategory: String? = null, personId: Long? = null,
+    ) {
         val t = tab
         t.page = Page.Library
         t.title = title
@@ -316,6 +399,8 @@ class AppState(
         t.tag = tag
         t.rootId = rootId
         t.smartId = smartId
+        t.aiCategory = aiCategory
+        t.personId = personId
         t.selection = emptySet()
         t.focusedId = null
         saveSession()
@@ -343,10 +428,16 @@ class AppState(
                 val newDevices = repo.devices()
                 val newOps = repo.operations(100)
                 val count = repo.assetCount()
+                val installed = ModelCatalog.packs.associate { it.id to modelManager.isInstalled(it) }
+                val downloaded = ModelCatalog.packs.associate { it.id to modelManager.downloadedBytes(it) }
                 val list = loadAssets(t)
+                if (aiEnabled) {
+                    try { ai.enqueueMissing() } catch (e: Exception) { /* auxiliary */ }
+                }
                 withContext(Dispatchers.Main) {
                     roots = newRoots; tags = newTags; smartFolders = newSmart
                     devices = newDevices; operations = newOps; totalCount = count
+                    modelInstalled = installed; modelDownloadedBytes = downloaded
                     if (tab.id == t.id) assets = list
                     lanRunning = lan.running; lanPort = lan.port; lanHttpsPort = lan.httpsPort
                 }
@@ -356,7 +447,25 @@ class AppState(
         }
     }
 
+    private var lastSemanticQuery: String? = null
+    private var lastSemanticResult: List<Pair<Long, Double>> = emptyList()
+
     private fun loadAssets(t: TabState): List<Asset> {
+        val aiCategory = t.aiCategory
+        if (aiCategory != null) {
+            val ids = ai.store.assetIdsForCategory(aiCategory)
+            var list = ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
+            if (t.query.isNotBlank()) {
+                val q = t.query.lowercase()
+                list = list.filter { it.fileName.lowercase().contains(q) }
+            }
+            return list
+        }
+        val personId = t.personId
+        if (personId != null) {
+            val ids = ai.store.assetIdsForPerson(personId)
+            return ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
+        }
         val smart = t.smartId
         if (smart != null) {
             var list = repo.smartFolderAssets(smart)
@@ -372,7 +481,7 @@ class AppState(
                 else -> list
             }
         }
-        return repo.assets(
+        val base = repo.assets(
             AssetFilter(
                 query = t.query,
                 mediaType = when (t.chip) { "image" -> "image"; "video" -> "video"; else -> null },
@@ -382,6 +491,42 @@ class AppState(
                 rootId = t.rootId,
             )
         )
+        // AI-augmented search: OCR text matches + CLIP semantic matches are
+        // appended after exact filename/tag matches, and labelled as such.
+        if (t.query.isBlank() || !aiEnabled || t.tag != null || t.rootId != null) {
+            scope.launch(Dispatchers.Main) { aiSearchNote = null }
+            return base
+        }
+        val ocrIds = try { ai.ocrSearch(t.query) } catch (e: Exception) { emptyList() }
+        val semantic = try {
+            if (lastSemanticQuery == t.query) lastSemanticResult
+            else ai.semanticSearch(t.query).also {
+                lastSemanticQuery = t.query
+                lastSemanticResult = it
+            }
+        } catch (e: Exception) { emptyList() }
+        val seen = base.map { it.id }.toHashSet()
+        val extra = ArrayList<Asset>()
+        var ocrAdded = 0
+        var semanticAdded = 0
+        for (id in ocrIds) {
+            if (id in seen) continue
+            repo.asset(id)?.takeIf { it.status == "active" }?.let {
+                extra.add(it); seen.add(id); ocrAdded++
+            }
+        }
+        for ((id, _) in semantic) {
+            if (id in seen) continue
+            repo.asset(id)?.takeIf { it.status == "active" }?.let {
+                extra.add(it); seen.add(id); semanticAdded++
+            }
+        }
+        val note = when {
+            ocrAdded == 0 && semanticAdded == 0 -> null
+            else -> "含 AI 结果：OCR 文字匹配 $ocrAdded 个 · 语义匹配 $semanticAdded 个（本地模型）"
+        }
+        scope.launch(Dispatchers.Main) { aiSearchNote = note }
+        return base + extra
     }
 
     fun addFolder() = io {
@@ -712,6 +857,258 @@ class AppState(
 
     fun focusedAsset(): Asset? = assets.firstOrNull { it.id == tab.focusedId }
     fun selectedAssets(): List<Asset> = assets.filter { it.id in tab.selection }
+
+    fun updateAiEnabled(enabled: Boolean) {
+        aiEnabled = enabled
+        UiPrefs.put("aiEnabled", enabled.toString())
+        io {
+            ai.setEnabled(enabled)
+            refreshAiState()
+        }
+        message = if (enabled) {
+            if (modelInstalled.values.any { it }) "本地 AI 已开启，索引将在后台进行"
+            else "本地 AI 已开启：请先在下方下载模型，未下载前不会做任何 AI 处理"
+        } else "本地 AI 已关闭（模型与索引保留，可在设置中一键删除）"
+        refresh()
+    }
+
+    fun downloadModel(pack: ModelPack) {
+        if (downloadingPackId != null) return
+        downloadingPackId = pack.id
+        downloadLabel = "正在下载「${pack.title}」模型…"
+        downloadFraction = 0f
+        io {
+            try {
+                modelManager.download(pack) { done, total, fileName ->
+                    scope.launch(Dispatchers.Main) {
+                        downloadLabel = "下载「${pack.title}」$fileName · ${fmtBytes(done)} / ${fmtBytes(total)}"
+                        downloadFraction = if (total > 0) done.toFloat() / total else null
+                    }
+                }
+                ai.releaseEngines()
+                if (aiEnabled) ai.enqueueMissing()
+                withContext(Dispatchers.Main) {
+                    message = "「${pack.title}」模型下载完成（已校验 SHA-256），后台索引已排队"
+                    if (!aiEnabled) updateAiEnabled(true)
+                }
+                refreshAiState()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    message = e.message ?: "模型下载失败，断点已保留，可重试续传"
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    downloadingPackId = null; downloadLabel = null; downloadFraction = null
+                }
+                refresh()
+            }
+        }
+    }
+
+    fun deleteModel(pack: ModelPack) {
+        confirm = ConfirmReq(
+            "删除模型",
+            "删除「${pack.title}」模型文件（${fmtBytes(pack.totalBytes)}）？已生成的 AI 索引保留，" +
+                "重新下载后可继续使用；不影响原文件与标签。",
+            "删除模型",
+        ) {
+            io {
+                ai.releaseEngines()
+                modelManager.deletePack(pack)
+                withContext(Dispatchers.Main) { message = "已删除「${pack.title}」模型" }
+                refreshAiState()
+                refresh()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ AI actions
+
+    fun updateAiPaused(paused: Boolean) {
+        ai.setPaused(paused)
+        aiPaused = paused
+        message = if (paused) "AI 索引已暂停（进度保留，可继续）" else "AI 索引继续"
+        refreshAiState()
+    }
+
+    fun retryFailedAi() = io {
+        ai.retryFailed()
+        withContext(Dispatchers.Main) { message = "失败的 AI 任务已重新排队" }
+        refreshAiState()
+    }
+
+    fun enqueueAiNow() = io {
+        if (!aiEnabled) {
+            withContext(Dispatchers.Main) { message = "AI 未启用：先开启并下载模型" }
+            return@io
+        }
+        ai.enqueueMissing()
+        withContext(Dispatchers.Main) { message = "已检查新增/变更素材并排队索引" }
+        refreshAiState()
+    }
+
+    fun wipeAi() {
+        confirm = ConfirmReq(
+            "关闭并删除 AI 数据",
+            "将关闭本地 AI，并删除全部 AI 索引（分类建议、人物分组、OCR、语义向量）与已下载模型。" +
+                "原文件、正式标签、评分收藏不受影响。此操作不可恢复。",
+            "删除 AI 数据与模型",
+        ) {
+            io {
+                ai.wipeAll()
+                UiPrefs.put("aiEnabled", "false")
+                lastSemanticQuery = null
+                lastSemanticResult = emptyList()
+                withContext(Dispatchers.Main) {
+                    aiEnabled = false
+                    message = "AI 已关闭，索引与模型已删除"
+                }
+                refreshAiState()
+                refresh()
+            }
+        }
+    }
+
+    /** Accepting a suggestion is the only path that writes a formal tag. */
+    fun acceptSuggestion(suggestion: Suggestion) = io {
+        repo.setTags(listOf(suggestion.assetId), listOf(suggestion.category), emptyList(), actor = "ai-confirmed")
+        ai.store.setSuggestionStatus(suggestion.assetId, suggestion.category, "accepted")
+        withContext(Dispatchers.Main) {
+            message = "已接受分类「${suggestion.category}」，写入正式标签"
+        }
+        refreshAiState()
+        refresh()
+    }
+
+    fun rejectSuggestion(suggestion: Suggestion) = io {
+        ai.store.setSuggestionStatus(suggestion.assetId, suggestion.category, "rejected")
+        withContext(Dispatchers.Main) {
+            message = "已拒绝「${suggestion.category}」建议，重扫不会再建议这一项"
+        }
+        refreshAiState()
+    }
+
+    fun batchAcceptSuggestions() {
+        val list = pendingSuggestions
+        if (list.isEmpty()) return
+        confirm = ConfirmReq(
+            "批量接受 AI 分类建议",
+            "将 ${list.size} 条建议${reviewCategory?.let { "（类目「$it」）" } ?: ""}写入正式标签？" +
+                "只改索引标签，不移动不删除原文件；之后仍可在标签里移除。",
+            "全部接受",
+        ) {
+            io {
+                for (s in list) {
+                    repo.setTags(listOf(s.assetId), listOf(s.category), emptyList(), actor = "ai-confirmed")
+                    ai.store.setSuggestionStatus(s.assetId, s.category, "accepted")
+                }
+                withContext(Dispatchers.Main) { message = "已接受 ${list.size} 条分类建议" }
+                refreshAiState()
+                refresh()
+            }
+        }
+    }
+
+    fun batchRejectSuggestions() {
+        val list = pendingSuggestions
+        if (list.isEmpty()) return
+        confirm = ConfirmReq(
+            "批量拒绝 AI 分类建议",
+            "拒绝 ${list.size} 条建议${reviewCategory?.let { "（类目「$it」）" } ?: ""}？" +
+                "拒绝记录会保留，重扫不会再建议这些项；不影响正式标签。",
+            "全部拒绝",
+        ) {
+            io {
+                for (s in list) {
+                    ai.store.setSuggestionStatus(s.assetId, s.category, "rejected")
+                }
+                withContext(Dispatchers.Main) { message = "已拒绝 ${list.size} 条分类建议" }
+                refreshAiState()
+            }
+        }
+    }
+
+    fun loadDetailAi(assetId: Long) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val suggestions = ai.store.suggestionsForAsset(assetId)
+                val faces = ai.store.facesForAsset(assetId)
+                val peopleById = ai.store.persons().associateBy { it.id }
+                val people = faces.mapNotNull { it.personId }
+                    .distinct().mapNotNull { peopleById[it] }
+                val ocr = ai.store.ocrForAsset(assetId)
+                withContext(Dispatchers.Main) {
+                    detailAiAssetId = assetId
+                    detailSuggestions = suggestions
+                    detailPersons = people
+                    detailOcr = ocr
+                }
+            } catch (e: Exception) { /* auxiliary */ }
+        }
+    }
+
+    fun renamePerson(person: Person, name: String) = io {
+        ai.store.renamePerson(person.id, name)
+        withContext(Dispatchers.Main) { message = "人物已命名为「${name.trim()}」" }
+        refreshAiState()
+    }
+
+    fun mergePerson(into: Person, from: Person) {
+        confirm = ConfirmReq(
+            "合并人物",
+            "把「${from.name ?: "未命名人物"}」（${from.assetCount} 个素材）合并到" +
+                "「${into.name ?: "未命名人物"}」？只改 AI 分组，不动原文件。",
+            "合并",
+        ) {
+            io {
+                ai.store.mergePersons(into.id, from.id)
+                withContext(Dispatchers.Main) {
+                    if (selectedPersonId == from.id) selectedPersonId = into.id
+                    message = "人物已合并"
+                }
+                refreshAiState()
+                refresh()
+            }
+        }
+    }
+
+    fun splitPersonFaces(faceIds: Collection<Long>) = io {
+        if (faceIds.isEmpty()) return@io
+        val newId = ai.store.splitFaces(faceIds)
+        withContext(Dispatchers.Main) {
+            message = "已拆分为新人物分组"
+            if (newId > 0) selectedPersonId = newId
+        }
+        refreshAiState()
+        refresh()
+    }
+
+    fun removeAssetFromPerson(assetId: Long, person: Person) = io {
+        ai.store.excludeAssetFromPerson(assetId, person.id)
+        withContext(Dispatchers.Main) {
+            message = "已把该素材移出「${person.name ?: "未命名人物"}」，重新检测不会加回"
+        }
+        refreshAiState()
+        refresh()
+    }
+
+    fun deletePersonGroup(person: Person) {
+        confirm = ConfirmReq(
+            "删除人物分组",
+            "删除「${person.name ?: "未命名人物"}」分组？人脸记录保留但不再归组，下次检测可能重新聚类；不动原文件。",
+            "删除分组",
+        ) {
+            io {
+                ai.store.deletePerson(person.id)
+                withContext(Dispatchers.Main) {
+                    if (selectedPersonId == person.id) selectedPersonId = null
+                    message = "人物分组已删除"
+                }
+                refreshAiState()
+                refresh()
+            }
+        }
+    }
 
     fun cacheStats(): Pair<Long, Long> {
         var bytes = 0L
