@@ -23,11 +23,18 @@ import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
 import io.ktor.util.AttributeKey
 import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.RandomAccessFile
@@ -124,13 +131,18 @@ data class ServerInfoDto(
 data class MigrationTicketDto(val ticket: String, val httpsUrl: String?, val expiresAtMs: Long)
 
 @Serializable
-data class UploadCreateRequest(val fileName: String = "", val sizeBytes: Long = 0)
+data class UploadCreateRequest(
+    val fileName: String = "", val sizeBytes: Long = 0,
+    /** Whole-file SHA-256 hex, verified at complete; binds resume to content. */
+    val sha256: String? = null,
+)
 
 @Serializable
 data class UploadSessionDto(
     val uploadId: String, val fileName: String, val sizeBytes: Long,
     val chunkSize: Int, val chunkCount: Int, val receivedChunks: List<Int>,
     val inboxLabel: String? = null, val maxBytes: Long = 0,
+    val sha256: String? = null,
 )
 
 @Serializable
@@ -141,6 +153,7 @@ data class UploadCompleteDto(
 
 private fun UploadSession.toDto(inboxLabel: String?, maxBytes: Long) = UploadSessionDto(
     uploadId, fileName, sizeBytes, chunkSize, chunkCount, receivedChunks, inboxLabel, maxBytes,
+    sha256 = sha256,
 )
 
 @Serializable
@@ -207,8 +220,19 @@ data class TranscodeRequest(val preset: String? = null)
 @Serializable
 data class TranscodeListDto(val items: List<TranscodeJob>)
 
+/** Phone-facing cast device: deliberately no controlUrl/location (SSRF surface). */
 @Serializable
-data class CastDevicesDto(val items: List<CastDevice>, val note: String)
+data class CastDeviceDto(
+    val id: String,
+    val name: String,
+    val manufacturer: String? = null,
+    val model: String? = null,
+)
+
+internal fun CastDevice.toDto() = CastDeviceDto(id, name, manufacturer, model)
+
+@Serializable
+data class CastDevicesDto(val items: List<CastDeviceDto>, val note: String)
 
 @Serializable
 data class CastPlayRequest(
@@ -358,6 +382,106 @@ private val RoutingContext.device: DeviceInfo
 /** Repository calls are blocking (SQLite / file IO); keep them off the Netty event loop. */
 private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
+/** JSON request bodies are small control messages; cap them hard. */
+private const val MAX_JSON_BODY_BYTES = 64 * 1024
+
+private val lenientJson = Json { ignoreUnknownKeys = true }
+
+/**
+ * Reads a JSON body with a hard size cap: declared Content-Length is checked
+ * before reading, and the stream itself is read with a limit so a lying or
+ * absent length cannot make us buffer unbounded input. Oversize -> 413
+ * (already committed; callers' error responses become no-ops), malformed ->
+ * null for the caller's 400.
+ */
+private suspend fun <T> ApplicationCall.receiveJsonLimited(
+    deserializer: DeserializationStrategy<T>,
+    maxBytes: Int = MAX_JSON_BODY_BYTES,
+): T? {
+    val declared = request.contentLength()
+    if (declared != null && declared > maxBytes) {
+        respondError(HttpStatusCode.PayloadTooLarge, "payload_too_large", "请求体过大")
+        return null
+    }
+    val bytes = readBodyLimited(maxBytes) ?: run {
+        respondError(HttpStatusCode.PayloadTooLarge, "payload_too_large", "请求体过大")
+        return null
+    }
+    if (bytes.isEmpty()) return null
+    return runCatching {
+        lenientJson.decodeFromString(deserializer, bytes.toString(Charsets.UTF_8))
+    }.getOrNull()
+}
+
+/** Streamed body read capped at [maxBytes]; null when the body is longer. */
+private suspend fun ApplicationCall.readBodyLimited(maxBytes: Int): ByteArray? {
+    val channel = receiveChannel()
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    while (true) {
+        val read = channel.readAvailable(buffer, 0, buffer.size)
+        if (read < 0) break
+        if (read == 0) {
+            if (channel.isClosedForRead) break
+            delay(1)
+            continue
+        }
+        if (out.size() + read > maxBytes) return null
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
+
+/** True for loopback sources (never leaves this machine; a secure context). */
+internal fun isLoopbackSource(remoteAddress: String?): Boolean {
+    val raw = remoteAddress?.trim()?.substringBefore('%')?.trim('[', ']')?.lowercase()
+        ?: return false
+    return raw == "127.0.0.1" || raw.startsWith("127.") || raw == "::1" ||
+        raw == "localhost"
+}
+
+/**
+ * Exact favourite count without materialising the whole library: the
+ * repository has no COUNT query, so page through favourites in bounded
+ * batches (memory stays flat; rows visited is still O(favourites) until a
+ * data-layer count exists).
+ */
+private fun countFavoritesPaged(repo: LibraryRepository): Int {
+    var total = 0
+    var offset = 0
+    while (true) {
+        val page = repo.assets(
+            AssetFilter(favoriteOnly = true, limit = 500, offset = offset),
+        )
+        total += page.count { it.status == "active" }
+        if (page.size < 500) return total
+        offset += page.size
+    }
+}
+
+/** One-time HTTP->HTTPS migration ticket, bound to device + source address. */
+internal data class MigrationTicket(
+    val deviceId: Long,
+    val expiresAtMs: Long,
+    val sourceIp: String?,
+)
+
+/**
+ * Ticket redemption rules: unexpired, same source address that requested it,
+ * and HTTPS only — loopback excepted because it never leaves this machine
+ * (and is a secure context in browsers). A LAN HTTP redemption is refused.
+ */
+internal fun migrationTicketRedeemable(
+    ticket: MigrationTicket?,
+    sourceIp: String?,
+    secureRequest: Boolean,
+    nowMs: Long = System.currentTimeMillis(),
+): Boolean =
+    ticket != null &&
+        ticket.expiresAtMs > nowMs &&
+        (secureRequest || isLoopbackSource(sourceIp)) &&
+        ticket.sourceIp == sourceIp
+
 // ---------------------------------------------------------------------------
 // Routing module (kept separate from the socket so tests can drive it with
 // Ktor testApplication without opening a real port).
@@ -420,8 +544,23 @@ fun Application.reelisleModule(
 
     // Failed pairing attempts per source, for the spec 7.3 rate limit.
     val pairFailures = ConcurrentHashMap<String, MutableList<Long>>()
-    // One-time HTTP->HTTPS migration tickets: ticket -> (deviceId, expiresAtMs).
-    val migrationTickets = ConcurrentHashMap<String, Pair<Long, Long>>()
+    // One-time HTTP->HTTPS migration tickets: ticket -> bound device/source.
+    val migrationTickets = ConcurrentHashMap<String, MigrationTicket>()
+
+    /** Prunes expired pairing-failure records so the map cannot grow forever. */
+    fun cleanupPairFailures(now: Long) {
+        pairFailures.entries.removeIf { (_, failures) ->
+            synchronized(failures) {
+                failures.removeAll { now - it > 5 * 60_000 }
+                failures.isEmpty()
+            }
+        }
+        // Hard cap against source-address churn.
+        if (pairFailures.size > 1024) {
+            pairFailures.keys.take(pairFailures.size - 1024)
+                .forEach { pairFailures.remove(it) }
+        }
+    }
 
     // Auth gate: everything under /api/v1 except POST /api/v1/pair needs a valid
     // device token. Runs before routing so SSE is gated before it starts streaming,
@@ -448,7 +587,7 @@ fun Application.reelisleModule(
         // so the phone can show why it cannot browse. Checked per request against
         // the DB, so desktop permission changes apply immediately.
         if (!device.canBrowse && !path.startsWith("/api/v1/uploads") && path !in setOf(
-                "/api/v1/library/summary", "/api/v1/events",
+                "/api/v1/library/summary",
                 "/api/v1/device/self", "/api/v1/migration-ticket",
             )
         ) {
@@ -470,26 +609,34 @@ fun Application.reelisleModule(
         post("/api/v1/pair") {
             val source = call.request.local.remoteAddress ?: "unknown"
             val now = System.currentTimeMillis()
+            cleanupPairFailures(now)
             val failures = pairFailures.computeIfAbsent(source) { mutableListOf() }
-            synchronized(failures) { failures.removeAll { now - it > 5 * 60_000 } }
             if (synchronized(failures) { failures.size } >= 20) {
                 call.respondError(HttpStatusCode.TooManyRequests, "pair_rate_limited", "配对尝试过多，请稍后再试")
                 return@post
             }
-            val request = runCatching { call.receive<PairRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(PairRequest.serializer())
+            if (call.response.isCommitted) return@post // 413 already sent
             // Migration ticket: same device entry and permissions, token rotated,
             // so moving from the HTTP origin to HTTPS needs no re-pairing.
+            // Redeemable only over HTTPS (loopback excepted: it never leaves
+            // this machine), only from the source that requested it, and any
+            // redemption attempt consumes it.
             val ticket = request?.ticket?.trim()?.takeIf { it.isNotEmpty() }
             if (ticket != null) {
                 val entry = migrationTickets.remove(ticket)
-                val valid = entry != null && entry.second > System.currentTimeMillis()
+                val valid = migrationTicketRedeemable(
+                    entry, source, call.isSecureRequest(),
+                )
                 val rotated = if (valid) {
-                    runCatching { io { repo.rotateDeviceToken(entry!!.first) } }.getOrNull()
+                    runCatching { io { repo.rotateDeviceToken(entry!!.deviceId) } }.getOrNull()
                 } else null
                 if (rotated == null) {
+                    synchronized(failures) { failures.add(now) }
                     call.respondError(HttpStatusCode.Unauthorized, "ticket_invalid", "迁移票据无效或已过期，请重新扫码配对")
                     return@post
                 }
+                pairFailures.remove(source)
                 call.setTokenCookie(rotated.token)
                 call.respond(HttpStatusCode.OK, ApiResponse(data = PairResponse(rotated.token, rotated.device)))
                 return@post
@@ -506,7 +653,7 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.Unauthorized, "pair_failed", "配对码无效或已过期")
                 return@post
             }
-            synchronized(failures) { failures.clear() }
+            pairFailures.remove(source)
             call.setTokenCookie(result.token)
             call.respond(HttpStatusCode.OK, ApiResponse(data = PairResponse(result.token, result.device)))
         }
@@ -530,7 +677,17 @@ fun Application.reelisleModule(
             val ticketBytes = ByteArray(24).also { java.security.SecureRandom().nextBytes(it) }
             val ticket = Base64.getUrlEncoder().withoutPadding().encodeToString(ticketBytes)
             val expiresAt = System.currentTimeMillis() + 5 * 60_000
-            migrationTickets[ticket] = device.id to expiresAt
+            // A fresh ticket invalidates this device's older ones, and expired
+            // tickets are swept so the map cannot accumulate.
+            val nowMs = System.currentTimeMillis()
+            migrationTickets.entries.removeIf {
+                it.value.deviceId == device.id || it.value.expiresAtMs <= nowMs
+            }
+            migrationTickets[ticket] = MigrationTicket(
+                deviceId = device.id,
+                expiresAtMs = expiresAt,
+                sourceIp = call.request.local.remoteAddress ?: "unknown",
+            )
             call.respond(
                 ApiResponse(
                     data = MigrationTicketDto(
@@ -545,6 +702,11 @@ fun Application.reelisleModule(
         delete("/api/v1/device/self") {
             val currentDevice = device
             runCatching { io { repo.revokeDevice(currentDevice.id) } }
+            // Revocation also drops the device's upload sessions, queued
+            // transcodes and outstanding migration tickets.
+            runCatching { io { uploads.abortAllForDevice(currentDevice.id) } }
+            runCatching { transcode.cancelJobsForDevice(currentDevice.id) }
+            migrationTickets.entries.removeIf { it.value.deviceId == currentDevice.id }
             call.clearTokenCookie()
             call.respond(ApiResponse(data = RevokeSelfDto(revoked = true, deviceId = currentDevice.id)))
         }
@@ -552,15 +714,29 @@ fun Application.reelisleModule(
         // ---- Library ----------------------------------------------------
         get("/api/v1/library/summary") {
             val currentDevice = device
-            val total = io { repo.assetCount() }
-            val favoriteCount = runCatching {
-                io { repo.assets(AssetFilter(favoriteOnly = true, limit = 30_000)).size }
+            // Browse permission off: summary stays reachable so the phone can
+            // explain itself, but it must not leak counts or recent assets.
+            val browse = currentDevice.canBrowse
+            val total = if (browse) io { repo.assetCount() } else 0
+            val favoriteCount = if (!browse) 0 else runCatching {
+                io {
+                    // COUNT via the repository when it provides one; bounded
+                    // paging as the fallback (see countFavoritesPaged).
+                    runCatching {
+                        repo.assetsTotal(AssetFilter(favoriteOnly = true))
+                    }.getOrElse { countFavoritesPaged(repo) }
+                }
             }.getOrDefault(0)
-            val recent = runCatching {
-                io { repo.assets(AssetFilter(limit = 20)).map { it.toDto() } }
+            val recent = if (!browse) emptyList() else runCatching {
+                io {
+                    repo.assets(AssetFilter(limit = 20))
+                        .filter { it.status == "active" }.map { it.toDto() }
+                }
             }.getOrDefault(emptyList())
-            val rootCount = runCatching { io { repo.roots().size } }.getOrDefault(0)
-            val tagCount = runCatching { io { repo.tags().size } }.getOrDefault(0)
+            val rootCount = if (!browse) 0 else
+                runCatching { io { repo.roots().size } }.getOrDefault(0)
+            val tagCount = if (!browse) 0 else
+                runCatching { io { repo.tags().size } }.getOrDefault(0)
             call.respond(
                 ApiResponse(
                     data = SummaryDto(
@@ -569,7 +745,8 @@ fun Application.reelisleModule(
                         canDelete = currentDevice.canDelete, device = currentDevice, recent = recent,
                         canBrowse = currentDevice.canBrowse,
                         canUpload = currentDevice.canUpload,
-                        uploadInboxLabel = runCatching {
+                        uploadInboxLabel = if (!browse && !currentDevice.canUpload) null
+                        else runCatching {
                             UploadInbox.label(repo, UploadInbox.resolve(repo))
                         }.getOrNull(),
                         maxUploadBytes = uploads.maxBytes,
@@ -609,8 +786,11 @@ fun Application.reelisleModule(
                 )
                 io { repo.assets(filter) }
             }
+            // Trashed/missing assets are invisible on LAN, whichever query
+            // produced the page (smart folders may include them).
+            val activePage = page.filter { it.status == "active" }
             val hasMore = page.size > limit
-            val items = page.take(limit).map { it.toDto() }
+            val items = activePage.take(limit).map { it.toDto() }
             call.respond(
                 ApiResponse(
                     data = AssetListDto(
@@ -678,6 +858,10 @@ fun Application.reelisleModule(
             val asset = call.assetOr404(repo) ?: return@get
             val transcoded = call.request.queryParameters["transcoded"]?.lowercase() in setOf("1", "true", "yes")
             val preset = TranscodePreset.fromId(call.request.queryParameters["preset"])
+            if (transcoded && !transcode.isCached(asset, preset)) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "转码文件不存在或已失效")
+                return@get
+            }
             val file = if (transcoded) transcode.cachedFile(asset.id, preset)
                 else Paths.get(asset.absolutePath)
             if (!Files.isRegularFile(file)) {
@@ -694,7 +878,7 @@ fun Application.reelisleModule(
         // ---- Organisation -------------------------------------------------
         put("/api/v1/assets/{id}/tags") {
             val asset = call.assetOr404(repo) ?: return@put
-            val request = runCatching { call.receive<TagsRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(TagsRequest.serializer())
             if (request == null) {
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
                 return@put
@@ -715,7 +899,7 @@ fun Application.reelisleModule(
 
         put("/api/v1/assets/{id}/favorite") {
             val asset = call.assetOr404(repo) ?: return@put
-            val request = runCatching { call.receive<FavoriteRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(FavoriteRequest.serializer())
             val favorite = request?.favorite
             if (favorite == null) {
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "缺少 favorite 字段")
@@ -738,7 +922,7 @@ fun Application.reelisleModule(
         // the desktop colour palette.
         put("/api/v1/assets/{id}/rating") {
             val asset = call.assetOr404(repo) ?: return@put
-            val request = runCatching { call.receive<RatingRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(RatingRequest.serializer())
             val rating = request?.rating
             if (rating == null || rating !in 0..5) {
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "评分需为 0–5")
@@ -758,7 +942,7 @@ fun Application.reelisleModule(
 
         put("/api/v1/assets/{id}/color") {
             val asset = call.assetOr404(repo) ?: return@put
-            val request = runCatching { call.receive<ColorRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(ColorRequest.serializer())
             if (request == null) {
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
                 return@put
@@ -793,6 +977,9 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.InternalServerError, "internal", "删除失败")
                 return@delete
             }
+            // Trashed assets must stop being served in every form.
+            runCatching { transcode.purgeAsset(asset.id) }
+            cast.revokeLinksForAsset(asset.id)
             call.respond(ApiResponse(data = DeleteAssetDto(deleted = true, id = asset.id, operation = operation)))
         }
 
@@ -802,13 +989,13 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.Forbidden, "upload_not_allowed", "该设备未开启上传权限，请在电脑「局域网」页开启")
                 return@post
             }
-            val request = runCatching { call.receive<UploadCreateRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(UploadCreateRequest.serializer())
             if (request == null) {
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
                 return@post
             }
             val session = runCatching {
-                io { uploads.create(device.id, request.fileName, request.sizeBytes) }
+                io { uploads.create(device.id, request.fileName, request.sizeBytes, request.sha256) }
             }.getOrElse { e ->
                 call.respondError(
                     HttpStatusCode.BadRequest, "upload_rejected",
@@ -843,13 +1030,25 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "分片序号无效")
                 return@put
             }
-            val bytes = runCatching { call.receive<ByteArray>() }.getOrNull()
-            if (bytes == null || bytes.size > uploads.chunkSize) {
-                call.respondError(HttpStatusCode.BadRequest, "bad_request", "分片数据无效")
+            // Never buffer an unbounded body: declared length first, then a
+            // streamed read capped at one chunk.
+            val declared = call.request.contentLength()
+            if (declared != null && declared > uploads.chunkSize) {
+                call.respondError(HttpStatusCode.PayloadTooLarge, "payload_too_large", "分片过大")
                 return@put
             }
+            val bytes = call.readBodyLimited(uploads.chunkSize)
+            if (bytes == null) {
+                call.respondError(HttpStatusCode.PayloadTooLarge, "payload_too_large", "分片过大")
+                return@put
+            }
+            val chunkSha = call.request.headers["X-Chunk-Sha256"]
             val session = runCatching {
-                io { uploads.putChunk(call.parameters["id"].orEmpty(), device.id, index, bytes) }
+                io {
+                    uploads.putChunk(
+                        call.parameters["id"].orEmpty(), device.id, index, bytes, chunkSha,
+                    )
+                }
             }.getOrElse { e ->
                 call.respondError(
                     HttpStatusCode.BadRequest, "upload_rejected",
@@ -866,17 +1065,13 @@ fun Application.reelisleModule(
                 return@post
             }
             val uploadId = call.parameters["id"].orEmpty()
-            val outcome = runCatching {
+            // Once the file has moved into the inbox the upload has succeeded;
+            // indexing/lookup trouble afterwards must not report a fake
+            // failure (the phone would re-upload and duplicate the file).
+            val moved = runCatching {
                 io {
                     val inbox = UploadInbox.resolve(repo)
-                    val result = uploads.complete(uploadId, device.id, inbox)
-                    val root = UploadInbox.ensureIndexed(repo, inbox)
-                    val rel = java.nio.file.Path.of(root.absPath).toAbsolutePath().normalize()
-                        .relativize(result.savedPath.toAbsolutePath().normalize())
-                        .toString().replace('\\', '/')
-                    val asset = repo.assets(AssetFilter(rootId = root.id, limit = 30_000))
-                        .firstOrNull { it.relPath == rel }
-                    Triple(result, UploadInbox.label(repo, inbox), asset)
+                    inbox to uploads.complete(uploadId, device.id, inbox)
                 }
             }.getOrElse { e ->
                 call.respondError(
@@ -885,7 +1080,30 @@ fun Application.reelisleModule(
                 )
                 return@post
             }
-            val (result, label, asset) = outcome
+            val (inbox, result) = moved
+            val label = runCatching { io { UploadInbox.label(repo, inbox) } }
+                .getOrElse { inbox.fileName?.toString() ?: "Inbox" }
+            val asset = runCatching {
+                io {
+                    val root = UploadInbox.ensureIndexed(repo, inbox)
+                    val rel = java.nio.file.Path.of(root.absPath).toAbsolutePath().normalize()
+                        .relativize(result.savedPath.toAbsolutePath().normalize())
+                        .toString().replace('\\', '/')
+                    // Precise lookup by root-relative path, paged so a large
+                    // library cannot hide the just-uploaded asset.
+                    var found: Asset? = null
+                    var offset = 0
+                    while (found == null) {
+                        val page = repo.assets(
+                            AssetFilter(rootId = root.id, limit = 500, offset = offset),
+                        )
+                        found = page.firstOrNull { it.relPath == rel && it.status == "active" }
+                        if (page.size < 500) break
+                        offset += page.size
+                    }
+                    found
+                }
+            }.getOrNull()
             call.respond(
                 ApiResponse(
                     data = UploadCompleteDto(
@@ -899,7 +1117,17 @@ fun Application.reelisleModule(
         }
 
         delete("/api/v1/uploads/{id}") {
-            io { uploads.abort(call.parameters["id"].orEmpty(), device.id) }
+            val uploadId = call.parameters["id"].orEmpty()
+            if (!UploadService.isValidUploadId(uploadId)) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "上传会话 id 无效")
+                return@delete
+            }
+            val aborted = io { uploads.abort(uploadId, device.id) }
+            if (!aborted) {
+                // Unknown or another device's session: same answer either way.
+                call.respondError(HttpStatusCode.NotFound, "not_found", "上传会话不存在")
+                return@delete
+            }
             call.respond(ApiResponse(data = RevokeSelfDto(revoked = true, deviceId = device.id)))
         }
 
@@ -910,15 +1138,23 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.BadRequest, "not_video", "仅视频可转码")
                 return@post
             }
-            val request = runCatching { call.receive<TranscodeRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(TranscodeRequest.serializer())
+            if (call.response.isCommitted) return@post // 413 already sent
             val preset = TranscodePreset.fromId(request?.preset)
-            if (!transcode.isCached(asset.id, preset) &&
+            if (!transcode.isCached(asset, preset) &&
                 !Files.isRegularFile(Paths.get(asset.absolutePath))
             ) {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "文件不存在")
                 return@post
             }
-            val job = transcode.start(asset, preset)
+            val job = runCatching { transcode.start(asset, preset, device.id) }
+                .getOrElse { e ->
+                    call.respondError(
+                        HttpStatusCode.TooManyRequests, "transcode_queue_full",
+                        e.message ?: "转码队列已满",
+                    )
+                    return@post
+                }
             call.respond(
                 if (job.done) HttpStatusCode.OK else HttpStatusCode.Accepted,
                 ApiResponse(data = job.toDto()),
@@ -926,12 +1162,15 @@ fun Application.reelisleModule(
         }
 
         get("/api/v1/transcode") {
-            call.respond(ApiResponse(data = TranscodeListDto(transcode.jobs())))
+            // Only this device's jobs; other devices'/desktop jobs stay hidden.
+            call.respond(
+                ApiResponse(data = TranscodeListDto(transcode.jobsForDevice(device.id))),
+            )
         }
 
         get("/api/v1/transcode/{jobId}") {
             val jobId = call.parameters["jobId"].orEmpty()
-            val job = transcode.job(jobId)
+            val job = transcode.jobForDevice(jobId, device.id)
             if (job == null) {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "转码任务不存在")
                 return@get
@@ -946,7 +1185,7 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "操作无效")
                 return@post
             }
-            val job = transcode.control(jobId, action)
+            val job = transcode.controlForDevice(jobId, action, device.id)
             if (job == null) {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "转码任务不存在")
                 return@post
@@ -961,7 +1200,7 @@ fun Application.reelisleModule(
             call.respond(
                 ApiResponse(
                     data = CastDevicesDto(
-                        items = devices,
+                        items = devices.map { it.toDto() },
                         note = "DLNA 电视可直接推送播放。Chromecast 原生投屏未实现" +
                             "（需 Google Cast 生态），非 DLNA 电视请用下方播放链接二维码" +
                             "在电视浏览器打开——那不是原生投屏。",
@@ -971,13 +1210,13 @@ fun Application.reelisleModule(
         }
 
         post("/api/v1/cast/play") {
-            val request = runCatching { call.receive<CastPlayRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(CastPlayRequest.serializer())
             if (request == null) {
                 call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
                 return@post
             }
             val asset = io { repo.asset(request.assetId) }
-            if (asset == null) {
+            if (asset == null || asset.status != "active") {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
                 return@post
             }
@@ -987,7 +1226,10 @@ fun Application.reelisleModule(
                 return@post
             }
             val preset = TranscodePreset.fromId(request.preset)
-            val useTranscoded = asset.mediaType == "video" && transcode.isCached(asset.id, preset)
+            val useTranscoded = asset.mediaType == "video" && transcode.isCached(asset, preset)
+            val presetNote = if (asset.mediaType == "video" && !useTranscoded) {
+                "（所选「${preset.label}」档未转码缓存，已推送原文件；电视不支持时请先转码）"
+            } else ""
             val link = cast.createLink(asset.id, if (useTranscoded) preset.id else null)
             val mediaUrl = "$httpBase/cast/stream/${asset.id}?t=${link.token}" +
                 (if (useTranscoded) "&preset=${preset.id}" else "")
@@ -998,27 +1240,37 @@ fun Application.reelisleModule(
                 val ok = cast.play(device, mediaUrl, asset.fileName, mime)
                 CastResultDto(
                     ok,
-                    if (ok) "已推送到「${device.name}」播放"
+                    if (ok) "已推送到「${device.name}」播放$presetNote"
                     else "推送失败：电视拒绝或不支持该格式，可先转码均衡档再投，或用播放链接",
                 )
             }
+            // A failed push must not leave a live play token behind.
+            if (!result.ok) cast.revokeLink(link.token)
             call.respond(ApiResponse(data = result))
         }
 
         post("/api/v1/cast/stop") {
-            val request = runCatching { call.receive<CastStopRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(CastStopRequest.serializer())
             val result = io {
                 val device = request?.deviceId?.let { cast.deviceById(it) }
-                if (device == null) CastResultDto(false, "未找到该 DLNA 设备")
-                else CastResultDto(cast.stop(device), "已停止电视播放")
+                if (device == null) {
+                    CastResultDto(false, "未找到该 DLNA 设备，停止未送达")
+                } else {
+                    val stopped = cast.stop(device)
+                    CastResultDto(
+                        stopped,
+                        if (stopped) "已停止电视播放"
+                        else "停止失败：电视未响应或已断开，播放可能仍在继续",
+                    )
+                }
             }
             call.respond(ApiResponse(data = result))
         }
 
         post("/api/v1/cast/link") {
-            val request = runCatching { call.receive<CastLinkRequest>() }.getOrNull()
+            val request = call.receiveJsonLimited(CastLinkRequest.serializer())
             val asset = request?.let { io { repo.asset(it.assetId) } }
-            if (request == null || asset == null) {
+            if (request == null || asset == null || asset.status != "active") {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
                 return@post
             }
@@ -1028,7 +1280,10 @@ fun Application.reelisleModule(
                 return@post
             }
             val preset = TranscodePreset.fromId(request.preset)
-            val useTranscoded = asset.mediaType == "video" && transcode.isCached(asset.id, preset)
+            val useTranscoded = asset.mediaType == "video" && transcode.isCached(asset, preset)
+            val presetNote = if (asset.mediaType == "video" && !useTranscoded) {
+                "所选「${preset.label}」档未转码缓存，链接将播放原文件，电视浏览器不支持时请先转码。"
+            } else ""
             val link = cast.createLink(asset.id, if (useTranscoded) preset.id else null)
             call.respond(
                 ApiResponse(
@@ -1037,7 +1292,7 @@ fun Application.reelisleModule(
                         qrUrl = "/api/v1/cast/link/${link.token}/qr.svg",
                         expiresAtMs = link.expiresAtMs,
                         note = "局域网播放链接（非原生投屏）：用电视浏览器扫码或输入链接打开，" +
-                            "链接 4 小时内有效、仅能播放这一件素材。",
+                            "链接 4 小时内有效、仅能播放这一件素材。" + presetNote,
                     ),
                 ),
             )
@@ -1051,6 +1306,8 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.NotFound, "not_found", "链接不存在或已过期")
                 return@get
             }
+            call.response.header("X-Content-Type-Options", "nosniff")
+            call.response.header("Content-Security-Policy", "sandbox")
             call.respondText(
                 qrSvg("$httpBase/play/$token"),
                 ContentType.Image.SVG,
@@ -1071,26 +1328,68 @@ fun Application.reelisleModule(
                 send(ServerSentEvent(data = "{}", event = "library.changed"))
             }
             var nextId = 1L
+            // The stream re-validates the device periodically (revoked or
+            // browse permission switched off ends it, not just at connect)
+            // and has a maximum lifetime; EventSource reconnects transparently
+            // and the reconnect is told to refresh wholesale.
+            suspend fun deviceStillAllowed(): Boolean {
+                if (device == null) return false
+                val current = runCatching {
+                    io { repo.devices().firstOrNull { it.id == device.id } }
+                }.getOrNull() ?: return false
+                return !current.revoked && current.canBrowse
+            }
             try {
-                repo.events.collect { event ->
-                    val (name, data) = when (event) {
-                        is LibraryEvent.AssetUpdated -> "asset.updated" to """{"assetId":${event.assetId}}"""
-                        is LibraryEvent.AssetDeleted -> "asset.deleted" to """{"assetId":${event.assetId}}"""
-                        is LibraryEvent.AssetAdded -> "asset.added" to """{"assetId":${event.assetId}}"""
-                        is LibraryEvent.LibraryChanged -> "library.changed" to "{}"
-                        is LibraryEvent.DeviceRevoked -> "device.revoked" to """{"deviceId":${event.deviceId}}"""
-                        is LibraryEvent.DeviceUpdated -> "device.updated" to """{"deviceId":${event.deviceId}}"""
-                        is LibraryEvent.TranscodeProgress ->
-                            "transcode.progress" to
-                                """{"jobId":"${event.jobId}","progress":${event.progress},"done":${event.done}}"""
-                    }
-                    send(ServerSentEvent(data = data, event = name, id = (nextId++).toString()))
-                    if (event is LibraryEvent.DeviceRevoked && device != null && event.deviceId == device.id) {
-                        throw SseCloseException
+                withTimeoutOrNull(SSE_MAX_LIFETIME_MS) {
+                    coroutineScope {
+                        val collector = launch {
+                            repo.events.collect { event ->
+                                val (name, data) = when (event) {
+                                    is LibraryEvent.AssetUpdated -> "asset.updated" to """{"assetId":${event.assetId}}"""
+                                    is LibraryEvent.AssetDeleted -> "asset.deleted" to """{"assetId":${event.assetId}}"""
+                                    is LibraryEvent.AssetAdded -> "asset.added" to """{"assetId":${event.assetId}}"""
+                                    is LibraryEvent.LibraryChanged -> "library.changed" to "{}"
+                                    is LibraryEvent.DeviceRevoked -> "device.revoked" to """{"deviceId":${event.deviceId}}"""
+                                    is LibraryEvent.DeviceUpdated -> "device.updated" to """{"deviceId":${event.deviceId}}"""
+                                    is LibraryEvent.TranscodeProgress ->
+                                        "transcode.progress" to
+                                            """{"jobId":"${event.jobId}","progress":${event.progress},"done":${event.done}}"""
+                                }
+                                send(
+                                    ServerSentEvent(
+                                        data = data, event = name,
+                                        id = (nextId++).toString(),
+                                    ),
+                                )
+                                if (device != null &&
+                                    ((event is LibraryEvent.DeviceRevoked &&
+                                        event.deviceId == device.id) ||
+                                        (event is LibraryEvent.DeviceUpdated &&
+                                            event.deviceId == device.id &&
+                                            !deviceStillAllowed()))
+                                ) {
+                                    throw SseCloseException
+                                }
+                            }
+                        }
+                        val watchdog = launch {
+                            while (isActive) {
+                                delay(SSE_RECHECK_MS)
+                                if (!deviceStillAllowed()) {
+                                    collector.cancel()
+                                    break
+                                }
+                            }
+                        }
+                        try {
+                            collector.join()
+                        } finally {
+                            watchdog.cancel()
+                        }
                     }
                 }
             } catch (e: SseCloseException) {
-                // This device was revoked: end the stream (spec 7.3).
+                // This device was revoked / browse switched off: end the stream.
             } catch (e: CancellationException) {
                 throw e
             }
@@ -1159,7 +1458,7 @@ fun Application.reelisleModule(
                 return@get
             }
             val asset = io { repo.asset(link.assetId) }
-            if (asset == null) {
+            if (asset == null || asset.status != "active") {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
                 return@get
             }
@@ -1193,14 +1492,14 @@ fun Application.reelisleModule(
                 return@get
             }
             val asset = io { repo.asset(id) }
-            if (asset == null) {
+            if (asset == null || asset.status != "active") {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
                 return@get
             }
             val preset = TranscodePreset.fromId(
                 call.request.queryParameters["preset"] ?: link.preset,
             )
-            val transcoded = link.preset != null && transcode.isCached(asset.id, preset)
+            val transcoded = link.preset != null && transcode.isCached(asset, preset)
             val file = if (transcoded) transcode.cachedFile(asset.id, preset)
                 else Paths.get(asset.absolutePath)
             if (!Files.isRegularFile(file)) {
@@ -1223,10 +1522,16 @@ fun Application.reelisleModule(
 
 private object SseCloseException : Exception()
 
+/** SSE streams are recycled after this long; clients reconnect + refresh. */
+private const val SSE_MAX_LIFETIME_MS = 30L * 60 * 1000
+private const val SSE_RECHECK_MS = 15_000L
+
 private suspend fun ApplicationCall.assetOr404(repo: LibraryRepository): Asset? {
     val id = parameters["id"]?.toLongOrNull()
     val asset = id?.let { runCatching { io { repo.asset(it) } }.getOrNull() }
-    if (asset == null) {
+    // Trashed/missing/offline assets are uniformly 404 on LAN: detail, media
+    // bytes, organisation, delete, transcode and cast all share this gate.
+    if (asset == null || asset.status != "active") {
         respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
         return null
     }
@@ -1270,11 +1575,16 @@ private val PLACEHOLDER_SVG = """
 """.trimIndent().toByteArray(Charsets.UTF_8)
 
 private suspend fun ApplicationCall.respondImageFileOrPlaceholder(path: Path?, cacheSeconds: Int) {
-    response.header(HttpHeaders.CacheControl, "private, max-age=$cacheSeconds")
     if (path == null || !Files.isRegularFile(path)) {
+        // Placeholder (thumbnail not ready / unsupported): never cached, or
+        // the phone would keep showing it after the real image exists.
+        response.header(HttpHeaders.CacheControl, "no-store")
+        response.header("X-Content-Type-Options", "nosniff")
+        response.header("Content-Security-Policy", "sandbox")
         respondBytes(PLACEHOLDER_SVG, ContentType.Image.SVG, HttpStatusCode.OK)
         return
     }
+    response.header(HttpHeaders.CacheControl, "private, max-age=$cacheSeconds")
     val ext = path.fileName.toString().substringAfterLast('.', "")
     respondFileRange(path, contentTypeFor(ext))
 }
@@ -1286,10 +1596,32 @@ private suspend fun ApplicationCall.respondImageFileOrPlaceholder(path: Path?, c
  * never loaded fully into memory.
  */
 private suspend fun ApplicationCall.respondFileRange(file: Path, contentType: ContentType) {
-    val size = withContext(Dispatchers.IO) { Files.size(file) }
+    val (size, mtimeMs) = withContext(Dispatchers.IO) {
+        Files.size(file) to Files.getLastModifiedTime(file).toMillis()
+    }
     response.header(HttpHeaders.AcceptRanges, "bytes")
     response.header(HttpHeaders.ContentDisposition, "inline")
-    val rangeHeader = request.headers[HttpHeaders.Range]?.trim()
+    // Media bytes are user content: no MIME sniffing, and an SVG (or anything
+    // else) served here runs in a sandboxed opaque origin, never as app script.
+    response.header("X-Content-Type-Options", "nosniff")
+    response.header("Content-Security-Policy", "sandbox")
+    if (response.headers[HttpHeaders.CacheControl] == null) {
+        response.header(HttpHeaders.CacheControl, "private, max-age=3600")
+    }
+    val etag = "\"$size-$mtimeMs\""
+    response.header(HttpHeaders.ETag, etag)
+    val ifNoneMatch = request.headers[HttpHeaders.IfNoneMatch]?.trim()
+    if (ifNoneMatch == etag || ifNoneMatch == "*") {
+        respond(HttpStatusCode.NotModified)
+        return
+    }
+    var rangeHeader = request.headers[HttpHeaders.Range]?.trim()
+    // If-Range: a stale validator means the client's copy differs — serve the
+    // whole current file instead of a range of it.
+    val ifRange = request.headers[HttpHeaders.IfRange]?.trim()
+    if (rangeHeader != null && ifRange != null && ifRange != etag) {
+        rangeHeader = null
+    }
 
     if (rangeHeader == null) {
         respond(FileRangeContent(file, 0, size, contentType, HttpStatusCode.OK))
@@ -1356,7 +1688,14 @@ private class FileRangeContent(
                 var remaining = contentLength
                 while (remaining > 0) {
                     val read = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                    if (read < 0) break
+                    if (read < 0) {
+                        // File shrank under us: abort the connection rather
+                        // than completing a short body under a full
+                        // Content-Length (clients would cache corrupt media).
+                        throw java.io.IOException(
+                            "file truncated while serving: $remaining bytes missing",
+                        )
+                    }
                     channel.writeFully(buffer, 0, read)
                     remaining -= read
                 }
@@ -1426,9 +1765,17 @@ class LanServer(private val repo: LibraryRepository) : LanController {
     override val port: Int get() = if (server != null) boundHttpPort else 0
     override val httpsPort: Int get() = if (server != null) boundHttpsPort else 0
 
-    override fun lanAddress(): String? {
+    override fun lanAddress(): String? = lanAddresses().firstOrNull()
+
+    /**
+     * Every RFC1918 IPv4 on up interfaces, best first. The listeners bind all
+     * of them (a phone on the second NIC / hotspot subnet must reach us too),
+     * while [lanAddress] remains the one advertised in QR codes.
+     */
+    fun lanAddresses(): List<String> {
         val candidates = mutableListOf<Pair<Int, String>>()
-        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
+        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull()
+            ?: return emptyList()
         for (nic in interfaces) {
             val usable = runCatching { nic.isUp && !nic.isLoopback }.getOrDefault(false)
             if (!usable) continue
@@ -1446,21 +1793,23 @@ class LanServer(private val repo: LibraryRepository) : LanController {
                     host.startsWith("192.168.") -> 100
                     host.startsWith("10.") -> 90
                     isPrivateIpv4(host) == true && host.startsWith("172.") -> 80
-                    address.isLinkLocalAddress -> 10
-                    address.isSiteLocalAddress -> 70
-                    else -> continue // public address: never offer it for LAN pairing
+                    // Link-local / public: never bound, never offered for pairing.
+                    else -> continue
                 }
                 candidates += (rangeScore + nameScore) to host
             }
         }
-        return candidates.maxByOrNull { it.first }?.second
+        return candidates.sortedByDescending { it.first }.map { it.second }.distinct()
     }
 
     override fun certInfo(): CertInfo? = ensureCert()?.info
 
     override fun regenerateCertificate(): CertInfo? = synchronized(lock) {
-        val fresh = runCatching { TlsCertStore.loadOrCreate(repo.dataDir, forceRegenerate = true) }
-            .getOrNull() ?: return@synchronized cert?.info
+        val fresh = runCatching {
+            TlsCertStore.loadOrCreate(
+                repo.dataDir, forceRegenerate = true, boundIps = lanAddresses(),
+            )
+        }.getOrNull() ?: return@synchronized cert?.info
         cert = fresh
         runtime.cert = fresh
         if (server != null) {
@@ -1474,19 +1823,32 @@ class LanServer(private val repo: LibraryRepository) : LanController {
 
     override fun httpsBaseUrl(): String? {
         val addr = lanAddress() ?: return null
+        // Running but the TLS listener failed: never advertise (or QR-code)
+        // a dead HTTPS port. Not running yet: the default is where start()
+        // will put it.
+        if (running && httpsPort <= 0) return null
         val p = httpsPort.takeIf { it > 0 } ?: DEFAULT_HTTPS_PORT
         return "https://$addr:$p"
     }
 
     override fun httpBaseUrl(): String? {
         val addr = lanAddress() ?: return null
+        if (running && port <= 0) return null
         val p = port.takeIf { it > 0 } ?: DEFAULT_HTTP_PORT
         return "http://$addr:$p"
     }
 
-    private fun ensureCert(): TlsMaterial? {
-        cert?.let { return it }
-        val loaded = runCatching { TlsCertStore.loadOrCreate(repo.dataDir) }.getOrNull()
+    private fun ensureCert(boundIps: Collection<String> = lanAddresses()): TlsMaterial? {
+        cert?.let { existing ->
+            val missing = TlsCertStore.requiredIps(boundIps)
+                .any { it !in existing.info.sanIps }
+            if (!missing && !existing.info.expired && !existing.info.expiresSoon) {
+                return existing
+            }
+        }
+        val loaded = runCatching {
+            TlsCertStore.loadOrCreate(repo.dataDir, boundIps = boundIps)
+        }.getOrNull()
         cert = loaded
         runtime.cert = loaded
         return loaded
@@ -1508,11 +1870,13 @@ class LanServer(private val repo: LibraryRepository) : LanController {
 
     private fun startLocked(port: Int): Int {
         val service = transcodeService
-        val lan = lanAddress()
-        val hosts = listOfNotNull(lan, "127.0.0.1").distinct()
+        val boundIps = lanAddresses()
+        val lan = boundIps.firstOrNull()
+        // Bind every private IPv4 (plus loopback), not just the advertised one.
+        val hosts = (boundIps + "127.0.0.1").distinct()
         val httpPort = port
         val httpsPortWanted = if (port == 0) 0 else port + 1
-        val material = ensureCert()
+        val material = ensureCert(boundIps)
         runtime.lanAddress = lan
         runtime.cert = material
 
@@ -1537,17 +1901,18 @@ class LanServer(private val repo: LibraryRepository) : LanController {
             reelisleModule(repo, service, runtime, cast = castService)
         }
 
+        val tlsAttempt = build(withTls = true)
         val started = try {
-            build(withTls = true).start(wait = false)
+            tlsAttempt.start(wait = false)
         } catch (e: Exception) {
             // TLS bind failure (e.g. https port taken) must not kill the HTTP
-            // compatibility listener; the UI surfaces httpsPort=0 as a warning.
+            // compatibility listener; the UI surfaces httpsPort=0 as a warning
+            // and httpsBaseUrl() goes null so no QR points at the dead port.
+            // Stop the half-started attempt first or its HTTP connectors may
+            // keep the port the fallback needs.
             System.err.println("ReelIsle HTTPS listener failed, HTTP only: ${e.message}")
-            try {
-                build(withTls = false).start(wait = false)
-            } catch (e2: Exception) {
-                throw e2
-            }
+            runCatching { tlsAttempt.stop(gracePeriodMillis = 100L, timeoutMillis = 1_000L) }
+            build(withTls = false).start(wait = false)
         }
         server = started
         val resolved = runCatching {

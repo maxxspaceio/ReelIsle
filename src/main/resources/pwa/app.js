@@ -22,6 +22,7 @@ var state = {
   canUpload: false,
   summary: null,
   assets: [],
+  listGeneration: 0,
   offset: 0,
   hasMore: false,
   loading: false,
@@ -108,11 +109,24 @@ function api(path, options) {
   });
 }
 
+function clearLocalPairingData() {
+  // Revoked/disconnected: offline favourites, cached images and upload
+  // resume records belong to the old pairing and must not linger.
+  try { localStorage.removeItem(FAVORITES_SNAPSHOT_KEY); } catch (e) { /* ignore */ }
+  try { localStorage.removeItem(UPLOAD_RESUME_KEY); } catch (e) { /* ignore */ }
+  if ('caches' in window) {
+    caches.delete(FAVORITES_CACHE).catch(function () { /* ignore */ });
+  }
+  state.assets = [];
+  state.summary = null;
+}
+
 function onUnauthorized() {
   state.token = '';
   state.device = null;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(DEVICE_KEY);
+  clearLocalPairingData();
   stopEvents();
   showPair('配对已失效，请重新扫码或输入配对码。');
 }
@@ -287,6 +301,8 @@ function assetsUrl(offset, limit) {
 }
 
 function reloadAssets() {
+  state.listGeneration++;
+  state.loading = false;
   state.assets = [];
   state.offset = 0;
   state.hasMore = true;
@@ -296,17 +312,22 @@ function reloadAssets() {
 
 function loadMore() {
   if (state.loading || !state.hasMore || !state.token) return Promise.resolve();
+  var generation = state.listGeneration;
   state.loading = true;
   $('gridLoading').hidden = false;
   return api(assetsUrl(state.offset, 90)).then(function (data) {
+    if (generation !== state.listGeneration) return; // stale page: filter changed
     state.assets = state.assets.concat(data.items || []);
     state.offset = data.nextOffset != null ? data.nextOffset : state.assets.length;
     state.hasMore = !!data.hasMore;
-    if (state.filter.favorite && state.offset <= (data.items || []).length) {
-      saveFavoritesSnapshot(state.assets);
+    if (state.filter.favorite) {
+      // Merge, never shrink: browsing one page must not overwrite a larger
+      // offline snapshot taken by cacheFavorites().
+      mergeFavoritesSnapshot(state.assets);
     }
     renderGrid();
   }).catch(function () {
+    if (generation !== state.listGeneration) return;
     // Offline: favorites fall back to the local snapshot + SW image cache.
     if (state.filter.favorite && !state.assets.length) {
       var snapshot = loadFavoritesSnapshot();
@@ -321,8 +342,10 @@ function loadMore() {
     $('gridEmpty').hidden = state.assets.length > 0;
     if (!state.assets.length) $('gridEmpty').textContent = '无法连接电脑，恢复后会自动刷新。';
   }).then(function () {
-    state.loading = false;
-    $('gridLoading').hidden = true;
+    if (generation === state.listGeneration) {
+      state.loading = false;
+      $('gridLoading').hidden = true;
+    }
   });
 }
 
@@ -505,7 +528,10 @@ function toggleFavorite() {
   if (!asset) return;
   api('/api/v1/assets/' + asset.id + '/favorite', {
     method: 'PUT', body: { favorite: !asset.favorite }
-  }).then(updateDetailAsset).catch(function (err) { toast(err.message || '操作失败'); });
+  }).then(function (updated) {
+    if (updated && !updated.favorite) removeFromFavoritesSnapshot(updated.id);
+    updateDetailAsset(updated);
+  }).catch(function (err) { toast(err.message || '操作失败'); });
 }
 
 function renderRatingColors(asset) {
@@ -705,12 +731,33 @@ function renderUploads() {
   }).join('');
 }
 
+/* SHA-256 via WebCrypto (HTTPS/localhost only). On plain-HTTP LAN origins
+   crypto.subtle is unavailable; uploads then proceed without a declared
+   hash and the desktop falls back to size + content sniffing. */
+function sha256Hex(buffer) {
+  if (!window.crypto || !crypto.subtle) return Promise.resolve(null);
+  return crypto.subtle.digest('SHA-256', buffer).then(function (digest) {
+    return Array.prototype.map.call(new Uint8Array(digest), function (b) {
+      return b.toString(16).padStart(2, '0');
+    }).join('');
+  }).catch(function () { return null; });
+}
+
+function fileSha256(file) {
+  // Whole-file digest binds resume to content. Very large files skip it to
+  // avoid holding a second copy in memory; per-chunk hashes still apply.
+  if (file.size > 256 * 1024 * 1024 || !file.arrayBuffer) return Promise.resolve(null);
+  return Promise.resolve().then(function () { return file.arrayBuffer(); })
+    .then(sha256Hex).catch(function () { return null; });
+}
+
 function putChunk(uploadId, index, blob, onProgress) {
   return new Promise(function (resolve, reject) {
     var xhr = new XMLHttpRequest();
     xhr.open('PUT', '/api/v1/uploads/' + encodeURIComponent(uploadId) + '/chunks/' + index);
     if (state.token) xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    if (blob._sha256) xhr.setRequestHeader('X-Chunk-Sha256', blob._sha256);
     xhr.upload.onprogress = function (e) {
       if (e.lengthComputable) onProgress(e.loaded);
     };
@@ -733,22 +780,35 @@ function uploadOne(item) {
   renderUploads();
   var map = resumeMap();
   var key = resumeKey(file);
-  var sessionPromise;
-  if (map[key]) {
-    // Resume: ask the desktop which chunks it already has.
-    sessionPromise = api('/api/v1/uploads/' + encodeURIComponent(map[key]))
+  var createSession = function (hash) {
+    return api('/api/v1/uploads', {
+      method: 'POST',
+      body: { fileName: file.name, sizeBytes: file.size, sha256: hash || undefined }
+    });
+  };
+  var sessionPromise = fileSha256(file).then(function (hash) {
+    item.sha256 = hash;
+    if (!map[key]) return createSession(hash);
+    // Resume: ask the desktop which chunks it already has. The stored
+    // session is only reused when its declared hash matches this file's
+    // content — same name/size/mtime with different bytes starts fresh
+    // (and the stale session is aborted server-side).
+    return api('/api/v1/uploads/' + encodeURIComponent(map[key]))
       .catch(function () { return null; })
       .then(function (existing) {
-        if (existing && existing.sizeBytes === file.size) return existing;
-        return api('/api/v1/uploads', {
-          method: 'POST', body: { fileName: file.name, sizeBytes: file.size }
-        });
+        var reusable = existing && existing.sizeBytes === file.size &&
+          (!hash || existing.sha256 === hash);
+        if (reusable) return existing;
+        var staleId = map[key];
+        delete map[key];
+        saveResumeMap(map);
+        var abortStale = staleId
+          ? api('/api/v1/uploads/' + encodeURIComponent(staleId), { method: 'DELETE' })
+              .catch(function () { /* already gone */ })
+          : Promise.resolve();
+        return abortStale.then(function () { return createSession(hash); });
       });
-  } else {
-    sessionPromise = api('/api/v1/uploads', {
-      method: 'POST', body: { fileName: file.name, sizeBytes: file.size }
-    });
-  }
+  });
   return sessionPromise.then(function (session) {
     map[key] = session.uploadId;
     saveResumeMap(map);
@@ -759,6 +819,11 @@ function uploadOne(item) {
     var sendChunk = function (index) {
       var start = index * session.chunkSize;
       var blob = file.slice(start, Math.min(file.size, start + session.chunkSize));
+      var hashed = (blob.arrayBuffer
+        ? Promise.resolve().then(function () { return blob.arrayBuffer(); }).then(sha256Hex)
+        : Promise.resolve(null)).then(function (hex) {
+        if (hex) blob._sha256 = hex;
+      }).catch(function () { /* hash is best-effort */ });
       var attempt = function (tries) {
         return putChunk(session.uploadId, index, blob, function (loaded) {
           item.progress = Math.min(0.99, (doneBytes + loaded) / file.size);
@@ -775,7 +840,8 @@ function uploadOne(item) {
           throw err;
         });
       };
-      return attempt(1).then(function () { doneBytes += blob.size; });
+      return hashed.then(function () { return attempt(1); })
+        .then(function () { doneBytes += blob.size; });
     };
     for (var i = 0; i < session.chunkCount; i++) {
       (function (index) {
@@ -815,6 +881,16 @@ function uploadOne(item) {
   });
 }
 
+/* Uploads run strictly one at a time: parallel completes racing for the
+   same target name (and saturating the LAN link) help nobody. */
+var uploadQueue = Promise.resolve();
+function enqueueUpload(item) {
+  uploadQueue = uploadQueue
+    .then(function () { return uploadOne(item); })
+    .catch(function () { /* one failure must not stall the queue */ });
+  return uploadQueue;
+}
+
 function queueUploads(files) {
   if (!state.canUpload) {
     toast('未开启上传权限，请先在电脑上为这台设备开启');
@@ -825,8 +901,22 @@ function queueUploads(files) {
     var item = { file: file, status: 'queued', progress: 0, message: '排队中…' };
     uploadItems.push(item);
     renderUploads();
-    uploadOne(item);
+    enqueueUpload(item);
   });
+}
+
+/* Removing a failed upload also aborts its server session (DELETE), so
+   partial chunks do not sit on the desktop until expiry. */
+function discardUpload(item) {
+  var map = resumeMap();
+  var key = resumeKey(item.file);
+  var uploadId = map[key];
+  if (uploadId) {
+    delete map[key];
+    saveResumeMap(map);
+    api('/api/v1/uploads/' + encodeURIComponent(uploadId), { method: 'DELETE' })
+      .catch(function () { /* session may already be gone/expired */ });
+  }
 }
 
 /* ---------------- Favorites offline cache ---------------- */
@@ -854,6 +944,31 @@ function saveFavoritesSnapshot(items) {
       savedAt: Date.now(), items: items.slice(0, FAVORITES_MAX_ITEMS)
     }));
   } catch (e) { /* quota: snapshot is best-effort */ }
+}
+
+/* Browsing favourites merges into the offline snapshot instead of replacing
+   it: a 90-item first page must not shrink a 200-item cached snapshot.
+   Only cacheFavorites() (authoritative full fetch) replaces it. */
+function mergeFavoritesSnapshot(items) {
+  var existing = loadFavoritesSnapshot();
+  if (!existing || !existing.items.length) {
+    saveFavoritesSnapshot(items);
+    return;
+  }
+  var byId = {};
+  existing.items.forEach(function (a) { byId[a.id] = a; });
+  items.forEach(function (a) { byId[a.id] = a; });
+  var merged = existing.items.map(function (a) { return byId[a.id]; });
+  items.forEach(function (a) {
+    if (!existing.items.some(function (e) { return e.id === a.id; })) merged.push(a);
+  });
+  saveFavoritesSnapshot(merged);
+}
+
+function removeFromFavoritesSnapshot(assetId) {
+  var existing = loadFavoritesSnapshot();
+  if (!existing) return;
+  saveFavoritesSnapshot(existing.items.filter(function (a) { return a.id !== assetId; }));
 }
 
 function loadFavoritesSnapshot() {
@@ -1066,8 +1181,11 @@ function scheduleRefresh(name, payload) {
   clearTimeout(state.refreshTimer);
   state.refreshTimer = setTimeout(function () {
     if (!state.token) return;
+    var generation = ++state.listGeneration;
+    state.loading = false;
     var keep = Math.max(90, state.assets.length);
     api(assetsUrl(0, Math.min(keep, 500))).then(function (data) {
+      if (generation !== state.listGeneration) return;
       state.assets = data.items || [];
       state.offset = data.nextOffset != null ? data.nextOffset : state.assets.length;
       state.hasMore = !!data.hasMore;
@@ -1238,9 +1356,10 @@ function init() {
   $('uploadList').addEventListener('click', function (e) {
     var retry = e.target.closest('[data-upload-retry]');
     var remove = e.target.closest('[data-upload-remove]');
-    if (retry) uploadOne(uploadItems[Number(retry.dataset.uploadRetry)]);
+    if (retry) enqueueUpload(uploadItems[Number(retry.dataset.uploadRetry)]);
     if (remove) {
-      uploadItems.splice(Number(remove.dataset.uploadRemove), 1);
+      var removed = uploadItems.splice(Number(remove.dataset.uploadRemove), 1)[0];
+      if (removed && removed.status !== 'done') discardUpload(removed);
       renderUploads();
     }
   });
@@ -1259,9 +1378,15 @@ function init() {
 
   $('disconnectButton').addEventListener('click', function () {
     if (!confirm('断开与这台电脑的配对？之后需要重新扫码配对。')) return;
+    var notified = true;
     api('/api/v1/device/self', { method: 'DELETE' })
-      .catch(function () { /* 本地仍清除令牌 */ })
-      .then(function () { onUnauthorized(); toast('已断开配对'); });
+      .catch(function () { notified = false; })
+      .then(function () {
+        onUnauthorized();
+        toast(notified
+          ? '已断开配对，电脑端已撤销这台设备'
+          : '断开未送达电脑：本地已清除配对与缓存，但电脑端可能仍保留这台设备，请在电脑「局域网」页手动撤销');
+      });
   });
 
   window.addEventListener('online', function () {

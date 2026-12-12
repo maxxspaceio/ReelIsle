@@ -1,15 +1,15 @@
 'use strict';
 
 /* 应用壳 + 收藏离线缓存。
-   - 壳：静态资源，断网可打开界面。
+   - 壳：仅白名单静态资源，断网可打开界面。
    - 收藏：仅缓存页面明确写入的收藏缩略图/预览图（Cache API 由页面填充，
      上限在页面侧控制）；视频原文件/转码流永不缓存。
-   - 其余 /api/（列表、原图流、令牌相关）永不缓存，断网时页面用本地收藏
-     快照渲染列表，图片由本 SW 从收藏缓存供图。
+   - 其余一切请求（/api/、证书下载、播放链接页等）只走网络、永不写入缓存，
+     避免令牌相关响应或一次性链接被 SW 留存。
    Service Worker 只在 HTTPS（或 localhost）下生效；HTTP 局域网访问时页面
    会给出降级提示并引导迁移 HTTPS。 */
 
-var SHELL_CACHE = 'reelisle-shell-v2';
+var SHELL_CACHE = 'reelisle-shell-v3';
 var FAVORITES_CACHE = 'reelisle-favorites-v1';
 var SHELL = ['/', '/index.html', '/app.js', '/styles.css', '/manifest.webmanifest',
   '/icon.svg', '/icon-192.png', '/icon-512.png'];
@@ -53,7 +53,9 @@ self.addEventListener('fetch', function (event) {
     );
     return;
   }
-  if (url.pathname.indexOf('/api/') === 0) return; // 其余 API 永不缓存
+
+  // 壳白名单之外的一切（API、证书、播放页、未知路径）：纯网络，不缓存。
+  if (SHELL.indexOf(url.pathname) < 0) return;
 
   if (event.request.mode === 'navigate') {
     event.respondWith(

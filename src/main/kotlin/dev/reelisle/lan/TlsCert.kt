@@ -2,7 +2,6 @@ package dev.reelisle.lan
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.net.InetAddress
 import java.net.NetworkInterface
 import java.nio.file.Files
 import java.nio.file.Path
@@ -60,11 +59,12 @@ class TlsMaterial(
  *
  * Apple trust requirements honoured: SAN present, RSA-2048, SHA-256 signature,
  * validity <= 825 days (we use 800), CA:TRUE so the phone can install it as a
- * root and enable full trust. The certificate covers every current private
- * IPv4 of this machine plus 127.0.0.1 / localhost; when the LAN address
- * changes so a required SAN is missing, or expiry approaches, a fresh
- * certificate is generated on next start (phones must trust it again — the
- * desktop shows the new fingerprint).
+ * root and enable full trust. The certificate covers only the addresses the
+ * LAN listeners actually bind (plus 127.0.0.1 / localhost) — not every
+ * private address the machine happens to have, and not the machine hostname.
+ * When a bound address is missing from the SANs, or expiry approaches, a
+ * fresh certificate is generated (phones must trust it again — the desktop
+ * shows the new fingerprint).
  */
 object TlsCertStore {
     private const val VALID_DAYS = 800L
@@ -87,18 +87,16 @@ object TlsCertStore {
         return out.toList()
     }
 
-    fun requiredDnsNames(): List<String> {
-        val names = linkedSetOf("localhost")
-        runCatching { InetAddress.getLocalHost().hostName }.getOrNull()
-            ?.trim()?.takeIf { it.isNotEmpty() && it.all { c -> c.isLetterOrDigit() || c in ".-_" } }
-            ?.let { host ->
-                names += host
-                if (!host.contains('.')) names += "$host.local"
-            }
-        return names.toList()
-    }
+    /** Only the loopback name; the machine hostname is not a LAN entry point. */
+    fun requiredDnsNames(): List<String> = listOf("localhost")
 
-    fun requiredIps(): List<String> = (localPrivateIpv4s() + "127.0.0.1").distinct()
+    /**
+     * SAN IPs for [boundIps] (the addresses the listeners bind) plus loopback.
+     * With no bound set known yet, loopback only — callers that bind pass
+     * their addresses so the certificate never covers unbound interfaces.
+     */
+    fun requiredIps(boundIps: Collection<String> = emptyList()): List<String> =
+        (boundIps.filter { isPrivateIpv4(it) && it != "127.0.0.1" } + "127.0.0.1").distinct()
 
     /**
      * Loads the persisted certificate, regenerating when missing, corrupt,
@@ -106,16 +104,23 @@ object TlsCertStore {
      * address. [forceRegenerate] always mints a fresh key pair.
      */
     @Synchronized
-    fun loadOrCreate(dataDir: Path, forceRegenerate: Boolean = false): TlsMaterial {
+    fun loadOrCreate(
+        dataDir: Path,
+        forceRegenerate: Boolean = false,
+        boundIps: Collection<String> = emptyList(),
+    ): TlsMaterial {
+        val wantedIps = requiredIps(boundIps)
         if (!forceRegenerate) {
             load(dataDir)?.let { existing ->
-                val missingIp = requiredIps().any { it !in existing.info.sanIps }
+                // Missing-SAN check looks only at addresses we will bind;
+                // unrelated interfaces appearing must not churn the cert.
+                val missingIp = wantedIps.any { it !in existing.info.sanIps }
                 if (!existing.info.expired && !existing.info.expiresSoon && !missingIp) {
                     return existing
                 }
             }
         }
-        val material = generate(requiredDnsNames(), requiredIps())
+        val material = generate(requiredDnsNames(), wantedIps)
         persist(dataDir, material)
         return material
     }

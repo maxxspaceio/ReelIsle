@@ -8,19 +8,27 @@ import java.net.MulticastSocket
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * Internal DLNA device record. [controlUrl]/[location] are server-side only:
+ * the LAN API maps this to a DTO without them, so a paired phone never learns
+ * (or can be tricked into using) renderer control endpoints.
+ */
 @Serializable
 data class CastDevice(
     val id: String,
     val name: String,
     val manufacturer: String? = null,
     val model: String? = null,
-    /** AVTransport SOAP control URL (LAN address of the TV). */
+    /** AVTransport SOAP control URL (LAN address of the TV). Never sent to phones. */
     val controlUrl: String,
     val location: String,
+    /** SSDP source address the description was fetched for; control URL must match it. */
+    val sourceIp: String? = null,
 )
 
 data class CastLink(
@@ -29,6 +37,9 @@ data class CastLink(
     val preset: String?,
     val expiresAtMs: Long,
 )
+
+/** One SSDP response: description [location] plus the UDP source that sent it. */
+internal data class SsdpHit(val location: String, val sourceIp: String?)
 
 /**
  * DLNA/UPnP casting: SSDP discovery of MediaRenderer devices plus AVTransport
@@ -43,12 +54,20 @@ data class CastLink(
  * Media URLs handed to a TV carry a scoped, expiring token (one asset, a few
  * hours) because TVs cannot present the paired-device credential, and use
  * plain HTTP because renderers generally cannot trust a self-signed cert.
+ *
+ * SSRF boundary: SSDP LOCATION / URLBase / controlURL values are attacker
+ * controlled (any LAN host can answer M-SEARCH). Every URL we fetch or POST
+ * to must be plain http, a literal RFC1918 IPv4 (no DNS names, no loopback,
+ * no link-local, no userinfo), and on the same host or /24 as the SSDP
+ * source. Responses are capped at 256 KiB and redirects are never followed.
  */
 class CastService {
     private val links = ConcurrentHashMap<String, CastLink>()
     private val random = SecureRandom()
+    private val discoverLock = Any()
     @Volatile private var cachedDevices: List<CastDevice> = emptyList()
     @Volatile private var cachedAt: Long = 0
+    @Volatile private var lastSearchAt: Long = 0
 
     fun createLink(assetId: Long, preset: String?, ttlMs: Long = 4 * 3600_000): CastLink {
         val bytes = ByteArray(24).also { random.nextBytes(it) }
@@ -71,22 +90,47 @@ class CastService {
         return link
     }
 
-    /** SSDP discovery; returns cached results for 30s unless [force]. */
+    /** Drops a play link (e.g. a failed DLNA push must not leave a live token). */
+    fun revokeLink(token: String?) {
+        if (!token.isNullOrBlank()) links.remove(token)
+    }
+
+    /** Drops every play link for [assetId] (asset trashed / removed). */
+    fun revokeLinksForAsset(assetId: Long) {
+        links.entries.removeIf { it.value.assetId == assetId }
+    }
+
+    /**
+     * SSDP discovery. Single-flight: concurrent callers share one search.
+     * Non-forced calls reuse a 30s cache; even forced searches are rate
+     * limited to one per [MIN_SEARCH_INTERVAL_MS] so a phone cannot make the
+     * desktop flood the LAN with M-SEARCH / description fetches.
+     */
     fun discover(force: Boolean = false, timeoutMs: Int = 3000): List<CastDevice> {
-        val now = System.currentTimeMillis()
-        if (!force && now - cachedAt < 30_000 && cachedDevices.isNotEmpty()) {
-            return cachedDevices
+        synchronized(discoverLock) {
+            val now = System.currentTimeMillis()
+            if (!force && now - cachedAt < 30_000 && cachedDevices.isNotEmpty()) {
+                return cachedDevices
+            }
+            if (now - lastSearchAt < MIN_SEARCH_INTERVAL_MS && cachedAt > 0) {
+                return cachedDevices
+            }
+            lastSearchAt = now
+            val hits = ssdpSearch(timeoutMs)
+                .filter { validateDlnaUrl(it.location, it.sourceIp) }
+                .distinctBy { it.location }
+                .take(MAX_DESCRIPTION_FETCHES)
+            val devices = hits.mapNotNull { hit ->
+                runCatching {
+                    val xml = httpGet(hit.location, hit.sourceIp, timeoutMs = 2500)
+                        ?: return@runCatching null
+                    parseDescription(xml, hit.location, hit.sourceIp)
+                }.getOrNull()
+            }.distinctBy { it.controlUrl }
+            cachedDevices = devices
+            cachedAt = System.currentTimeMillis()
+            return devices
         }
-        val locations = ssdpSearch(timeoutMs)
-        val devices = locations.mapNotNull { location ->
-            runCatching {
-                val xml = httpGet(location, timeoutMs = 2500) ?: return@runCatching null
-                parseDescription(xml, location)
-            }.getOrNull()
-        }.distinctBy { it.controlUrl }
-        cachedDevices = devices
-        cachedAt = now
-        return devices
     }
 
     fun deviceById(id: String): CastDevice? =
@@ -95,8 +139,9 @@ class CastService {
 
     /** Pushes [mediaUrl] to the renderer and starts playback. */
     fun play(device: CastDevice, mediaUrl: String, title: String, mimeType: String): Boolean {
+        if (!validateDlnaUrl(device.controlUrl, device.sourceIp)) return false
         val setUri = soapAction(
-            device.controlUrl, "SetAVTransportURI",
+            device, "SetAVTransportURI",
             """
             <InstanceID>0</InstanceID>
             <CurrentURI>${xmlEscape(mediaUrl)}</CurrentURI>
@@ -105,20 +150,22 @@ class CastService {
         )
         if (!setUri) return false
         return soapAction(
-            device.controlUrl, "Play",
+            device, "Play",
             "<InstanceID>0</InstanceID><Speed>1</Speed>",
         )
     }
 
-    fun stop(device: CastDevice): Boolean =
-        soapAction(device.controlUrl, "Stop", "<InstanceID>0</InstanceID>")
+    fun stop(device: CastDevice): Boolean {
+        if (!validateDlnaUrl(device.controlUrl, device.sourceIp)) return false
+        return soapAction(device, "Stop", "<InstanceID>0</InstanceID>")
+    }
 
     // ------------------------------------------------------------------
     // SSDP + description parsing + SOAP (internal for tests)
     // ------------------------------------------------------------------
 
-    internal fun ssdpSearch(timeoutMs: Int): List<String> {
-        val locations = linkedSetOf<String>()
+    internal fun ssdpSearch(timeoutMs: Int): List<SsdpHit> {
+        val hits = linkedMapOf<String, SsdpHit>()
         val request = (
             "M-SEARCH * HTTP/1.1\r\n" +
                 "HOST: 239.255.255.250:1900\r\n" +
@@ -134,7 +181,7 @@ class CastService {
                 socket.send(DatagramPacket(request, request.size, group, 1900))
                 val deadline = System.currentTimeMillis() + timeoutMs
                 val buffer = ByteArray(4096)
-                while (System.currentTimeMillis() < deadline) {
+                while (System.currentTimeMillis() < deadline && hits.size < MAX_DESCRIPTION_FETCHES) {
                     val packet = DatagramPacket(buffer, buffer.size)
                     try {
                         socket.receive(packet)
@@ -145,16 +192,24 @@ class CastService {
                     val location = text.lineSequence()
                         .firstOrNull { it.startsWith("LOCATION:", ignoreCase = true) }
                         ?.substringAfter(':')?.trim()
-                    if (!location.isNullOrEmpty()) locations += location
+                    val sourceIp = packet.address?.hostAddress
+                    if (!location.isNullOrEmpty()) {
+                        hits.putIfAbsent(location, SsdpHit(location, sourceIp))
+                    }
                 }
             }
         } catch (e: Exception) {
             // No multicast route (VM/container): discovery honestly returns empty.
         }
-        return locations.toList()
+        return hits.values.toList()
     }
 
-    internal fun parseDescription(xml: String, location: String): CastDevice? {
+    internal fun parseDescription(
+        xml: String,
+        location: String,
+        sourceIp: String? = null,
+    ): CastDevice? {
+        if (!validateDlnaUrl(location, sourceIp)) return null
         fun tag(name: String): String? =
             Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL)
                 .find(xml)?.groupValues?.get(1)?.trim()
@@ -168,11 +223,20 @@ class CastService {
             .find(avTransport)?.groupValues?.get(1)?.trim()?.let { xmlUnescape(it) }
             ?: return null
         val base = tag("URLBase") ?: location
+        // URLBase is attacker controlled too: it must pass the same checks and
+        // stay on the description host's subnet before we resolve against it.
+        if (!validateDlnaUrl(base, sourceIp)) return null
         val controlUrl = runCatching {
             URI(base).resolve(controlPath).toString()
-        }.getOrDefault(controlPath)
+        }.getOrNull() ?: return null
+        if (!validateDlnaUrl(controlUrl, sourceIp)) return null
         val name = tag("friendlyName") ?: tag("modelName") ?: "DLNA 设备"
-        val id = Integer.toHexString(controlUrl.hashCode())
+        // Stable id: hash of the device UDN when present, else of the control
+        // URL. (String.hashCode is 32-bit and collision-prone across devices.)
+        val idSeed = tag("UDN") ?: controlUrl
+        val id = MessageDigest.getInstance("SHA-256")
+            .digest(idSeed.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }.take(16)
         return CastDevice(
             id = id,
             name = name,
@@ -180,6 +244,7 @@ class CastService {
             model = tag("modelName"),
             controlUrl = controlUrl,
             location = location,
+            sourceIp = sourceIp,
         )
     }
 
@@ -207,13 +272,15 @@ class CastService {
             inner +
             """</u:$action></s:Body></s:Envelope>"""
 
-    private fun soapAction(controlUrl: String, action: String, inner: String): Boolean =
-        runCatching {
-            val conn = URL(controlUrl).openConnection() as HttpURLConnection
+    private fun soapAction(device: CastDevice, action: String, inner: String): Boolean {
+        if (!validateDlnaUrl(device.controlUrl, device.sourceIp)) return false
+        return runCatching {
+            val conn = URL(device.controlUrl).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.connectTimeout = 3000
             conn.readTimeout = 5000
             conn.doOutput = true
+            conn.instanceFollowRedirects = false
             conn.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
             conn.setRequestProperty(
                 "SOAPAction",
@@ -223,20 +290,85 @@ class CastService {
             conn.setRequestProperty("Content-Length", body.size.toString())
             conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
-            runCatching { conn.inputStream?.close() }
+            // Drain at most the cap; a renderer cannot stream unbounded data at us.
+            runCatching {
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                stream?.use { readLimited(it, MAX_RESPONSE_BYTES) }
+            }
             code in 200..299
         }.getOrDefault(false)
+    }
 
-    private fun httpGet(url: String, timeoutMs: Int): String? = runCatching {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs
-        conn.setRequestProperty("User-Agent", "ReelIsle/0.1 UPnP/1.0")
-        if (conn.responseCode !in 200..299) return null
-        conn.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
-    }.getOrNull()
+    private fun httpGet(url: String, sourceIp: String?, timeoutMs: Int): String? {
+        if (!validateDlnaUrl(url, sourceIp)) return null
+        return runCatching {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "ReelIsle/0.1 UPnP/1.0")
+            if (conn.responseCode !in 200..299) return null
+            if (conn.contentLengthLong > MAX_RESPONSE_BYTES) return null
+            val bytes = conn.inputStream.use { readLimited(it, MAX_RESPONSE_BYTES) }
+                ?: return null
+            String(bytes, Charsets.UTF_8)
+        }.getOrNull()
+    }
 
     companion object {
+        /** Description / SOAP responses larger than this are rejected unread. */
+        const val MAX_RESPONSE_BYTES = 256 * 1024
+        const val MIN_SEARCH_INTERVAL_MS = 5_000L
+        const val MAX_DESCRIPTION_FETCHES = 32
+
+        /** Reads at most [limit] bytes; null when the stream is longer. */
+        internal fun readLimited(input: java.io.InputStream, limit: Int): ByteArray? {
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (out.size() + read > limit) return null
+                out.write(buffer, 0, read)
+            }
+            return out.toByteArray()
+        }
+
+        /** Literal RFC1918 IPv4 octets, or null (loopback/link-local/public/hostname). */
+        internal fun privateIpv4Octets(host: String?): List<Int>? {
+            if (host.isNullOrEmpty()) return null
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            // Reject leading-zero / signed forms some parsers reinterpret.
+            if (parts.any { it.isEmpty() || (it.length > 1 && it.startsWith("0")) }) return null
+            val octets = parts.map { it.toIntOrNull() ?: return null }
+            if (octets.any { it !in 0..255 }) return null
+            val (a, b) = octets[0] to octets[1]
+            val isPrivate = a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
+            return if (isPrivate) octets else null
+        }
+
+        /**
+         * SSRF gate for every DLNA URL we fetch or POST to: http only, literal
+         * RFC1918 host (no DNS, so no rebinding), no userinfo, sane port, and
+         * — when the SSDP source is known — the host equals that source or
+         * shares its /24.
+         */
+        fun validateDlnaUrl(url: String?, sourceIp: String?): Boolean {
+            if (url.isNullOrBlank() || url.length > 2048) return false
+            val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("http", ignoreCase = true)) return false
+            if (uri.userInfo != null) return false
+            if (uri.fragment != null) return false
+            if (uri.port != -1 && uri.port !in 1..65535) return false
+            val host = privateIpv4Octets(uri.host) ?: return false
+            if (sourceIp != null) {
+                val source = privateIpv4Octets(sourceIp) ?: return false
+                if (host != source && host.take(3) != source.take(3)) return false
+            }
+            return true
+        }
+
         fun xmlEscape(text: String): String = text
             .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             .replace("\"", "&quot;").replace("'", "&apos;")

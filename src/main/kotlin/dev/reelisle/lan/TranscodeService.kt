@@ -44,6 +44,11 @@ data class TranscodeJob(
     val fileName: String = "",
     val createdAt: Long = 0,
     val queuePosition: Int = 0,
+    /** Owning paired device; null for desktop-started jobs. LAN clients only
+     *  ever see/control their own jobs. */
+    val deviceId: Long? = null,
+    /** When a terminal status was reached, for TTL eviction. */
+    val finishedAt: Long = 0,
 ) {
     val done: Boolean get() = status == "done"
 }
@@ -64,6 +69,8 @@ class TranscodeService(
     private val dataDir: Path,
     private val ffmpegPath: String = "ffmpeg",
     private val maxConcurrent: Int = 1,
+    private val maxCacheBytes: Long = MAX_CACHE_BYTES,
+    private val terminalTtlMs: Long = TERMINAL_TTL_MS,
 ) : AutoCloseable {
 
     constructor(repo: LibraryRepository) : this(repo.dataDir)
@@ -95,12 +102,126 @@ class TranscodeService(
         return Files.isRegularFile(f) && runCatching { Files.size(f) > 0 }.getOrDefault(false)
     }
 
+    private fun fingerprintFile(assetId: Long, preset: TranscodePreset): Path =
+        cacheDir.resolve("${cachedFile(assetId, preset).fileName}.meta")
+
+    /**
+     * Cache validity against the *current* source fingerprint (size + mtime
+     * recorded in a sidecar at transcode time). A replaced/edited source — or
+     * a legacy cache with no sidecar — is stale and must be re-transcoded
+     * rather than served.
+     */
+    fun isCached(asset: Asset, preset: TranscodePreset = TranscodePreset.BALANCED): Boolean {
+        if (!isCached(asset.id, preset)) return false
+        val meta = runCatching {
+            Files.readString(fingerprintFile(asset.id, preset)).trim().split(':')
+        }.getOrNull() ?: return false
+        if (meta.size != 2) return false
+        return meta[0].toLongOrNull() == asset.sizeBytes &&
+            meta[1].toLongOrNull() == asset.mtimeMs
+    }
+
+    private fun writeFingerprint(asset: Asset, preset: TranscodePreset) {
+        runCatching {
+            Files.writeString(
+                fingerprintFile(asset.id, preset),
+                "${asset.sizeBytes}:${asset.mtimeMs}",
+            )
+        }
+    }
+
+    /**
+     * Removes every cached preset for [assetId] and drops/cancels its jobs
+     * (asset trashed: LAN must not keep serving its transcoded bytes).
+     */
+    fun purgeAsset(assetId: Long) {
+        TranscodePreset.values().forEach { preset ->
+            runCatching { Files.deleteIfExists(cachedFile(assetId, preset)) }
+            runCatching { Files.deleteIfExists(fingerprintFile(assetId, preset)) }
+        }
+        val doomed = jobs.values.filter { it.assetId == assetId }.map { it.jobId }
+        doomed.forEach { jobId ->
+            controlRequests[jobId] = "cancel"
+            processes[jobId]?.destroyForcibly()
+        }
+        synchronized(lock) {
+            doomed.forEach { jobId ->
+                jobs.remove(jobId); assetsByJob.remove(jobId)
+                order.remove(jobId); lastEmittedProgress.remove(jobId)
+            }
+        }
+    }
+
+    /** Evicts oldest cache files (by mtime) until under [maxCacheBytes]. */
+    fun evictCacheIfNeeded(keep: Path? = null) {
+        runCatching {
+            if (!Files.isDirectory(cacheDir)) return
+            val files = Files.list(cacheDir).use { stream ->
+                stream.filter {
+                    Files.isRegularFile(it) && it.fileName.toString().endsWith(".mp4") &&
+                        !it.fileName.toString().contains(".tmp-")
+                }.toList()
+            }
+            var total = files.sumOf { runCatching { Files.size(it) }.getOrDefault(0) }
+            if (total <= maxCacheBytes) return
+            val oldestFirst = files.sortedBy {
+                runCatching { Files.getLastModifiedTime(it).toMillis() }.getOrDefault(0)
+            }
+            for (file in oldestFirst) {
+                if (total <= maxCacheBytes) break
+                if (keep != null && file == keep) continue
+                val size = runCatching { Files.size(file) }.getOrDefault(0)
+                if (Files.deleteIfExists(file)) {
+                    total -= size
+                    runCatching {
+                        Files.deleteIfExists(cacheDir.resolve("${file.fileName}.meta"))
+                    }
+                }
+            }
+        }
+    }
+
+    /** Drops terminal jobs past their TTL and caps retained job history. */
+    fun pruneTerminalJobs() {
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val expired = order.mapNotNull { jobs[it] }.filter { job ->
+                job.status in TERMINAL_STATUSES &&
+                    (job.finishedAt.takeIf { it > 0 } ?: job.createdAt)
+                        .let { it > 0 && now - it > terminalTtlMs }
+            }.map { it.jobId }
+            expired.forEach { jobId ->
+                jobs.remove(jobId); assetsByJob.remove(jobId)
+                order.remove(jobId); lastEmittedProgress.remove(jobId)
+                controlRequests.remove(jobId)
+            }
+            // Hard cap on history even inside the TTL.
+            while (order.size > MAX_RETAINED_JOBS) {
+                val oldestTerminal = order.firstOrNull {
+                    jobs[it]?.status in TERMINAL_STATUSES
+                } ?: break
+                jobs.remove(oldestTerminal); assetsByJob.remove(oldestTerminal)
+                order.remove(oldestTerminal); lastEmittedProgress.remove(oldestTerminal)
+            }
+        }
+    }
+
     fun job(jobId: String): TranscodeJob? = jobs[jobId]?.let { withPosition(it) }
 
     /** All jobs, newest first, with queue positions filled in. */
-    fun jobs(): List<TranscodeJob> = synchronized(lock) {
-        order.asReversed().mapNotNull { jobs[it] }.map { withPositionLocked(it) }
+    fun jobs(): List<TranscodeJob> {
+        pruneTerminalJobs()
+        return synchronized(lock) {
+            order.asReversed().mapNotNull { jobs[it] }.map { withPositionLocked(it) }
+        }
     }
+
+    /** Jobs owned by one paired device (LAN view); desktop jobs stay hidden. */
+    fun jobsForDevice(deviceId: Long): List<TranscodeJob> =
+        jobs().filter { it.deviceId == deviceId }
+
+    fun jobForDevice(jobId: String, deviceId: Long): TranscodeJob? =
+        job(jobId)?.takeIf { it.deviceId == deviceId }
 
     private fun withPosition(job: TranscodeJob): TranscodeJob = synchronized(lock) {
         withPositionLocked(job)
@@ -117,12 +238,18 @@ class TranscodeService(
      * Enqueues (or reuses) a transcode for [asset] at [preset]. Returns
      * immediately: "done" when cached, the in-flight job when one exists.
      */
-    fun start(asset: Asset, preset: TranscodePreset = TranscodePreset.BALANCED): TranscodeJob {
-        if (isCached(asset.id, preset)) {
+    fun start(
+        asset: Asset,
+        preset: TranscodePreset = TranscodePreset.BALANCED,
+        deviceId: Long? = null,
+    ): TranscodeJob {
+        pruneTerminalJobs()
+        if (isCached(asset, preset)) {
+            val now = System.currentTimeMillis()
             val done = TranscodeJob(
                 newJobId(), asset.id, "done", 1.0,
                 preset = preset.id, fileName = asset.fileName,
-                createdAt = System.currentTimeMillis(),
+                createdAt = now, deviceId = deviceId, finishedAt = now,
             )
             synchronized(lock) { jobs[done.jobId] = done; order += done.jobId }
             emit(done)
@@ -133,11 +260,34 @@ class TranscodeService(
                 it.assetId == asset.id && it.preset == preset.id &&
                     it.status in setOf("queued", "running", "paused")
             }
-            if (existing != null) return withPositionLocked(existing)
+            if (existing != null && (deviceId == null || existing.deviceId == deviceId)) {
+                return withPositionLocked(existing)
+            }
+            if (existing != null && existing.deviceId == null && deviceId != null) {
+                // Desktop-started work for the same asset: adopt visibility
+                // instead of queueing a duplicate transcode. A job owned by
+                // another device is never handed out; this device queues its
+                // own (it will finish instantly from cache).
+                val adopted = existing.copy(deviceId = deviceId)
+                jobs[existing.jobId] = adopted
+                return withPositionLocked(adopted)
+            }
+            val active = order.mapNotNull { jobs[it] }
+                .filter { it.status in setOf("queued", "running", "paused") }
+            if (active.size >= MAX_ACTIVE_JOBS) {
+                throw IllegalStateException("转码队列已满（最多 $MAX_ACTIVE_JOBS 个），请稍后再试")
+            }
+            if (deviceId != null &&
+                active.count { it.deviceId == deviceId } >= MAX_ACTIVE_JOBS_PER_DEVICE
+            ) {
+                throw IllegalStateException(
+                    "该设备同时进行的转码过多（最多 $MAX_ACTIVE_JOBS_PER_DEVICE 个）",
+                )
+            }
             val job = TranscodeJob(
                 newJobId(), asset.id, "queued", 0.0,
                 preset = preset.id, fileName = asset.fileName,
-                createdAt = System.currentTimeMillis(),
+                createdAt = System.currentTimeMillis(), deviceId = deviceId,
             )
             jobs[job.jobId] = job
             order += job.jobId
@@ -150,6 +300,7 @@ class TranscodeService(
 
     /** pause | resume | cancel | retry. Returns the updated job, or null. */
     fun control(jobId: String, action: String): TranscodeJob? {
+        pruneTerminalJobs()
         val job = jobs[jobId] ?: return null
         when (action) {
             "pause" -> when (job.status) {
@@ -162,11 +313,14 @@ class TranscodeService(
             }
             "resume" -> {
                 if (job.status != "paused") return withPosition(job)
-                update(jobId) { it.copy(status = "queued", progress = 0.0, error = null) }
+                controlRequests.remove(jobId)
+                update(jobId) { it.copy(status = "queued", progress = 0.0, error = null, finishedAt = 0) }
                 synchronized(lock) { pumpLocked() }
             }
             "cancel" -> when (job.status) {
-                "queued", "paused" -> update(jobId) { it.copy(status = "cancelled", progress = 0.0) }
+                "queued", "paused" -> update(jobId) {
+                    it.copy(status = "cancelled", progress = 0.0, finishedAt = System.currentTimeMillis())
+                }
                 "running" -> {
                     controlRequests[jobId] = "cancel"
                     processes[jobId]?.destroyForcibly()
@@ -176,16 +330,32 @@ class TranscodeService(
             "retry" -> {
                 if (job.status !in setOf("failed", "cancelled")) return withPosition(job)
                 val asset = assetsByJob[jobId] ?: return withPosition(job)
-                if (isCached(asset.id, TranscodePreset.fromId(job.preset))) {
-                    update(jobId) { it.copy(status = "done", progress = 1.0, error = null) }
+                controlRequests.remove(jobId)
+                if (isCached(asset, TranscodePreset.fromId(job.preset))) {
+                    update(jobId) {
+                        it.copy(status = "done", progress = 1.0, error = null, finishedAt = System.currentTimeMillis())
+                    }
                 } else {
-                    update(jobId) { it.copy(status = "queued", progress = 0.0, error = null) }
+                    update(jobId) { it.copy(status = "queued", progress = 0.0, error = null, finishedAt = 0) }
                     synchronized(lock) { pumpLocked() }
                 }
             }
             else -> return null
         }
         return jobs[jobId]?.let { withPosition(it) }
+    }
+
+    /** [control] restricted to the owning device; null when not theirs. */
+    fun controlForDevice(jobId: String, action: String, deviceId: Long): TranscodeJob? {
+        if (jobs[jobId]?.deviceId != deviceId) return null
+        return control(jobId, action)
+    }
+
+    /** Cancels queued/paused and running jobs of a revoked device. */
+    fun cancelJobsForDevice(deviceId: Long) {
+        jobs.values.filter {
+            it.deviceId == deviceId && it.status in setOf("queued", "running", "paused")
+        }.forEach { control(it.jobId, "cancel") }
     }
 
     /** Caller holds [lock]. Starts queued jobs while a slot is free. */
@@ -212,8 +382,14 @@ class TranscodeService(
                 when {
                     it.status == "done" -> it
                     control == "pause" -> it.copy(status = "paused", progress = 0.0, error = null)
-                    control == "cancel" -> it.copy(status = "cancelled", progress = 0.0, error = null)
-                    else -> it.copy(status = "failed", error = e.message ?: "转码失败")
+                    control == "cancel" -> it.copy(
+                        status = "cancelled", progress = 0.0, error = null,
+                        finishedAt = System.currentTimeMillis(),
+                    )
+                    else -> it.copy(
+                        status = "failed", error = e.message ?: "转码失败",
+                        finishedAt = System.currentTimeMillis(),
+                    )
                 }
             }
         } finally {
@@ -232,9 +408,14 @@ class TranscodeService(
         require(Files.isRegularFile(input)) { "源文件不存在" }
         Files.createDirectories(cacheDir)
         val target = cachedFile(asset.id, preset)
-        if (isCached(asset.id, preset)) {
-            update(jobId) { it.copy(status = "done", progress = 1.0, error = null) }
+        if (isCached(asset, preset)) {
+            update(jobId) {
+                it.copy(status = "done", progress = 1.0, error = null, finishedAt = System.currentTimeMillis())
+            }
             return@withContext
+        }
+        if (controlRequests.containsKey(jobId)) {
+            throw IllegalStateException("已按用户操作停止")
         }
         val tmp = cacheDir.resolve("${asset.id}-${preset.id}.tmp-$jobId.mp4")
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
@@ -263,6 +444,9 @@ class TranscodeService(
         }
         val durationUs = asset.durationMs?.takeIf { it > 0 }?.times(1000)
         processes[jobId] = process
+        // Pause/cancel may have landed while ffmpeg was starting (no process
+        // was registered for control() to kill): re-check now that it is.
+        if (controlRequests.containsKey(jobId)) process.destroyForcibly()
         try {
             process.inputStream.bufferedReader().useLines { lines ->
                 for (line in lines) {
@@ -291,7 +475,11 @@ class TranscodeService(
             } catch (e: Exception) {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
             }
-            update(jobId) { it.copy(status = "done", progress = 1.0, error = null) }
+            writeFingerprint(asset, preset)
+            evictCacheIfNeeded(keep = target)
+            update(jobId) {
+                it.copy(status = "done", progress = 1.0, error = null, finishedAt = System.currentTimeMillis())
+            }
         } catch (e: Exception) {
             if (process.isAlive) process.destroyForcibly()
             runCatching { Files.deleteIfExists(tmp) }
@@ -325,6 +513,15 @@ class TranscodeService(
 
     /** Alias for [close], matching LanServer's start/stop vocabulary. */
     fun shutdown() = close()
+
+    companion object {
+        const val MAX_ACTIVE_JOBS = 20
+        const val MAX_ACTIVE_JOBS_PER_DEVICE = 5
+        const val MAX_RETAINED_JOBS = 200
+        const val TERMINAL_TTL_MS = 24L * 3600 * 1000
+        const val MAX_CACHE_BYTES = 2L * 1024 * 1024 * 1024
+        private val TERMINAL_STATUSES = setOf("done", "failed", "cancelled")
+    }
 
     /** Test/diagnostic helper: waits until no queued/running jobs remain. */
     suspend fun awaitIdle(timeoutMs: Long = 30_000) {
