@@ -1817,6 +1817,24 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
     }
 
+    override fun rotateDeviceToken(deviceId: Long): PairResult? = lock.withLock {
+        val device = queryOne(
+            """SELECT id, name, can_delete, paired_at, last_seen_at, revoked_at
+               FROM devices WHERE id=? AND revoked_at IS NULL""",
+            listOf(deviceId),
+        ) { stmt -> mapDevice(stmt) } ?: return null
+        val tokenBytes = ByteArray(32)
+        secureRandom.nextBytes(tokenBytes)
+        val token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes)
+        val now = System.currentTimeMillis()
+        exec(
+            "UPDATE devices SET token_hash=?, last_seen_at=? WHERE id=?",
+            Hashing.sha256Hex(token.toByteArray(Charsets.UTF_8)), now, deviceId,
+        )
+        bump()
+        PairResult(device.copy(lastSeenAt = now), token)
+    }
+
     override fun revokeDevice(deviceId: Long) {
         lock.withLock {
             exec(

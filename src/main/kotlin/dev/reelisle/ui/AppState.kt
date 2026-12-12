@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import dev.reelisle.data.LibraryRepository
+import dev.reelisle.lan.CertInfo
 import dev.reelisle.lan.LanController
 import dev.reelisle.model.Asset
 import dev.reelisle.model.AssetFilter
@@ -80,6 +81,8 @@ class AppState(
 
     var lanRunning by mutableStateOf(lan.running)
     var lanPort by mutableStateOf(lan.port)
+    var lanHttpsPort by mutableStateOf(lan.httpsPort)
+    var certInfo by mutableStateOf<CertInfo?>(null)
     var pairingCode by mutableStateOf<String?>(null)
     var pairingUrl by mutableStateOf<String?>(null)
 
@@ -336,7 +339,7 @@ class AppState(
                     roots = newRoots; tags = newTags; smartFolders = newSmart
                     devices = newDevices; operations = newOps; totalCount = count
                     if (tab.id == t.id) assets = list
-                    lanRunning = lan.running; lanPort = lan.port
+                    lanRunning = lan.running; lanPort = lan.port; lanHttpsPort = lan.httpsPort
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { message = "加载失败：${e.message ?: e.javaClass.simpleName}" }
@@ -557,14 +560,20 @@ class AppState(
         if (lan.running) {
             lan.stop()
             withContext(Dispatchers.Main) {
-                lanRunning = false; pairingCode = null; pairingUrl = null
+                lanRunning = false; lanHttpsPort = 0; pairingCode = null; pairingUrl = null
                 message = "局域网服务已停止"
             }
         } else {
             val port = lan.start()
+            val cert = lan.certInfo()
             withContext(Dispatchers.Main) {
-                lanRunning = lan.running; lanPort = port
-                message = if (lan.running) "局域网服务已启动（端口 $port）" else "局域网服务启动失败"
+                lanRunning = lan.running; lanPort = port; lanHttpsPort = lan.httpsPort
+                certInfo = cert
+                message = when {
+                    !lan.running -> "局域网服务启动失败"
+                    lan.httpsPort > 0 -> "局域网服务已启动（HTTPS 端口 ${lan.httpsPort}）"
+                    else -> "局域网服务已启动，但 HTTPS 端口被占用，仅 HTTP 可用"
+                }
             }
         }
         refresh()
@@ -573,12 +582,39 @@ class AppState(
     fun newPairingCode() = io {
         if (!lan.running) lan.start()
         val code = repo.createPairingCode()
-        val addr = lan.lanAddress()
-        val port = lan.port
+        val cert = lan.certInfo()
+        // Pairing QR points at the HTTPS entry; HTTP stays as compatibility.
+        val base = lan.httpsBaseUrl() ?: lan.httpBaseUrl()
         withContext(Dispatchers.Main) {
-            lanRunning = lan.running; lanPort = port
+            lanRunning = lan.running; lanPort = lan.port; lanHttpsPort = lan.httpsPort
+            certInfo = cert
             pairingCode = code
-            pairingUrl = if (addr != null) "http://$addr:$port/?code=$code" else null
+            pairingUrl = base?.let { "$it/?code=$code" }
+        }
+    }
+
+    fun loadCertInfo() = io {
+        val cert = lan.certInfo()
+        withContext(Dispatchers.Main) { certInfo = cert; lanHttpsPort = lan.httpsPort }
+    }
+
+    fun regenerateCertificate() {
+        confirm = ConfirmReq(
+            "重新生成证书",
+            "新证书会立即生效，已信任旧证书的手机需要重新安装并信任新证书（指纹会变化）。" +
+                "已配对设备与权限不受影响，HTTP 兼容入口仍可用。",
+            "重新生成",
+        ) {
+            io {
+                val cert = lan.regenerateCertificate()
+                withContext(Dispatchers.Main) {
+                    certInfo = cert; lanRunning = lan.running
+                    lanPort = lan.port; lanHttpsPort = lan.httpsPort
+                    pairingCode = null; pairingUrl = null
+                    message = if (cert != null) "证书已重新生成，请让手机重新信任" else "证书生成失败"
+                }
+                refresh()
+            }
         }
     }
 

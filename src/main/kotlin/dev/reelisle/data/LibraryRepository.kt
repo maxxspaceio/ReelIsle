@@ -69,6 +69,8 @@ interface LibraryRepository : AutoCloseable {
     fun devices(): List<DeviceInfo>
     fun setDeviceCanDelete(deviceId: Long, canDelete: Boolean)
     fun revokeDevice(deviceId: Long)
+    /** Rotates the token of an existing device (HTTP->HTTPS migration); null when revoked/unknown. */
+    fun rotateDeviceToken(deviceId: Long): PairResult?
 
     // Backup / export
     fun exportMetadataJson(): String

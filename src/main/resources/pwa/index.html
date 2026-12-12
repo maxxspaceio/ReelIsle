@@ -30,7 +30,15 @@
   </label>
   <button id="pairButton" class="primary-btn" type="button">配对</button>
   <p id="pairError" class="error-text" role="alert" hidden></p>
-  <p class="pair-note">仅在同一局域网内可用。配对后可浏览、看图、播视频、改标签与收藏；删除需在电脑上为这台设备单独开启。</p>
+  <p class="pair-note">仅在同一局域网内可用。配对后可浏览、看图、播视频、改标签与收藏；删除与上传需在电脑上为这台设备单独开启。</p>
+  <div id="pairHttpsBox" class="https-box" hidden>
+    <p id="pairHttpsText"></p>
+    <div class="https-actions">
+      <a id="pairCertLink" class="https-btn" href="/reelisle-ca.mobileconfig">安装证书（iPhone）</a>
+      <a class="https-btn" href="/reelisle-ca.cer">下载证书（Android）</a>
+      <button id="pairHttpsGo" class="https-btn primary" type="button">前往 HTTPS 入口</button>
+    </div>
+  </div>
 </section>
 
 <!-- 主界面 -->
@@ -41,6 +49,15 @@
   </header>
 
   <div id="offlineBanner" class="offline-banner" hidden>无法连接电脑，正在重试…请确认手机与电脑在同一 Wi-Fi，且电脑上的映屿正在运行。</div>
+  <div id="httpsBanner" class="https-banner" hidden>
+    <span>你正在用 HTTP 访问，旧配对仍可继续用。切到 HTTPS 后可安装为应用并使用收藏离线缓存。</span>
+    <div class="https-actions">
+      <a id="bannerCertLink" class="https-btn" href="/reelisle-ca.mobileconfig">安装证书（iPhone）</a>
+      <a class="https-btn" href="/reelisle-ca.cer">下载证书（Android）</a>
+      <button id="httpsMigrate" class="https-btn primary" type="button">迁移到 HTTPS</button>
+    </div>
+    <p class="https-note">iPhone 安装描述文件后，还需到「设置 &gt; 通用 &gt; 关于本机 &gt; 证书信任设置」开启完全信任。迁移会保留这台设备与原有权限，无需重新配对。</p>
+  </div>
 
   <main id="mainScroll">
     <!-- 浏览 -->

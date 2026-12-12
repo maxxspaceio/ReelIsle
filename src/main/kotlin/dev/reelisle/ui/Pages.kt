@@ -86,8 +86,9 @@ private fun Card(modifier: Modifier = Modifier, content: @Composable () -> Unit)
 
 @Composable
 fun LanPage(state: AppState, modifier: Modifier) {
+    LaunchedEffect(Unit) { state.loadCertInfo() }
     Column(modifier) {
-        PageHeader("局域网", "手机与电脑在同一 Wi-Fi 下扫码配对，即可看图、播视频、打标收藏。") {
+        PageHeader("局域网", "手机与电脑在同一 Wi-Fi 下扫码配对（HTTPS），即可看图、播视频、打标收藏。") {
             Button(onClick = { state.toggleLan() }, shape = RoundedCornerShape(10.dp)) {
                 Text(if (state.lanRunning) "停止服务" else "启动服务")
             }
@@ -105,13 +106,23 @@ fun LanPage(state: AppState, modifier: Modifier) {
                         )
                         Spacer(Modifier.width(9.dp))
                         Text(
-                            if (state.lanRunning) "服务运行中 · 端口 ${state.lanPort}" else "服务未启动",
+                            when {
+                                !state.lanRunning -> "服务未启动"
+                                state.lanHttpsPort > 0 ->
+                                    "服务运行中 · HTTPS ${state.lanHttpsPort} · HTTP 兼容 ${state.lanPort}"
+                                else -> "服务运行中 · 仅 HTTP ${state.lanPort}（HTTPS 端口被占用）"
+                            },
                             fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
                         )
                         Spacer(Modifier.weight(1f))
                         val addr = remember(state.lanRunning) { state.lan.lanAddress() }
                         Text(
-                            if (addr != null && state.lanRunning) "http://$addr:${state.lanPort}" else "仅局域网可访问，未配对设备无法读取素材",
+                            when {
+                                addr != null && state.lanRunning && state.lanHttpsPort > 0 ->
+                                    "https://$addr:${state.lanHttpsPort}"
+                                addr != null && state.lanRunning -> "http://$addr:${state.lanPort}"
+                                else -> "仅局域网可访问，未配对设备无法读取素材"
+                            },
                             color = Muted, fontSize = 12.sp,
                         )
                     }
@@ -140,7 +151,7 @@ fun LanPage(state: AppState, modifier: Modifier) {
                             Text("扫码配对手机", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "配对码一次性使用、短时有效。手机删除权限默认关闭，可在下方按设备单独开启。",
+                                "二维码指向 HTTPS 入口。首次打开手机会提示证书不受信任，按下方步骤安装并信任证书后即可正常使用（PWA 安装与离线缓存也需要 HTTPS）。配对码一次性使用、短时有效；删除与上传权限默认关闭，可在下方按设备单独开启。",
                                 color = Muted, fontSize = 13.sp,
                             )
                             state.pairingCode?.let { code ->
@@ -155,6 +166,54 @@ fun LanPage(state: AppState, modifier: Modifier) {
                             }
                         }
                     }
+                }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("HTTPS 证书（自签）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Spacer(Modifier.weight(1f))
+                        OutlinedButton(
+                            onClick = { state.regenerateCertificate() },
+                            shape = RoundedCornerShape(10.dp),
+                        ) { Text("重新生成证书") }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    val cert = state.certInfo
+                    if (cert == null) {
+                        Text("证书将在服务启动时自动生成并保存在本机数据目录，私钥不离开这台电脑。",
+                            color = Muted, fontSize = 13.sp)
+                    } else {
+                        Text("SHA-256 指纹（与手机上看到的证书指纹核对一致再信任）",
+                            color = Faint, fontSize = 11.sp)
+                        Text(cert.fingerprintSha256, fontSize = 12.sp, color = BrandBright)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "有效期至 ${fmtDate(cert.notAfterMs)}" +
+                                (if (cert.expiresSoon) "（即将到期，服务启动时会自动换新，手机需重新信任）" else "") +
+                                " · 覆盖地址 ${cert.sanIps.joinToString("、")}" +
+                                (if (cert.sanDns.isNotEmpty()) " · ${cert.sanDns.joinToString("、")}" else ""),
+                            color = Muted, fontSize = 12.sp,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "手机首次信任步骤：先用手机浏览器打开 HTTP 兼容地址 " +
+                            (state.lan.httpBaseUrl() ?: "http://电脑局域网IP:${state.lanPort}") +
+                            " ，在页面顶部点「安装证书」。" +
+                            "iPhone：下载描述文件后到「设置 > 通用 > VPN 与设备管理」安装，" +
+                            "再到「设置 > 通用 > 关于本机 > 证书信任设置」开启完全信任（只安装不开启仍会报错）。" +
+                            "Android：下载 .cer 后在「设置 > 安全 > 加密与凭据 > 安装证书 > CA 证书」中安装" +
+                            "（不同品牌路径略有差异）；部分 Android 浏览器仍可能提示，可核对指纹后继续访问。" +
+                            "也可以不安装证书、核对指纹后在浏览器警告页选择继续，但 PWA 安装与离线缓存可能不可用。",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "以前用 HTTP 配对的手机不会失效：HTTP 入口继续可用，手机页面顶部会出现迁移提示，" +
+                            "点一下即可带着原设备与权限切到 HTTPS，无需重新配对。证书过期或电脑局域网 IP 变化时会自动换新证书。",
+                        color = Muted, fontSize = 12.sp,
+                    )
                 }
             }
             item {

@@ -53,7 +53,11 @@ data class ApiError(val code: String, val message: String)
 data class ApiResponse<T>(val data: T? = null, val error: ApiError? = null)
 
 @Serializable
-data class PairRequest(val code: String = "", val deviceName: String = "", val name: String? = null)
+data class PairRequest(
+    val code: String = "", val deviceName: String = "", val name: String? = null,
+    /** One-time HTTP->HTTPS migration ticket (same device, token rotated). */
+    val ticket: String? = null,
+)
 
 @Serializable
 data class PairResponse(val token: String, val device: DeviceInfo)
@@ -98,7 +102,22 @@ data class SummaryDto(
     val canDelete: Boolean,
     val device: DeviceInfo,
     val recent: List<AssetDto> = emptyList(),
+    val secure: Boolean = false,
+    val httpsUrl: String? = null,
+    val httpUrl: String? = null,
+    val certFingerprint: String? = null,
 )
+
+@Serializable
+data class ServerInfoDto(
+    val httpsUrl: String? = null,
+    val httpUrl: String? = null,
+    val certFingerprint: String? = null,
+    val certNotAfterMs: Long? = null,
+)
+
+@Serializable
+data class MigrationTicketDto(val ticket: String, val httpsUrl: String?, val expiresAtMs: Long)
 
 @Serializable
 data class RootDto(
@@ -193,6 +212,9 @@ private fun ApplicationCall.bearerToken(): String? {
 private fun ApplicationCall.requestToken(): String? =
     bearerToken() ?: request.cookies[TOKEN_COOKIE]?.let { decodeCookieToken(it) }
 
+private fun ApplicationCall.isSecureRequest(): Boolean =
+    request.local.scheme.equals("https", ignoreCase = true)
+
 private fun ApplicationCall.setTokenCookie(token: String) {
     response.cookies.append(
         Cookie(
@@ -200,6 +222,9 @@ private fun ApplicationCall.setTokenCookie(token: String) {
             value = encodeCookieToken(token),
             path = "/api/v1",
             httpOnly = true,
+            // Secure on the HTTPS listener; the HTTP compatibility listener
+            // cannot set it or old pairings would break.
+            secure = isSecureRequest(),
             maxAge = 180 * 24 * 60 * 60,
             extensions = mapOf("SameSite" to "Strict"),
         ),
@@ -269,7 +294,24 @@ private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { bl
 // Ktor testApplication without opening a real port).
 // ---------------------------------------------------------------------------
 
-fun Application.reelisleModule(repo: LibraryRepository, transcode: TranscodeService) {
+/** Live listener facts shared with the routing module (URLs, certificate). */
+class LanRuntimeInfo {
+    @Volatile var httpPort: Int = 0
+    @Volatile var httpsPort: Int = 0
+    @Volatile var lanAddress: String? = null
+    @Volatile var cert: TlsMaterial? = null
+
+    fun httpsBaseUrl(): String? =
+        lanAddress?.takeIf { httpsPort > 0 }?.let { "https://$it:$httpsPort" }
+    fun httpBaseUrl(): String? =
+        lanAddress?.takeIf { httpPort > 0 }?.let { "http://$it:$httpPort" }
+}
+
+fun Application.reelisleModule(
+    repo: LibraryRepository,
+    transcode: TranscodeService,
+    runtime: LanRuntimeInfo = LanRuntimeInfo(),
+) {
     install(ContentNegotiation) {
         json(
             Json {
@@ -283,6 +325,8 @@ fun Application.reelisleModule(repo: LibraryRepository, transcode: TranscodeServ
 
     // Failed pairing attempts per source, for the spec 7.3 rate limit.
     val pairFailures = ConcurrentHashMap<String, MutableList<Long>>()
+    // One-time HTTP->HTTPS migration tickets: ticket -> (deviceId, expiresAtMs).
+    val migrationTickets = ConcurrentHashMap<String, Pair<Long, Long>>()
 
     // Auth gate: everything under /api/v1 except POST /api/v1/pair needs a valid
     // device token. Runs before routing so SSE is gated before it starts streaming,
@@ -296,6 +340,7 @@ fun Application.reelisleModule(repo: LibraryRepository, transcode: TranscodeServ
             return@intercept
         }
         if (path == "/api/v1/pair" && call.request.local.method.value == "POST") return@intercept
+        if (path == "/api/v1/server-info" && call.request.local.method.value == "GET") return@intercept
         val token = call.requestToken()
         val device = token?.let { runCatching { io { repo.deviceByToken(it) } }.getOrNull() }
         if (device == null || device.revoked) {
@@ -325,6 +370,23 @@ fun Application.reelisleModule(repo: LibraryRepository, transcode: TranscodeServ
                 return@post
             }
             val request = runCatching { call.receive<PairRequest>() }.getOrNull()
+            // Migration ticket: same device entry and permissions, token rotated,
+            // so moving from the HTTP origin to HTTPS needs no re-pairing.
+            val ticket = request?.ticket?.trim()?.takeIf { it.isNotEmpty() }
+            if (ticket != null) {
+                val entry = migrationTickets.remove(ticket)
+                val valid = entry != null && entry.second > System.currentTimeMillis()
+                val rotated = if (valid) {
+                    runCatching { io { repo.rotateDeviceToken(entry!!.first) } }.getOrNull()
+                } else null
+                if (rotated == null) {
+                    call.respondError(HttpStatusCode.Unauthorized, "ticket_invalid", "迁移票据无效或已过期，请重新扫码配对")
+                    return@post
+                }
+                call.setTokenCookie(rotated.token)
+                call.respond(HttpStatusCode.OK, ApiResponse(data = PairResponse(rotated.token, rotated.device)))
+                return@post
+            }
             val code = request?.code?.trim().orEmpty()
             val deviceName = request?.deviceName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: request?.name?.trim()?.takeIf { it.isNotEmpty() }
@@ -340,6 +402,37 @@ fun Application.reelisleModule(repo: LibraryRepository, transcode: TranscodeServ
             synchronized(failures) { failures.clear() }
             call.setTokenCookie(result.token)
             call.respond(HttpStatusCode.OK, ApiResponse(data = PairResponse(result.token, result.device)))
+        }
+
+        // Unauthenticated, reveals only LAN URLs + the public cert fingerprint.
+        get("/api/v1/server-info") {
+            call.respond(
+                ApiResponse(
+                    data = ServerInfoDto(
+                        httpsUrl = runtime.httpsBaseUrl(),
+                        httpUrl = runtime.httpBaseUrl(),
+                        certFingerprint = runtime.cert?.info?.fingerprintSha256,
+                        certNotAfterMs = runtime.cert?.info?.notAfterMs,
+                    ),
+                ),
+            )
+        }
+
+        // Authenticated device asks for a one-time ticket to move to HTTPS.
+        post("/api/v1/migration-ticket") {
+            val ticketBytes = ByteArray(24).also { java.security.SecureRandom().nextBytes(it) }
+            val ticket = Base64.getUrlEncoder().withoutPadding().encodeToString(ticketBytes)
+            val expiresAt = System.currentTimeMillis() + 5 * 60_000
+            migrationTickets[ticket] = device.id to expiresAt
+            call.respond(
+                ApiResponse(
+                    data = MigrationTicketDto(
+                        ticket = ticket,
+                        httpsUrl = runtime.httpsBaseUrl()?.let { "$it/?ticket=$ticket" },
+                        expiresAtMs = expiresAt,
+                    ),
+                ),
+            )
         }
 
         delete("/api/v1/device/self") {
@@ -367,6 +460,10 @@ fun Application.reelisleModule(repo: LibraryRepository, transcode: TranscodeServ
                         total = total, assetCount = total, favoriteCount = favoriteCount,
                         rootCount = rootCount, tagCount = tagCount,
                         canDelete = currentDevice.canDelete, device = currentDevice, recent = recent,
+                        secure = call.isSecureRequest(),
+                        httpsUrl = runtime.httpsBaseUrl(),
+                        httpUrl = runtime.httpBaseUrl(),
+                        certFingerprint = runtime.cert?.info?.fingerprintSha256,
                     ),
                 ),
             )
@@ -612,6 +709,38 @@ fun Application.reelisleModule(repo: LibraryRepository, transcode: TranscodeServ
         get("/icon.svg") { call.respondPwaResource("icon.svg") }
         get("/favicon.ico") { call.respondPwaResource("icon.svg") }
 
+        // Public certificate download (no private key material, LAN sources only)
+        // so a phone can install/trust it before opening the HTTPS entry.
+        get("/reelisle-ca.cer") {
+            val material = runtime.cert
+            if (material == null || !isPrivateOrUnparseableSource(call.request.local.remoteAddress)) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "证书不存在")
+                return@get
+            }
+            call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"ReelIsle-LAN.cer\"")
+            call.respondBytes(
+                TlsCertStore.certificateDer(material),
+                ContentType("application", "x-x509-ca-cert"),
+                HttpStatusCode.OK,
+            )
+        }
+        get("/reelisle-ca.mobileconfig") {
+            val material = runtime.cert
+            if (material == null || !isPrivateOrUnparseableSource(call.request.local.remoteAddress)) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "证书不存在")
+                return@get
+            }
+            call.response.header(
+                HttpHeaders.ContentDisposition,
+                "attachment; filename=\"ReelIsle-LAN.mobileconfig\"",
+            )
+            call.respondBytes(
+                TlsCertStore.mobileConfig(material),
+                ContentType("application", "x-apple-aspen-config"),
+                HttpStatusCode.OK,
+            )
+        }
+
         route("/api/v1/{...}") {
             handle { call.respondError(HttpStatusCode.NotFound, "not_found", "接口不存在") }
         }
@@ -799,6 +928,9 @@ private suspend fun ApplicationCall.respondPwaResource(name: String) {
 // ---------------------------------------------------------------------------
 // Embedded server wrapper (LanController). Binds the LAN address plus loopback
 // only (spec 7.1); the private-source check in the module is a second boundary.
+// HTTPS (self-signed, see TlsCert.kt) is the PWA main entry on httpPort+1;
+// plain HTTP stays up so pairings made before HTTPS keep working, with an
+// in-PWA migration prompt to the HTTPS origin (ticket flow, same device).
 // ---------------------------------------------------------------------------
 
 class LanServer(private val repo: LibraryRepository) : LanController {
@@ -806,12 +938,18 @@ class LanServer(private val repo: LibraryRepository) : LanController {
     @Volatile
     private var server: EmbeddedServer<*, *>? = null
     private var transcode: TranscodeService? = null
+    private val runtime = LanRuntimeInfo()
+    @Volatile
+    private var cert: TlsMaterial? = null
 
     @Volatile
-    private var boundPort: Int = 0
+    private var boundHttpPort: Int = 0
+    @Volatile
+    private var boundHttpsPort: Int = 0
 
     override val running: Boolean get() = server != null
-    override val port: Int get() = if (server != null) boundPort else 0
+    override val port: Int get() = if (server != null) boundHttpPort else 0
+    override val httpsPort: Int get() = if (server != null) boundHttpsPort else 0
 
     override fun lanAddress(): String? {
         val candidates = mutableListOf<Pair<Int, String>>()
@@ -843,38 +981,122 @@ class LanServer(private val repo: LibraryRepository) : LanController {
         return candidates.maxByOrNull { it.first }?.second
     }
 
+    override fun certInfo(): CertInfo? = ensureCert()?.info
+
+    override fun regenerateCertificate(): CertInfo? = synchronized(lock) {
+        val fresh = runCatching { TlsCertStore.loadOrCreate(repo.dataDir, forceRegenerate = true) }
+            .getOrNull() ?: return@synchronized cert?.info
+        cert = fresh
+        runtime.cert = fresh
+        if (server != null) {
+            // Restart listeners so the new certificate is actually served.
+            val httpPort = boundHttpPort
+            stopLocked()
+            startLocked(httpPort)
+        }
+        fresh.info
+    }
+
+    override fun httpsBaseUrl(): String? {
+        val addr = lanAddress() ?: return null
+        val p = httpsPort.takeIf { it > 0 } ?: DEFAULT_HTTPS_PORT
+        return "https://$addr:$p"
+    }
+
+    override fun httpBaseUrl(): String? {
+        val addr = lanAddress() ?: return null
+        val p = port.takeIf { it > 0 } ?: DEFAULT_HTTP_PORT
+        return "http://$addr:$p"
+    }
+
+    private fun ensureCert(): TlsMaterial? {
+        cert?.let { return it }
+        val loaded = runCatching { TlsCertStore.loadOrCreate(repo.dataDir) }.getOrNull()
+        cert = loaded
+        runtime.cert = loaded
+        return loaded
+    }
+
     override fun start(port: Int): Int = synchronized(lock) {
-        server?.let { return@synchronized boundPort } // idempotent
-        val service = TranscodeService(repo.dataDir)
+        server?.let { return@synchronized boundHttpPort } // idempotent
+        startLocked(port)
+    }
+
+    private fun startLocked(port: Int): Int {
+        val service = TranscodeService(repo)
         val lan = lanAddress()
+        val hosts = listOfNotNull(lan, "127.0.0.1").distinct()
+        val httpPort = port
+        val httpsPortWanted = if (port == 0) 0 else port + 1
+        val material = ensureCert()
+        runtime.lanAddress = lan
+        runtime.cert = material
+
+        fun build(withTls: Boolean): EmbeddedServer<*, *> = embeddedServer(
+            Netty,
+            configure = {
+                for (host in hosts) {
+                    connector { this.host = host; this.port = httpPort }
+                }
+                if (withTls && material != null) {
+                    val password = java.util.UUID.randomUUID().toString().toCharArray()
+                    val keyStore = material.keyStore(password)
+                    for (host in hosts) {
+                        sslConnector(keyStore, TlsMaterial.ALIAS, { password }, { password }) {
+                            this.host = host
+                            this.port = httpsPortWanted
+                        }
+                    }
+                }
+            },
+        ) {
+            reelisleModule(repo, service, runtime)
+        }
+
         val started = try {
-            embeddedServer(Netty, port = port, host = lan ?: "127.0.0.1") {
-                reelisleModule(repo, service)
-            }.start(wait = false)
+            build(withTls = true).start(wait = false)
         } catch (e: Exception) {
-            service.close()
-            throw e
+            // TLS bind failure (e.g. https port taken) must not kill the HTTP
+            // compatibility listener; the UI surfaces httpsPort=0 as a warning.
+            System.err.println("ReelIsle HTTPS listener failed, HTTP only: ${e.message}")
+            try {
+                build(withTls = false).start(wait = false)
+            } catch (e2: Exception) {
+                service.close()
+                throw e2
+            }
         }
         transcode = service
         server = started
-        boundPort = if (port != 0) {
-            port
-        } else {
-            runCatching {
-                runBlocking { started.engine.resolvedConnectors().firstOrNull()?.port }
-            }.getOrNull() ?: 0
-        }
-        boundPort
+        val resolved = runCatching {
+            runBlocking { started.engine.resolvedConnectors() }
+        }.getOrDefault(emptyList())
+        boundHttpPort = resolved.firstOrNull { it.type == ConnectorType.HTTP }?.port
+            ?: httpPort
+        boundHttpsPort = resolved.firstOrNull { it.type == ConnectorType.HTTPS }?.port ?: 0
+        runtime.httpPort = boundHttpPort
+        runtime.httpsPort = boundHttpsPort
+        return boundHttpPort
     }
 
     override fun stop() {
-        synchronized(lock) {
-            val current = server ?: return // idempotent
-            server = null
-            boundPort = 0
-            runCatching { current.stop(gracePeriodMillis = 500L, timeoutMillis = 2_000L) }
-            transcode?.close()
-            transcode = null
-        }
+        synchronized(lock) { stopLocked() }
+    }
+
+    private fun stopLocked() {
+        val current = server ?: return // idempotent
+        server = null
+        boundHttpPort = 0
+        boundHttpsPort = 0
+        runtime.httpPort = 0
+        runtime.httpsPort = 0
+        runCatching { current.stop(gracePeriodMillis = 500L, timeoutMillis = 2_000L) }
+        transcode?.close()
+        transcode = null
+    }
+
+    companion object {
+        const val DEFAULT_HTTP_PORT = 47821
+        const val DEFAULT_HTTPS_PORT = 47822
     }
 }

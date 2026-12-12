@@ -23,7 +23,9 @@ var state = {
   connected: false,
   lastAuthCheck: 0,
   refreshTimer: null,
-  transcodeTimer: null
+  transcodeTimer: null,
+  serverInfo: null,
+  secure: location.protocol === 'https:'
 };
 try { state.device = JSON.parse(localStorage.getItem(DEVICE_KEY) || 'null'); } catch (e) { state.device = null; }
 
@@ -154,6 +156,68 @@ function doPair(code) {
     .then(function () { $('pairButton').disabled = false; });
 }
 
+/* ---------------- HTTPS migration / certificate ---------------- */
+
+function isHttpLan() {
+  return location.protocol === 'http:' &&
+    location.hostname !== 'localhost' && location.hostname !== '127.0.0.1';
+}
+
+function loadServerInfo() {
+  return fetch('/api/v1/server-info', { credentials: 'same-origin' })
+    .then(function (r) { return r.json(); })
+    .then(function (json) {
+      state.serverInfo = json && json.data;
+      updateHttpsUi();
+      return state.serverInfo;
+    }).catch(function () { return null; });
+}
+
+function updateHttpsUi() {
+  var info = state.serverInfo;
+  var show = isHttpLan() && info && info.httpsUrl;
+  $('httpsBanner').hidden = !show;
+  var pairBox = $('pairHttpsBox');
+  if (pairBox) {
+    pairBox.hidden = !show;
+    if (show) {
+      $('pairHttpsText').textContent =
+        '建议改用 HTTPS 入口 ' + info.httpsUrl +
+        '（可安装为应用、收藏可离线看）。首次需先安装并信任电脑的自签证书，' +
+        '指纹 ' + (info.certFingerprint || '') + '，请与电脑「局域网」页核对一致。' +
+        'iPhone 安装描述文件后还需在「设置 > 通用 > 关于本机 > 证书信任设置」开启完全信任。';
+    }
+  }
+}
+
+function migrateToHttps() {
+  var info = state.serverInfo;
+  if (!info || !info.httpsUrl) { toast('未获取到 HTTPS 地址'); return; }
+  if (!state.token) { location.href = info.httpsUrl + '/'; return; }
+  api('/api/v1/migration-ticket', { method: 'POST' }).then(function (data) {
+    location.href = data.httpsUrl || (info.httpsUrl + '/?ticket=' + encodeURIComponent(data.ticket));
+  }).catch(function () {
+    toast('迁移票据获取失败，请扫电脑上的新二维码重新配对');
+  });
+}
+
+function doTicketPair(ticket) {
+  return api('/api/v1/pair', { method: 'POST', body: { ticket: ticket } })
+    .then(function (data) {
+      state.token = data.token;
+      state.device = data.device;
+      localStorage.setItem(TOKEN_KEY, state.token);
+      localStorage.setItem(DEVICE_KEY, JSON.stringify(state.device));
+      history.replaceState(null, '', location.pathname);
+      toast('已迁移到 HTTPS，设备与权限保持不变');
+      enterApp();
+    })
+    .catch(function () {
+      history.replaceState(null, '', location.pathname);
+      showPair('迁移票据无效或已过期，请扫电脑上的二维码重新配对。');
+    });
+}
+
 /* ---------------- App entry / summary ---------------- */
 
 function enterApp() {
@@ -170,6 +234,13 @@ function loadSummary() {
   return api('/api/v1/library/summary').then(function (data) {
     state.summary = data;
     state.canDelete = !!data.canDelete;
+    if (data.httpsUrl) {
+      state.serverInfo = {
+        httpsUrl: data.httpsUrl, httpUrl: data.httpUrl,
+        certFingerprint: data.certFingerprint
+      };
+      updateHttpsUi();
+    }
     if (data.device) {
       state.device = data.device;
       localStorage.setItem(DEVICE_KEY, JSON.stringify(state.device));
@@ -659,6 +730,13 @@ function init() {
     if (dx < 0) $('detailNext').click(); else $('detailPrev').click();
   }, { passive: true });
 
+  $('httpsMigrate').addEventListener('click', migrateToHttps);
+  var pairGo = $('pairHttpsGo');
+  if (pairGo) pairGo.addEventListener('click', function () {
+    if (state.serverInfo && state.serverInfo.httpsUrl) location.href = state.serverInfo.httpsUrl + '/';
+  });
+  loadServerInfo();
+
   $('disconnectButton').addEventListener('click', function () {
     if (!confirm('断开与这台电脑的配对？之后需要重新扫码配对。')) return;
     api('/api/v1/device/self', { method: 'DELETE' })
@@ -675,8 +753,13 @@ function init() {
     navigator.serviceWorker.register('/sw.js').catch(function () { /* HTTP 局域网下可能不可用 */ });
   }
 
-  var codeFromUrl = new URLSearchParams(location.search).get('code');
-  if (codeFromUrl && !state.token) {
+  var params = new URLSearchParams(location.search);
+  var ticketFromUrl = params.get('ticket');
+  var codeFromUrl = params.get('code');
+  if (ticketFromUrl) {
+    showPair();
+    doTicketPair(ticketFromUrl.trim());
+  } else if (codeFromUrl && !state.token) {
     $('pairCode').value = codeFromUrl;
     showPair();
     doPair(codeFromUrl.trim());
