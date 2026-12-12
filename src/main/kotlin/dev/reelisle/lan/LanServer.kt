@@ -207,6 +207,28 @@ data class TranscodeRequest(val preset: String? = null)
 @Serializable
 data class TranscodeListDto(val items: List<TranscodeJob>)
 
+@Serializable
+data class CastDevicesDto(val items: List<CastDevice>, val note: String)
+
+@Serializable
+data class CastPlayRequest(
+    val deviceId: String = "", val assetId: Long = 0, val preset: String? = null,
+)
+
+@Serializable
+data class CastStopRequest(val deviceId: String = "")
+
+@Serializable
+data class CastLinkRequest(val assetId: Long = 0, val preset: String? = null)
+
+@Serializable
+data class CastLinkDto(
+    val url: String, val qrUrl: String, val expiresAtMs: Long, val note: String,
+)
+
+@Serializable
+data class CastResultDto(val ok: Boolean, val message: String)
+
 private fun Asset.toDto() = AssetDto(
     id, rootId, relPath, fileName, ext, mediaType, sizeBytes, mtimeMs,
     width, height, durationMs, rating, favorite, colorLabel, status, addedAt, tags,
@@ -341,6 +363,30 @@ private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { bl
 // Ktor testApplication without opening a real port).
 // ---------------------------------------------------------------------------
 
+/** QR code as inline SVG (zxing matrix -> path), for TV play links. */
+internal fun qrSvg(content: String, size: Int = 256): String {
+    val matrix = com.google.zxing.qrcode.QRCodeWriter()
+        .encode(content, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0)
+    val w = matrix.width
+    val h = matrix.height
+    val path = StringBuilder()
+    for (y in 0 until h) {
+        var x = 0
+        while (x < w) {
+            if (matrix[x, y]) {
+                var run = 1
+                while (x + run < w && matrix[x + run, y]) run++
+                path.append("M$x ${y}h${run}v1h-${run}z")
+                x += run
+            } else x++
+        }
+    }
+    return "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 $w $h' " +
+        "width='$size' height='$size' shape-rendering='crispEdges'>" +
+        "<rect width='$w' height='$h' fill='#fff'/>" +
+        "<path d='$path' fill='#000'/></svg>"
+}
+
 /** Live listener facts shared with the routing module (URLs, certificate). */
 class LanRuntimeInfo {
     @Volatile var httpPort: Int = 0
@@ -359,6 +405,7 @@ fun Application.reelisleModule(
     transcode: TranscodeService,
     runtime: LanRuntimeInfo = LanRuntimeInfo(),
     uploads: UploadService = UploadService(repo.dataDir),
+    cast: CastService = CastService(),
 ) {
     install(ContentNegotiation) {
         json(
@@ -907,6 +954,110 @@ fun Application.reelisleModule(
             call.respond(ApiResponse(data = job.toDto()))
         }
 
+        // ---- Cast: DLNA push + TV-browser play link fallback ----------------
+        get("/api/v1/cast/devices") {
+            val force = call.request.queryParameters["force"] in setOf("1", "true")
+            val devices = io { cast.discover(force = force) }
+            call.respond(
+                ApiResponse(
+                    data = CastDevicesDto(
+                        items = devices,
+                        note = "DLNA 电视可直接推送播放。Chromecast 原生投屏未实现" +
+                            "（需 Google Cast 生态），非 DLNA 电视请用下方播放链接二维码" +
+                            "在电视浏览器打开——那不是原生投屏。",
+                    ),
+                ),
+            )
+        }
+
+        post("/api/v1/cast/play") {
+            val request = runCatching { call.receive<CastPlayRequest>() }.getOrNull()
+            if (request == null) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
+                return@post
+            }
+            val asset = io { repo.asset(request.assetId) }
+            if (asset == null) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
+                return@post
+            }
+            val httpBase = runtime.httpBaseUrl()
+            if (httpBase == null) {
+                call.respondError(HttpStatusCode.ServiceUnavailable, "no_lan", "未获取到局域网地址")
+                return@post
+            }
+            val preset = TranscodePreset.fromId(request.preset)
+            val useTranscoded = asset.mediaType == "video" && transcode.isCached(asset.id, preset)
+            val link = cast.createLink(asset.id, if (useTranscoded) preset.id else null)
+            val mediaUrl = "$httpBase/cast/stream/${asset.id}?t=${link.token}" +
+                (if (useTranscoded) "&preset=${preset.id}" else "")
+            val mime = if (useTranscoded) "video/mp4" else contentTypeFor(asset.ext).toString()
+            val result = io {
+                val device = cast.deviceById(request.deviceId)
+                    ?: return@io CastResultDto(false, "未找到该 DLNA 设备，请重新发现")
+                val ok = cast.play(device, mediaUrl, asset.fileName, mime)
+                CastResultDto(
+                    ok,
+                    if (ok) "已推送到「${device.name}」播放"
+                    else "推送失败：电视拒绝或不支持该格式，可先转码均衡档再投，或用播放链接",
+                )
+            }
+            call.respond(ApiResponse(data = result))
+        }
+
+        post("/api/v1/cast/stop") {
+            val request = runCatching { call.receive<CastStopRequest>() }.getOrNull()
+            val result = io {
+                val device = request?.deviceId?.let { cast.deviceById(it) }
+                if (device == null) CastResultDto(false, "未找到该 DLNA 设备")
+                else CastResultDto(cast.stop(device), "已停止电视播放")
+            }
+            call.respond(ApiResponse(data = result))
+        }
+
+        post("/api/v1/cast/link") {
+            val request = runCatching { call.receive<CastLinkRequest>() }.getOrNull()
+            val asset = request?.let { io { repo.asset(it.assetId) } }
+            if (request == null || asset == null) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
+                return@post
+            }
+            val httpBase = runtime.httpBaseUrl()
+            if (httpBase == null) {
+                call.respondError(HttpStatusCode.ServiceUnavailable, "no_lan", "未获取到局域网地址")
+                return@post
+            }
+            val preset = TranscodePreset.fromId(request.preset)
+            val useTranscoded = asset.mediaType == "video" && transcode.isCached(asset.id, preset)
+            val link = cast.createLink(asset.id, if (useTranscoded) preset.id else null)
+            call.respond(
+                ApiResponse(
+                    data = CastLinkDto(
+                        url = "$httpBase/play/${link.token}",
+                        qrUrl = "/api/v1/cast/link/${link.token}/qr.svg",
+                        expiresAtMs = link.expiresAtMs,
+                        note = "局域网播放链接（非原生投屏）：用电视浏览器扫码或输入链接打开，" +
+                            "链接 4 小时内有效、仅能播放这一件素材。",
+                    ),
+                ),
+            )
+        }
+
+        get("/api/v1/cast/link/{token}/qr.svg") {
+            val token = call.parameters["token"].orEmpty()
+            val link = cast.resolveLink(token)
+            val httpBase = runtime.httpBaseUrl()
+            if (link == null || httpBase == null) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "链接不存在或已过期")
+                return@get
+            }
+            call.respondText(
+                qrSvg("$httpBase/play/$token"),
+                ContentType.Image.SVG,
+                HttpStatusCode.OK,
+            )
+        }
+
         // ---- Realtime sync (SSE, spec 7.6) ----------------------------------
         sse("/api/v1/events") {
             val device = call.attributes.getOrNull(DeviceKey)
@@ -987,6 +1138,78 @@ fun Application.reelisleModule(
                 ContentType("application", "x-apple-aspen-config"),
                 HttpStatusCode.OK,
             )
+        }
+
+        // TV browser play page + token-scoped stream. Outside /api/v1 so TVs
+        // without the paired credential can open them; the token is scoped to
+        // one asset and expires, and only LAN sources are served.
+        get("/play/{token}") {
+            val token = call.parameters["token"].orEmpty()
+            val link = cast.resolveLink(token)
+            if (link == null ||
+                !isPrivateOrUnparseableSource(call.request.local.remoteAddress)
+            ) {
+                call.respondText(
+                    "<!DOCTYPE html><meta charset=utf-8><title>映屿</title>" +
+                        "<body style='background:#0b1114;color:#e8f0f1;font-family:sans-serif;" +
+                        "display:grid;place-items:center;height:100vh;margin:0'>" +
+                        "<p>播放链接不存在或已过期，请在手机上重新生成。</p>",
+                    ContentType.Text.Html, HttpStatusCode.NotFound,
+                )
+                return@get
+            }
+            val asset = io { repo.asset(link.assetId) }
+            if (asset == null) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
+                return@get
+            }
+            val streamUrl = "/cast/stream/${asset.id}?t=$token" +
+                (link.preset?.let { "&preset=$it" } ?: "")
+            val media = if (asset.mediaType == "video") {
+                "<video controls autoplay playsinline style='width:100vw;height:100vh;" +
+                    "background:#000' src='$streamUrl'></video>"
+            } else {
+                "<img style='max-width:100vw;max-height:100vh;object-fit:contain' " +
+                    "src='$streamUrl' alt=''>"
+            }
+            call.respondText(
+                "<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8>" +
+                    "<meta name=viewport content='width=device-width,initial-scale=1'>" +
+                    "<title>映屿 · ${CastService.xmlEscape(asset.fileName)}</title></head>" +
+                    "<body style='background:#000;margin:0;display:grid;place-items:center;" +
+                    "height:100vh'>$media</body></html>",
+                ContentType.Text.Html, HttpStatusCode.OK,
+            )
+        }
+
+        get("/cast/stream/{id}") {
+            val token = call.request.queryParameters["t"]
+            val link = cast.resolveLink(token)
+            val id = call.parameters["id"]?.toLongOrNull()
+            if (link == null || id == null || link.assetId != id ||
+                !isPrivateOrUnparseableSource(call.request.local.remoteAddress)
+            ) {
+                call.respondError(HttpStatusCode.Forbidden, "forbidden", "播放链接无效或已过期")
+                return@get
+            }
+            val asset = io { repo.asset(id) }
+            if (asset == null) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "素材不存在")
+                return@get
+            }
+            val preset = TranscodePreset.fromId(
+                call.request.queryParameters["preset"] ?: link.preset,
+            )
+            val transcoded = link.preset != null && transcode.isCached(asset.id, preset)
+            val file = if (transcoded) transcode.cachedFile(asset.id, preset)
+                else Paths.get(asset.absolutePath)
+            if (!Files.isRegularFile(file)) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "文件不存在")
+                return@get
+            }
+            val contentType = if (transcoded) ContentType.Video.MP4
+                else contentTypeFor(asset.ext)
+            call.respondFileRange(file, contentType)
         }
 
         route("/api/v1/{...}") {
@@ -1279,6 +1502,10 @@ class LanServer(private val repo: LibraryRepository) : LanController {
     override fun transcodeControl(jobId: String, action: String): TranscodeJob? =
         transcodeService.control(jobId, action)
 
+    private val castService = CastService()
+
+    override fun discoverCastDevices(): List<CastDevice> = castService.discover(force = true)
+
     private fun startLocked(port: Int): Int {
         val service = transcodeService
         val lan = lanAddress()
@@ -1307,7 +1534,7 @@ class LanServer(private val repo: LibraryRepository) : LanController {
                 }
             },
         ) {
-            reelisleModule(repo, service, runtime)
+            reelisleModule(repo, service, runtime, cast = castService)
         }
 
         val started = try {

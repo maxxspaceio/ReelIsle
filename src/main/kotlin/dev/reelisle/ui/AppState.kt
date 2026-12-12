@@ -8,6 +8,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import dev.reelisle.data.LibraryRepository
 import dev.reelisle.lan.CertInfo
 import dev.reelisle.lan.LanController
+import dev.reelisle.lan.CastDevice
 import dev.reelisle.lan.TranscodeJob
 import dev.reelisle.lan.UploadInbox
 import dev.reelisle.model.Asset
@@ -88,6 +89,9 @@ class AppState(
     var pairingCode by mutableStateOf<String?>(null)
     var pairingUrl by mutableStateOf<String?>(null)
     var transcodeJobs by mutableStateOf<List<TranscodeJob>>(emptyList())
+    var castDevices by mutableStateOf<List<CastDevice>>(emptyList())
+    var castSearched by mutableStateOf(false)
+    var castSearching by mutableStateOf(false)
     var uploadInboxPath by mutableStateOf<String?>(null)
     var uploadInboxCustom by mutableStateOf(false)
 
@@ -615,6 +619,24 @@ class AppState(
     fun transcodeControl(job: TranscodeJob, action: String) = io {
         lan.transcodeControl(job.jobId, action)
         withContext(Dispatchers.Main) { refreshTranscodeJobs() }
+    }
+
+    fun discoverCast() {
+        if (castSearching) return
+        castSearching = true
+        io {
+            val devices = runCatching { lan.discoverCastDevices() }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                castDevices = devices
+                castSearched = true
+                castSearching = false
+                message = if (devices.isEmpty()) {
+                    "未发现 DLNA 电视（确认电视与电脑同一局域网且已开启 DLNA/媒体共享）"
+                } else {
+                    "发现 ${devices.size} 台 DLNA 设备"
+                }
+            }
+        }
     }
 
     fun chooseUploadInbox() = io {

@@ -342,6 +342,48 @@ fun LanPage(state: AppState, modifier: Modifier) {
                 }
             }
             item {
+                Card(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("投屏到电视", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Spacer(Modifier.weight(1f))
+                        OutlinedButton(
+                            onClick = { state.discoverCast() },
+                            enabled = !state.castSearching,
+                            shape = RoundedCornerShape(10.dp),
+                        ) { Text(if (state.castSearching) "发现中…" else "发现 DLNA 电视") }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "DLNA 电视可由手机直接推送播放（手机详情页「投屏」）。" +
+                            "Chromecast 原生投屏未实现（需 Google Cast 生态，无法诚实提供）；" +
+                            "非 DLNA 电视可用手机生成的局域网播放链接二维码在电视浏览器打开——那不是原生投屏。",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                    if (state.castSearched && state.castDevices.isEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("未发现 DLNA 设备。确认电视与电脑在同一局域网，且电视已开启 DLNA / 媒体共享 / 屏幕镜像中的 DLNA 选项。",
+                            color = Muted, fontSize = 12.sp)
+                    }
+                    state.castDevices.forEach { device ->
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Devices, null, tint = BrandBright,
+                                modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(device.name, fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    listOfNotNull(device.manufacturer, device.model)
+                                        .joinToString(" · ").ifEmpty { device.controlUrl },
+                                    color = Muted, fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            item {
                 Text("已配对设备", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                     modifier = Modifier.padding(top = 6.dp))
             }

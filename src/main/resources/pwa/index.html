@@ -183,6 +183,13 @@
       <input id="tagInput" placeholder="新标签" autocomplete="off">
       <button id="tagAddButton" type="button">添加</button>
     </div>
+    <h3>投屏到电视</h3>
+    <div class="upload-actions">
+      <button id="castDiscover" type="button">发现 DLNA 电视并推送</button>
+      <button id="castLinkButton" type="button">生成电视播放链接</button>
+    </div>
+    <div id="castPanel"></div>
+    <p class="hint">DLNA 电视可直接推送播放。Chromecast 原生投屏未实现；播放链接二维码是给电视浏览器打开的局域网链接，不是原生投屏，4 小时有效、仅限这一件素材。</p>
     <button id="detailDelete" class="danger-btn" type="button" hidden>删除（移入电脑回收站）</button>
   </div>
 </div>

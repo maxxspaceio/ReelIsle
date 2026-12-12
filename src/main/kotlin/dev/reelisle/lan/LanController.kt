@@ -30,6 +30,8 @@ interface LanController {
     fun transcodeJobs(): List<TranscodeJob>
     /** pause | resume | cancel | retry */
     fun transcodeControl(jobId: String, action: String): TranscodeJob?
+    /** DLNA MediaRenderer discovery for the desktop cast view (may be empty). */
+    fun discoverCastDevices(): List<CastDevice>
 }
 
 fun createLanController(repo: LibraryRepository): LanController = LanServer(repo)

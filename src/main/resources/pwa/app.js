@@ -483,6 +483,7 @@ function renderDetail(asset, keepMedia) {
   $('detailMeta').textContent = lines.filter(Boolean).join(' · ');
 
   renderRatingColors(asset);
+  if (!keepMedia) $('castPanel').innerHTML = '';
 
   var tags = asset.tags || [];
   $('detailTags').innerHTML = tags.length ? tags.map(function (t) {
@@ -943,6 +944,66 @@ function updateOfflineCacheStatus() {
   }
 }
 
+/* ---------------- Cast (DLNA + TV play link) ---------------- */
+
+function castDiscover() {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  $('castPanel').innerHTML = '<p class="hint">正在发现 DLNA 电视…</p>';
+  api('/api/v1/cast/devices?force=1').then(function (data) {
+    var devices = data.items || [];
+    if (!devices.length) {
+      $('castPanel').innerHTML = '<p class="hint">未发现 DLNA 电视。确认电视与手机/电脑同一局域网且已开启 DLNA。' +
+        '也可以生成播放链接二维码，用电视浏览器打开（非原生投屏）。</p>';
+      return;
+    }
+    $('castPanel').innerHTML = devices.map(function (d) {
+      return '<div class="upload-item"><div class="upload-name">' + esc(d.name) + '</div>' +
+        '<div class="upload-meta">' + esc([d.manufacturer, d.model].filter(Boolean).join(' · ')) + '</div>' +
+        '<div class="upload-actions">' +
+        '<button type="button" data-cast-play="' + esc(d.id) + '">推送播放</button>' +
+        '<button type="button" data-cast-stop="' + esc(d.id) + '">停止</button>' +
+        '</div></div>';
+    }).join('');
+  }).catch(function (err) {
+    $('castPanel').innerHTML = '<p class="hint">发现失败：' + esc(err.message || '') + '</p>';
+  });
+}
+
+function castPlay(deviceId) {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  toast('正在推送到电视…');
+  api('/api/v1/cast/play', {
+    method: 'POST',
+    body: { deviceId: deviceId, assetId: asset.id, preset: state.transcodePreset }
+  }).then(function (result) {
+    toast(result.message);
+  }).catch(function (err) { toast(err.message || '推送失败'); });
+}
+
+function castStop(deviceId) {
+  api('/api/v1/cast/stop', { method: 'POST', body: { deviceId: deviceId } })
+    .then(function (result) { toast(result.message); })
+    .catch(function (err) { toast(err.message || '停止失败'); });
+}
+
+function castLink() {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  api('/api/v1/cast/link', {
+    method: 'POST', body: { assetId: asset.id, preset: state.transcodePreset }
+  }).then(function (data) {
+    $('castPanel').innerHTML =
+      '<div class="upload-item" style="text-align:center">' +
+      '<img src="' + esc(data.qrUrl) + '" alt="电视播放链接二维码" ' +
+      'style="width:220px;height:220px;background:#fff;border-radius:12px;padding:8px">' +
+      '<div class="upload-meta">' + esc(data.note) + '</div>' +
+      '<div class="upload-meta" style="word-break:break-all">' + esc(data.url) + '</div>' +
+      '</div>';
+  }).catch(function (err) { toast(err.message || '生成链接失败'); });
+}
+
 /* ---------------- Realtime (SSE) ---------------- */
 
 function startEvents() {
@@ -1186,6 +1247,15 @@ function init() {
 
   $('cacheFavoritesButton').addEventListener('click', cacheFavorites);
   $('clearFavoritesButton').addEventListener('click', clearFavoritesCache);
+
+  $('castDiscover').addEventListener('click', castDiscover);
+  $('castLinkButton').addEventListener('click', castLink);
+  $('castPanel').addEventListener('click', function (e) {
+    var play = e.target.closest('[data-cast-play]');
+    var stop = e.target.closest('[data-cast-stop]');
+    if (play) castPlay(play.dataset.castPlay);
+    if (stop) castStop(stop.dataset.castStop);
+  });
 
   $('disconnectButton').addEventListener('click', function () {
     if (!confirm('断开与这台电脑的配对？之后需要重新扫码配对。')) return;

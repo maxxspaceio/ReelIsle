@@ -1,12 +1,13 @@
 package dev.reelisle
 
 import dev.reelisle.data.createRepository
-import dev.reelisle.lan.LanRuntimeInfo
 import dev.reelisle.lan.TlsCertStore
 import dev.reelisle.lan.TranscodeService
 import dev.reelisle.lan.UploadService
 import dev.reelisle.lan.TranscodePreset
 import dev.reelisle.model.Asset
+import dev.reelisle.lan.CastService
+import dev.reelisle.lan.LanRuntimeInfo
 import dev.reelisle.lan.reelisleModule
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -347,5 +348,94 @@ class LanEnhanceTest {
         } finally {
             service.close()
         }
+    }
+
+    @Test fun dlnaDescriptionParsingAndSoap() {
+        val cast = CastService()
+        val xml = """
+            <?xml version="1.0"?>
+            <root xmlns="urn:schemas-upnp-org:device-1-0">
+              <URLBase>http://192.168.1.50:49152/</URLBase>
+              <device>
+                <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+                <friendlyName>Living Room TV</friendlyName>
+                <manufacturer>Acme</manufacturer>
+                <modelName>TV-55</modelName>
+                <serviceList>
+                  <service>
+                    <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+                    <controlURL>/rc/control</controlURL>
+                  </service>
+                  <service>
+                    <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                    <controlURL>/avt/control</controlURL>
+                  </service>
+                </serviceList>
+              </device>
+            </root>
+        """.trimIndent()
+        val device = cast.parseDescription(xml, "http://192.168.1.50:49152/desc.xml")
+        assertNotNull(device)
+        assertEquals("Living Room TV", device!!.name)
+        assertEquals("Acme", device.manufacturer)
+        assertEquals("http://192.168.1.50:49152/avt/control", device.controlUrl)
+        assertNull(cast.parseDescription("<root><device></device></root>",
+            "http://192.168.1.50/desc.xml"))
+        val body = cast.soapBody("SetAVTransportURI", "<InstanceID>0</InstanceID>")
+        assertTrue(body.contains("urn:schemas-upnp-org:service:AVTransport:1"))
+        assertTrue(body.contains("SetAVTransportURI"))
+        val didl = cast.didlLite("http://192.168.1.10:47821/cast/stream/1?t=x",
+            "a & b.mp4", "video/mp4")
+        assertTrue(didl.contains("a &amp; b.mp4"))
+        assertTrue(didl.contains("object.item.videoItem"))
+        // Link tokens expire and are asset-scoped.
+        val link = cast.createLink(42, "balanced", ttlMs = 60_000)
+        assertEquals(42L, cast.resolveLink(link.token)!!.assetId)
+        assertNull(cast.resolveLink("bogus"))
+        val expired = cast.createLink(42, null, ttlMs = -1)
+        assertNull(cast.resolveLink(expired.token))
+    }
+
+    @Test fun castPlayLinkFlow() = runBlocking {
+        val media = tmp.resolve("media7"); Files.createDirectories(media)
+        val img = BufferedImage(40, 30, BufferedImage.TYPE_INT_RGB)
+        ImageIO.write(img, "jpg", media.resolve("cast.jpg").toFile())
+        val repo = createRepository(tmp.resolve("data7"))
+        val root = repo.addRoot(media); repo.scanRoot(root.id)
+        val asset = repo.assets().single()
+        val paired = repo.pair(repo.createPairingCode(), "phone", null)!!
+        val runtime = LanRuntimeInfo().apply {
+            httpPort = 47821; httpsPort = 47822; lanAddress = "192.168.1.10"
+        }
+        testApplication {
+            application { reelisleModule(repo, TranscodeService(repo), runtime) }
+            fun HttpRequestBuilder.auth() { header(HttpHeaders.Authorization, "Bearer ${paired.token}") }
+            val linkResp = client.post("/api/v1/cast/link") {
+                auth(); contentType(ContentType.Application.Json)
+                setBody("""{"assetId":${asset.id}}""")
+            }
+            assertEquals(HttpStatusCode.OK, linkResp.status)
+            val body = linkResp.bodyAsText()
+            val token = Regex("""/play/([A-Za-z0-9_-]+)""").find(body)!!.groupValues[1]
+            assertTrue(body.contains("非原生投屏"))
+            // QR svg requires auth and renders.
+            val qr = client.get("/api/v1/cast/link/$token/qr.svg") { auth() }
+            assertEquals(HttpStatusCode.OK, qr.status)
+            assertTrue(qr.bodyAsText().contains("<svg"))
+            // Play page + stream work without device token (TV browser).
+            val play = client.get("/play/$token")
+            assertEquals(HttpStatusCode.OK, play.status)
+            assertTrue(play.bodyAsText().contains("/cast/stream/${asset.id}"))
+            val stream = client.get("/cast/stream/${asset.id}?t=$token")
+            assertEquals(HttpStatusCode.OK, stream.status)
+            assertTrue(stream.readRawBytes().isNotEmpty())
+            // Bad token / wrong asset rejected.
+            assertEquals(HttpStatusCode.Forbidden,
+                client.get("/cast/stream/${asset.id}?t=bogus").status)
+            assertEquals(HttpStatusCode.Forbidden,
+                client.get("/cast/stream/999999?t=$token").status)
+            assertEquals(HttpStatusCode.NotFound, client.get("/play/bogus").status)
+        }
+        repo.close()
     }
 }
