@@ -33,6 +33,7 @@ class TabState(val id: Long, title: String) {
     var rootId by mutableStateOf<Long?>(null)
     var smartId by mutableStateOf<Long?>(null)
     var masonry by mutableStateOf(true)
+    var pinned by mutableStateOf(false)
     var selection by mutableStateOf<Set<Long>>(emptySet())
     var focusedId by mutableStateOf<Long?>(null)
     var anchorId: Long? = null
@@ -89,7 +90,77 @@ class AppState(
     var contextAsset by mutableStateOf<Asset?>(null)
     var gridColumns = 5
 
-    init { UiPrefs.load(repo.dataDir) }
+    private val closedTabs = ArrayDeque<String>()
+
+    init {
+        UiPrefs.load(repo.dataDir)
+        restoreSession()
+    }
+
+    private fun encodeTab(t: TabState): String {
+        fun enc(v: String?) = java.net.URLEncoder.encode(v ?: "", "UTF-8")
+        return listOf(
+            enc(t.title), t.page.name, enc(t.query), t.chip, enc(t.tag),
+            t.rootId?.toString() ?: "", t.smartId?.toString() ?: "",
+            t.masonry.toString(), t.pinned.toString(),
+        ).joinToString("|")
+    }
+
+    private fun decodeTab(line: String): TabState? {
+        val parts = line.split("|")
+        if (parts.size < 9) return null
+        fun dec(v: String) = java.net.URLDecoder.decode(v, "UTF-8").ifBlank { null }
+        val t = TabState(nextTabId++, dec(parts[0]) ?: "全部素材")
+        t.page = try { Page.valueOf(parts[1]) } catch (e: Exception) { Page.Library }
+        t.query = dec(parts[2]) ?: ""
+        t.chip = parts[3].ifBlank { "all" }
+        t.tag = dec(parts[4])
+        t.rootId = parts[5].toLongOrNull()
+        t.smartId = parts[6].toLongOrNull()
+        t.masonry = parts[7].toBooleanStrictOrNull() ?: true
+        t.pinned = parts[8].toBooleanStrictOrNull() ?: false
+        return t
+    }
+
+    fun saveSession() {
+        try {
+            UiPrefs.put("sessionTabs", tabs.joinToString("\n") { encodeTab(it) })
+            UiPrefs.put("sessionActive", tabs.indexOfFirst { it.id == activeTabId }.coerceAtLeast(0).toString())
+            UiPrefs.put("sessionClosed", closedTabs.joinToString("\n"))
+        } catch (e: Exception) { /* non-fatal */ }
+    }
+
+    private fun restoreSession() {
+        try {
+            val saved = UiPrefs.get("sessionTabs")?.lines()?.filter { it.isNotBlank() } ?: return
+            val restored = saved.mapNotNull { decodeTab(it) }
+            if (restored.isEmpty()) return
+            tabs.clear()
+            tabs.addAll(restored)
+            val activeIdx = UiPrefs.get("sessionActive")?.toIntOrNull() ?: 0
+            activeTabId = tabs[activeIdx.coerceIn(0, tabs.size - 1)].id
+            UiPrefs.get("sessionClosed")?.lines()?.filter { it.isNotBlank() }
+                ?.forEach { closedTabs.addLast(it) }
+        } catch (e: Exception) { /* keep default tab */ }
+    }
+
+    fun togglePinTab(t: TabState) {
+        t.pinned = !t.pinned
+        saveSession()
+    }
+
+    fun restoreClosedTab() {
+        val line = closedTabs.removeLastOrNull()
+        if (line == null) {
+            message = "没有最近关闭的标签页"
+            return
+        }
+        val t = decodeTab(line) ?: return
+        tabs.add(t)
+        activeTabId = t.id
+        saveSession()
+        refresh()
+    }
 
     fun moveFocus(delta: Int) {
         if (assets.isEmpty()) return
@@ -197,20 +268,30 @@ class AppState(
         val t = TabState(nextTabId++, title)
         tabs.add(t)
         activeTabId = t.id
+        saveSession()
         refresh()
     }
 
     fun closeTab(id: Long) {
         if (tabs.size <= 1) return
+        val closing = tabs.firstOrNull { it.id == id } ?: return
+        if (closing.pinned) {
+            message = "固定标签页不能关闭，先取消固定"
+            return
+        }
         val idx = tabs.indexOfFirst { it.id == id }
+        closedTabs.addLast(encodeTab(closing))
+        while (closedTabs.size > 10) closedTabs.removeFirst()
         tabs.removeAll { it.id == id }
         if (activeTabId == id) activeTabId = tabs[(idx - 1).coerceAtLeast(0)].id
+        saveSession()
         refresh()
     }
 
     fun openPage(page: Page, title: String) {
         tab.page = page
         tab.title = title
+        saveSession()
         refresh()
     }
 
@@ -224,6 +305,7 @@ class AppState(
         t.smartId = smartId
         t.selection = emptySet()
         t.focusedId = null
+        saveSession()
         refresh()
     }
 

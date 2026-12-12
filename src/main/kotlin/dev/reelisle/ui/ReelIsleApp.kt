@@ -126,7 +126,8 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
     LaunchedEffect(Unit) { state.refresh(); focusRequester.requestFocus() }
     LaunchedEffect(version) { if (version > 0) state.refresh() }
     // Re-query when the active tab's filter changes (debounced for typing).
-    LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page) {
+    LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page, tab.masonry) {
+        state.saveSession()
         delay(180)
         state.refresh()
     }
@@ -183,7 +184,7 @@ private fun handleCtrlKey(state: AppState, event: androidx.compose.ui.input.key.
     if (event.type != KeyEventType.KeyDown || !event.isCtrlPressed) return false
     return when (event.key) {
         Key.K -> { state.showCommandPalette = true; true }
-        Key.T -> { state.newTab(); true }
+        Key.T -> { if (event.isShiftPressed) state.restoreClosedTab() else state.newTab(); true }
         Key.W -> { state.closeTab(state.tab.id); true }
         Key.Z -> { state.undoLatest(); true }
         else -> false
@@ -453,14 +454,22 @@ private fun TabBar(state: AppState) {
             Row(
                 Modifier.clip(RoundedCornerShape(topStart = 9.dp, topEnd = 9.dp))
                     .background(if (active) MaterialTheme.colorScheme.background else Color.Transparent)
-                    .clickable { state.activeTabId = t.id; state.refresh() }
+                    .clickable { state.activeTabId = t.id; state.saveSession(); state.refresh() }
                     .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(t.title, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     color = if (active) MaterialTheme.colorScheme.onSurface else Muted,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
-                if (state.tabs.size > 1) {
+                Text(
+                    if (t.pinned) "📌" else "📍",
+                    fontSize = 10.sp,
+                    color = if (t.pinned) BrandBright else Faint,
+                    modifier = Modifier.clip(RoundedCornerShape(4.dp))
+                        .clickable { state.togglePinTab(t) }
+                        .padding(horizontal = 3.dp, vertical = 2.dp),
+                )
+                if (state.tabs.size > 1 && !t.pinned) {
                     Icon(Icons.Filled.Close, "关闭标签页", tint = Faint,
                         modifier = Modifier.size(15.dp).clickable { state.closeTab(t.id) })
                 }
@@ -1057,6 +1066,7 @@ private fun CommandPalette(state: AppState) {
             add(Command("导入元数据 JSON", "备份") { it.importMetadata() })
             add(Command("打开设置", "管理") { it.openPage(Page.Settings, "设置") })
             add(Command("新建标签页", "标签页") { it.newTab() })
+            add(Command("恢复最近关闭的标签页", "标签页") { it.restoreClosedTab() })
             state.tags.forEach { tag -> add(Command("标签 · ${tag.name}", "标签") { it.openLibrary("标签 · ${tag.name}", tag = tag.name) }) }
             state.smartFolders.forEach { f -> add(Command("智能文件夹 · ${f.name}", "智能文件夹") { it.openLibrary(f.name, smartId = f.id) }) }
         }
