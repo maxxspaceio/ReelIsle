@@ -66,6 +66,8 @@ class AppState(
     var showCommandPalette by mutableStateOf(false)
     var viewerAsset by mutableStateOf<Asset?>(null)
     var playerAsset by mutableStateOf<Asset?>(null)
+    var miniPlayerAsset by mutableStateOf<Asset?>(null)
+    var miniStartMs by mutableStateOf(0L)
     var showBatchTag by mutableStateOf(false)
     var showBatchRename by mutableStateOf(false)
     var showSaveSmart by mutableStateOf(false)
@@ -397,6 +399,19 @@ class AppState(
         confirm = ConfirmReq("吊销设备", "吊销「${device.name}」后，该手机将立即失去访问权限，需要重新配对。", "吊销") {
             io { repo.revokeDevice(device.id); refresh() }
         }
+    }
+
+    fun openAsset(asset: Asset) {
+        tab.focusedId = asset.id
+        if (asset.mediaType == "video") { viewerAsset = null; playerAsset = asset }
+        else { playerAsset = null; viewerAsset = asset }
+    }
+
+    /** Adjacent asset in the current view, for viewer/player navigation. */
+    fun neighborAsset(current: Asset, delta: Int): Asset? {
+        val idx = assets.indexOfFirst { it.id == current.id }
+        if (idx < 0) return null
+        return assets.getOrNull(idx + delta)
     }
 
     fun focusedAsset(): Asset? = assets.firstOrNull { it.id == tab.focusedId }

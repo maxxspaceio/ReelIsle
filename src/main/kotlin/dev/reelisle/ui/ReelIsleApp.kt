@@ -147,6 +147,11 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
             }
         }
         Dialogs(state)
+        state.miniPlayerAsset?.let { mini ->
+            Box(Modifier.fillMaxSize().padding(18.dp), contentAlignment = Alignment.BottomEnd) {
+                MiniPlayer(state, mini)
+            }
+        }
     }
 }
 

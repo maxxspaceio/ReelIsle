@@ -59,6 +59,8 @@ interface LibraryRepository : AutoCloseable {
     // Thumbnails / previews (generated on demand into disk cache; null = placeholder)
     fun thumbnailPath(asset: Asset, size: Int = 256): Path?
     fun previewPath(asset: Asset): Path?
+    /** Cached frame near [seconds] for video scrub previews. */
+    fun framePath(asset: Asset, seconds: Double): Path?
 
     // Devices & pairing
     fun createPairingCode(): String

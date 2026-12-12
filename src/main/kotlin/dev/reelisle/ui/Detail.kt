@@ -3,7 +3,10 @@ package dev.reelisle.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,7 +58,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,6 +79,7 @@ import coil3.compose.AsyncImage
 import dev.reelisle.model.Asset
 import dev.reelisle.model.AssetMeta
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openani.mediamp.compose.MediampPlayerSurface
@@ -245,55 +258,148 @@ private fun MetaRow(label: String, value: String) {
     }
 }
 
-// ---------------------------------------------------------------- image viewer
+// ---------------------------------------------------------------- image viewer / player
 
+@Composable
+private fun FilmStrip(state: AppState, current: Asset) {
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val index = state.assets.indexOfFirst { it.id == current.id }
+    LaunchedEffect(current.id) {
+        if (index >= 0) listState.animateScrollToItem(maxOf(0, index - 3))
+    }
+    androidx.compose.foundation.lazy.LazyRow(
+        state = listState,
+        modifier = Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.72f))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(state.assets, key = { it.id }) { item ->
+            var thumb by remember(item.id, item.mtimeMs) { mutableStateOf<File?>(null) }
+            LaunchedEffect(item.id, item.mtimeMs) {
+                thumb = withContext(Dispatchers.IO) {
+                    try { state.repo.thumbnailPath(item, 256)?.toFile() } catch (e: Exception) { null }
+                }
+            }
+            val active = item.id == current.id
+            Box(
+                Modifier.width(96.dp).height(60.dp).clip(RoundedCornerShape(8.dp))
+                    .background(Panel3)
+                    .border(if (active) 2.dp else 1.dp, if (active) BrandBright else Line, RoundedCornerShape(8.dp))
+                    .clickable { state.openAsset(item) },
+                contentAlignment = Alignment.Center,
+            ) {
+                val file = thumb ?: if (item.mediaType != "video") File(item.absolutePath) else null
+                if (file != null) {
+                    AsyncImage(file, item.fileName, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                } else {
+                    Icon(Icons.Filled.Movie, null, tint = Faint, modifier = Modifier.size(22.dp))
+                }
+                if (item.mediaType == "video") {
+                    Text("▶", color = Color.White, fontSize = 13.sp,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                            .clip(RoundedCornerShape(4.dp)).background(Color.Black.copy(alpha = 0.6f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun ImageViewer(state: AppState, asset: Asset) {
     var scale by remember(asset.id) { mutableFloatStateOf(1f) }
     var offset by remember(asset.id) { mutableStateOf(Offset.Zero) }
     var preview by remember(asset.id) { mutableStateOf<File?>(null) }
+    var viewport by remember { mutableStateOf(androidx.compose.ui.geometry.Size.Zero) }
+    val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
     LaunchedEffect(asset.id) {
         preview = withContext(Dispatchers.IO) {
             try { state.repo.previewPath(asset)?.toFile() } catch (e: Exception) { null }
         }
+        focusRequester.requestFocus()
+    }
+    fun zoomAt(cursor: Offset, factor: Float) {
+        val newScale = (scale * factor).coerceIn(0.5f, 8f)
+        val ratio = newScale / scale
+        val center = Offset(viewport.width / 2f, viewport.height / 2f)
+        offset = (cursor - center) - (cursor - center - offset) * ratio
+        scale = newScale
+        if (scale <= 1f) offset = Offset.Zero
     }
     Dialog(
         onDismissRequest = { state.viewerAsset = null },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxSize()) {
-                AsyncImage(
-                    model = preview ?: File(asset.absolutePath),
-                    contentDescription = asset.fileName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                        .pointerInput(asset.id) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(0.5f, 6f)
-                                offset += pan
-                            }
+            Column(
+                Modifier.fillMaxSize()
+                    .focusRequester(focusRequester)
+                    .focusable()
+                    .onKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                        when (event.key) {
+                            Key.Escape -> { state.viewerAsset = null; true }
+                            Key.DirectionLeft -> { state.neighborAsset(asset, -1)?.let { state.openAsset(it) }; true }
+                            Key.DirectionRight -> { state.neighborAsset(asset, 1)?.let { state.openAsset(it) }; true }
+                            else -> false
                         }
-                        .graphicsLayer(
-                            scaleX = scale, scaleY = scale,
-                            translationX = offset.x, translationY = offset.y,
-                        ),
-                )
+                    }
+            ) {
                 Row(
-                    Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                    Modifier.fillMaxWidth()
                         .background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    TextButtonLight("‹ 上一个") { state.neighborAsset(asset, -1)?.let { state.openAsset(it) } }
                     Text(asset.fileName, color = Color.White, fontSize = 14.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    TextButtonLight("−") { scale = (scale / 1.25f).coerceAtLeast(0.5f) }
+                    TextButtonLight("−") { zoomAt(Offset(viewport.width / 2f, viewport.height / 2f), 1f / 1.25f) }
                     Text("${(scale * 100).toInt()}%", color = Color.White, fontSize = 12.sp)
-                    TextButtonLight("+") { scale = (scale * 1.25f).coerceAtMost(6f) }
+                    TextButtonLight("+") { zoomAt(Offset(viewport.width / 2f, viewport.height / 2f), 1.25f) }
                     TextButtonLight("重置") { scale = 1f; offset = Offset.Zero }
+                    TextButtonLight("下一个 ›") { state.neighborAsset(asset, 1)?.let { state.openAsset(it) } }
                     IconButton(onClick = { state.viewerAsset = null }) {
                         Icon(Icons.Filled.Close, "关闭", tint = Color.White)
                     }
                 }
+                Box(
+                    Modifier.weight(1f).fillMaxWidth()
+                        .onSizeChanged { viewport = androidx.compose.ui.geometry.Size(it.width.toFloat(), it.height.toFloat()) }
+                        .onPointerEvent(PointerEventType.Scroll) { event ->
+                            val change = event.changes.firstOrNull() ?: return@onPointerEvent
+                            val delta = change.scrollDelta.y
+                            if (delta != 0f) {
+                                zoomAt(change.position, if (delta < 0) 1.15f else 1f / 1.15f)
+                                change.consume()
+                            }
+                        }
+                        .pointerInput(asset.id) {
+                            detectTapGestures(onDoubleTap = { pos ->
+                                if (scale > 1f) { scale = 1f; offset = Offset.Zero } else zoomAt(pos, 2.5f)
+                            })
+                        }
+                        .pointerInput(asset.id, scale) {
+                            if (scale > 1f) {
+                                detectDragGestures { change, drag ->
+                                    change.consume()
+                                    offset += drag
+                                }
+                            }
+                        }
+                ) {
+                    AsyncImage(
+                        model = preview ?: File(asset.absolutePath),
+                        contentDescription = asset.fileName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale, scaleY = scale,
+                                translationX = offset.x, translationY = offset.y,
+                            ),
+                    )
+                }
+                FilmStrip(state, asset)
             }
         }
     }
@@ -316,13 +422,25 @@ fun VideoPlayer(state: AppState, asset: Asset) {
     val positionMs by player.currentPositionMillis.collectAsState()
     var speed by remember(asset.id) { mutableFloatStateOf(1f) }
     var scrubbing by remember(asset.id) { mutableStateOf<Float?>(null) }
+    var scrubFrame by remember(asset.id) { mutableStateOf<File?>(null) }
     val durationMs = (asset.durationMs ?: 0L).coerceAtLeast(1L)
+    val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
 
     LaunchedEffect(asset.id) {
+        focusRequester.requestFocus()
         try {
             player.playUri(File(asset.absolutePath).toURI().toString())
         } catch (e: Exception) {
             state.message = "播放失败：${e.message ?: "无法打开视频"}"
+        }
+    }
+    // Scrub thumbnail: debounce + 2s-bucket frame cache.
+    LaunchedEffect(scrubbing) {
+        val fraction = scrubbing ?: return@LaunchedEffect
+        delay(160)
+        val seconds = fraction * durationMs / 1000.0
+        scrubFrame = withContext(Dispatchers.IO) {
+            try { state.repo.framePath(asset, seconds)?.toFile() } catch (e: Exception) { null }
         }
     }
 
@@ -331,19 +449,57 @@ fun VideoPlayer(state: AppState, asset: Asset) {
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.fillMaxSize()
+                    .focusRequester(focusRequester)
+                    .focusable()
+                    .onKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                        when (event.key) {
+                            Key.Escape -> { state.playerAsset = null; true }
+                            Key.Spacebar -> { player.togglePlayWhenReady(); true }
+                            Key.DirectionLeft -> { state.neighborAsset(asset, -1)?.let { state.openAsset(it) }; true }
+                            Key.DirectionRight -> { state.neighborAsset(asset, 1)?.let { state.openAsset(it) }; true }
+                            else -> false
+                        }
+                    }
+            ) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    TextButtonLight("‹ 上一个") { state.neighborAsset(asset, -1)?.let { state.openAsset(it) } }
                     Text(asset.fileName, color = Color.White, fontSize = 14.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    TextButtonLight("小窗播放") {
+                        state.miniStartMs = positionMs
+                        state.miniPlayerAsset = asset
+                        state.playerAsset = null
+                    }
+                    TextButtonLight("下一个 ›") { state.neighborAsset(asset, 1)?.let { state.openAsset(it) } }
                     IconButton(onClick = { state.playerAsset = null }) {
                         Icon(Icons.Filled.Close, "关闭", tint = Color.White)
                     }
                 }
                 MediampPlayerSurface(player, Modifier.weight(1f).fillMaxWidth())
                 Column(Modifier.fillMaxWidth().background(Color(0xFF0D1417)).padding(horizontal = 18.dp, vertical = 12.dp)) {
+                    val scrub = scrubbing
+                    if (scrub != null) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val frame = scrubFrame
+                            if (frame != null) {
+                                AsyncImage(frame, "进度预览",
+                                    Modifier.width(160.dp).height(90.dp).clip(RoundedCornerShape(8.dp)),
+                                    contentScale = ContentScale.Crop)
+                                Spacer(Modifier.width(10.dp))
+                            }
+                            Text(fmtDuration((scrub * durationMs).toLong()), color = Color.White, fontSize = 14.sp)
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { player.togglePlayWhenReady() }) {
                             Icon(
@@ -365,7 +521,7 @@ fun VideoPlayer(state: AppState, asset: Asset) {
                         )
                         Text(fmtDuration(asset.durationMs), color = Muted, fontSize = 12.sp)
                         Spacer(Modifier.width(14.dp))
-                        listOf(0.5f, 1f, 1.5f, 2f).forEach { s ->
+                        listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
                             Text(
                                 "${s}×",
                                 color = if (speed == s) BrandBright else Muted,
@@ -383,6 +539,59 @@ fun VideoPlayer(state: AppState, asset: Asset) {
                     if (playerState.isBuffering) {
                         Text("缓冲中…", color = Muted, fontSize = 11.sp)
                     }
+                }
+                FilmStrip(state, asset)
+            }
+        }
+    }
+}
+
+/** In-app picture-in-picture: small always-on-top-of-content player in the main window corner. */
+@Composable
+fun MiniPlayer(state: AppState, asset: Asset, modifier: Modifier = Modifier) {
+    val player = rememberMediampPlayer()
+    val scope = rememberCoroutineScope()
+    val playerState by player.state.collectAsState()
+    LaunchedEffect(asset.id) {
+        try {
+            player.playUri(File(asset.absolutePath).toURI().toString())
+            if (state.miniStartMs > 0) {
+                delay(350)
+                try { player.seekTo(state.miniStartMs) } catch (e: Exception) { /* ignore */ }
+            }
+        } catch (e: Exception) {
+            state.message = "小窗播放失败：${e.message ?: "无法打开视频"}"
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color.Black,
+        shadowElevation = 12.dp,
+        modifier = modifier.width(360.dp).border(1.dp, Line, RoundedCornerShape(14.dp)),
+    ) {
+        Column {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
+                MediampPlayerSurface(player, Modifier.fillMaxSize())
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { player.togglePlayWhenReady() }, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        if (playerState.playWhenReady) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        if (playerState.playWhenReady) "暂停" else "播放",
+                        tint = Color.White, modifier = Modifier.size(20.dp),
+                    )
+                }
+                Text(asset.fileName, color = Color.White, fontSize = 12.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                TextButtonLight("展开") {
+                    state.miniPlayerAsset = null
+                    state.playerAsset = asset
+                }
+                IconButton(onClick = { state.miniPlayerAsset = null }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Filled.Close, "关闭小窗", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
         }

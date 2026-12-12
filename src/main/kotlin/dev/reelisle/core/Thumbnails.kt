@@ -101,6 +101,28 @@ class Thumbnailer(private val dataDir: Path) {
         }
     }
 
+    /** Frame at a specific timestamp for scrub previews; cached in 2s buckets. */
+    fun frameAt(asset: Asset, seconds: Double, size: Int = 320): Path? {
+        if (asset.mediaType != "video") return null
+        val source = Path.of(asset.absolutePath)
+        if (!Files.isRegularFile(source)) return null
+        val bucket = (seconds / 2.0).toInt().coerceAtLeast(0)
+        val cache = dataDir.resolve("frames").resolve("${asset.id}_$bucket.jpg")
+        if (isFresh(cache, source, asset.mtimeMs)) return cache
+        return try {
+            Files.createDirectories(cache.parent)
+            val tmp = cache.resolveSibling(cache.fileName.toString() + ".tmp-${Thread.currentThread().id}.jpg")
+            val ok = ffmpegFrame(source, tmp, size, bucket * 2.0 + 0.5)
+            if (!ok || !Files.isRegularFile(tmp) || Files.size(tmp) == 0L) {
+                Files.deleteIfExists(tmp); null
+            } else {
+                Files.move(tmp, cache, StandardCopyOption.REPLACE_EXISTING)
+                try { Files.setLastModifiedTime(cache, Files.getLastModifiedTime(source)) } catch (e: Exception) {}
+                cache
+            }
+        } catch (e: Exception) { null }
+    }
+
     private fun seekSeconds(asset: Asset): Double {
         val durationMs = asset.durationMs ?: return 1.0
         if (durationMs < 2000) return 0.0

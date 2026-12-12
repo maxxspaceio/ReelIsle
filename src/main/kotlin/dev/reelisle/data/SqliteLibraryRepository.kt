@@ -1696,6 +1696,8 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         return path
     }
 
+    override fun framePath(asset: Asset, seconds: Double): Path? = thumbnailer.frameAt(asset, seconds)
+
     private fun registerThumbnail(asset: Asset, kind: String, path: Path) {
         try {
             lock.withLock {
