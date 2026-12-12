@@ -73,6 +73,8 @@ interface LibraryRepository : AutoCloseable {
     /** Small persisted settings (schema_meta), e.g. the phone-upload inbox folder. */
     fun getSetting(key: String): String?
     fun setSetting(key: String, value: String?)
+    /** Emits a transcode progress event for SSE subscribers (desktop + phones). */
+    fun notifyTranscodeProgress(jobId: String, progress: Double, done: Boolean)
     fun revokeDevice(deviceId: Long)
     /** Rotates the token of an existing device (HTTP->HTTPS migration); null when revoked/unknown. */
     fun rotateDeviceToken(deviceId: Long): PairResult?

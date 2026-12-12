@@ -95,9 +95,33 @@ private fun PermissionSwitch(
     }
 }
 
+private fun transcodeStatusText(job: dev.reelisle.lan.TranscodeJob): String {
+    val preset = when (job.preset) {
+        "smooth" -> "流畅"
+        "hd" -> "高清"
+        else -> "均衡"
+    }
+    val status = when (job.status) {
+        "queued" -> "排队中（第 ${job.queuePosition} 个）"
+        "running" -> "转码中 ${(job.progress * 100).toInt()}%"
+        "paused" -> "已暂停（继续时从头转）"
+        "cancelled" -> "已取消"
+        "done" -> "已完成"
+        "failed" -> "失败${job.error?.let { "：$it" } ?: ""}"
+        else -> job.status
+    }
+    return "$preset · $status"
+}
+
 @Composable
 fun LanPage(state: AppState, modifier: Modifier) {
     LaunchedEffect(Unit) { state.loadCertInfo() }
+    LaunchedEffect(Unit) {
+        while (true) {
+            state.refreshTranscodeJobs()
+            kotlinx.coroutines.delay(2000)
+        }
+    }
     Column(modifier) {
         PageHeader("局域网", "手机与电脑在同一 Wi-Fi 下扫码配对（HTTPS），即可看图、播视频、打标收藏。") {
             Button(onClick = { state.toggleLan() }, shape = RoundedCornerShape(10.dp)) {
@@ -251,6 +275,68 @@ fun LanPage(state: AppState, modifier: Modifier) {
                         ) { Text("更改目录") }
                         if (state.uploadInboxCustom) {
                             TextButton(onClick = { state.resetUploadInbox() }) { Text("恢复默认") }
+                        }
+                    }
+                }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Text("转码队列", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "手机选档位（流畅 720p / 均衡 1080p / 高清 1080p 高码率）后由电脑转码。" +
+                            "同时只跑 1 个且限制线程，避免拖慢浏览。暂停运行中的任务会停止转码，恢复时从头转（已缓存的不受影响）。",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (state.transcodeJobs.isEmpty()) {
+                        Text("暂无转码任务。", color = Muted, fontSize = 13.sp)
+                    }
+                    state.transcodeJobs.take(12).forEach { job ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    job.fileName.ifEmpty { "素材 ${job.assetId}" },
+                                    fontSize = 13.sp, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    transcodeStatusText(job),
+                                    color = Muted, fontSize = 12.sp,
+                                )
+                            }
+                            when (job.status) {
+                                "queued", "running" -> {
+                                    TextButton(onClick = { state.transcodeControl(job, "pause") }) {
+                                        Text("暂停")
+                                    }
+                                    TextButton(onClick = { state.transcodeControl(job, "cancel") }) {
+                                        Text("取消", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                                "paused" -> {
+                                    TextButton(onClick = { state.transcodeControl(job, "resume") }) {
+                                        Text("继续")
+                                    }
+                                    TextButton(onClick = { state.transcodeControl(job, "cancel") }) {
+                                        Text("取消", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                                "failed", "cancelled" -> {
+                                    TextButton(onClick = { state.transcodeControl(job, "retry") }) {
+                                        Text("重试")
+                                    }
+                                }
+                            }
+                        }
+                        if (job.status == "running") {
+                            androidx.compose.material3.LinearProgressIndicator(
+                                progress = { job.progress.toFloat().coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
                 }

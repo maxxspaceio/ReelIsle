@@ -195,7 +195,17 @@ data class TranscodeDto(
     val done: Boolean = false,
     val error: String? = null,
     val streamUrl: String? = null,
+    val preset: String = "balanced",
+    val presetLabel: String = "均衡",
+    val fileName: String = "",
+    val queuePosition: Int = 0,
 )
+
+@Serializable
+data class TranscodeRequest(val preset: String? = null)
+
+@Serializable
+data class TranscodeListDto(val items: List<TranscodeJob>)
 
 private fun Asset.toDto() = AssetDto(
     id, rootId, relPath, fileName, ext, mediaType, sizeBytes, mtimeMs,
@@ -210,7 +220,11 @@ private fun Asset.toDetailDto(meta: AssetMeta?) = AssetDetailDto(
 private fun TranscodeJob.toDto() = TranscodeDto(
     jobId = jobId, assetId = assetId, status = status, progress = progress,
     done = done, error = error,
-    streamUrl = if (done) "/api/v1/assets/$assetId/stream?transcoded=1" else null,
+    streamUrl = if (done) "/api/v1/assets/$assetId/stream?transcoded=1&preset=$preset" else null,
+    preset = preset,
+    presetLabel = TranscodePreset.fromId(preset).label,
+    fileName = fileName,
+    queuePosition = queuePosition,
 )
 
 // ---------------------------------------------------------------------------
@@ -616,7 +630,9 @@ fun Application.reelisleModule(
         get("/api/v1/assets/{id}/stream") {
             val asset = call.assetOr404(repo) ?: return@get
             val transcoded = call.request.queryParameters["transcoded"]?.lowercase() in setOf("1", "true", "yes")
-            val file = if (transcoded) transcode.cachedFile(asset.id) else Paths.get(asset.absolutePath)
+            val preset = TranscodePreset.fromId(call.request.queryParameters["preset"])
+            val file = if (transcoded) transcode.cachedFile(asset.id, preset)
+                else Paths.get(asset.absolutePath)
             if (!Files.isRegularFile(file)) {
                 call.respondError(
                     HttpStatusCode.NotFound, "not_found",
@@ -847,15 +863,23 @@ fun Application.reelisleModule(
                 call.respondError(HttpStatusCode.BadRequest, "not_video", "仅视频可转码")
                 return@post
             }
-            if (!transcode.isCached(asset.id) && !Files.isRegularFile(Paths.get(asset.absolutePath))) {
+            val request = runCatching { call.receive<TranscodeRequest>() }.getOrNull()
+            val preset = TranscodePreset.fromId(request?.preset)
+            if (!transcode.isCached(asset.id, preset) &&
+                !Files.isRegularFile(Paths.get(asset.absolutePath))
+            ) {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "文件不存在")
                 return@post
             }
-            val job = transcode.start(asset)
+            val job = transcode.start(asset, preset)
             call.respond(
                 if (job.done) HttpStatusCode.OK else HttpStatusCode.Accepted,
                 ApiResponse(data = job.toDto()),
             )
+        }
+
+        get("/api/v1/transcode") {
+            call.respond(ApiResponse(data = TranscodeListDto(transcode.jobs())))
         }
 
         get("/api/v1/transcode/{jobId}") {
@@ -864,6 +888,21 @@ fun Application.reelisleModule(
             if (job == null) {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "转码任务不存在")
                 return@get
+            }
+            call.respond(ApiResponse(data = job.toDto()))
+        }
+
+        post("/api/v1/transcode/{jobId}/{action}") {
+            val jobId = call.parameters["jobId"].orEmpty()
+            val action = call.parameters["action"].orEmpty()
+            if (action !in setOf("pause", "resume", "cancel", "retry")) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "操作无效")
+                return@post
+            }
+            val job = transcode.control(jobId, action)
+            if (job == null) {
+                call.respondError(HttpStatusCode.NotFound, "not_found", "转码任务不存在")
+                return@post
             }
             call.respond(ApiResponse(data = job.toDto()))
         }
@@ -1148,7 +1187,9 @@ class LanServer(private val repo: LibraryRepository) : LanController {
     private val lock = Any()
     @Volatile
     private var server: EmbeddedServer<*, *>? = null
-    private var transcode: TranscodeService? = null
+    private val transcodeService = TranscodeService(repo).apply {
+        onUpdate = { job -> repo.notifyTranscodeProgress(job.jobId, job.progress, job.done) }
+    }
     private val runtime = LanRuntimeInfo()
     @Volatile
     private var cert: TlsMaterial? = null
@@ -1233,8 +1274,13 @@ class LanServer(private val repo: LibraryRepository) : LanController {
         startLocked(port)
     }
 
+    override fun transcodeJobs(): List<TranscodeJob> = transcodeService.jobs()
+
+    override fun transcodeControl(jobId: String, action: String): TranscodeJob? =
+        transcodeService.control(jobId, action)
+
     private fun startLocked(port: Int): Int {
-        val service = TranscodeService(repo)
+        val service = transcodeService
         val lan = lanAddress()
         val hosts = listOfNotNull(lan, "127.0.0.1").distinct()
         val httpPort = port
@@ -1273,11 +1319,9 @@ class LanServer(private val repo: LibraryRepository) : LanController {
             try {
                 build(withTls = false).start(wait = false)
             } catch (e2: Exception) {
-                service.close()
                 throw e2
             }
         }
-        transcode = service
         server = started
         val resolved = runCatching {
             runBlocking { started.engine.resolvedConnectors() }
@@ -1302,8 +1346,7 @@ class LanServer(private val repo: LibraryRepository) : LanController {
         runtime.httpPort = 0
         runtime.httpsPort = 0
         runCatching { current.stop(gracePeriodMillis = 500L, timeoutMillis = 2_000L) }
-        transcode?.close()
-        transcode = null
+        // Transcode queue keeps running across listener restarts (cert regen).
     }
 
     companion object {

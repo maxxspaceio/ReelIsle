@@ -5,6 +5,8 @@ import dev.reelisle.lan.LanRuntimeInfo
 import dev.reelisle.lan.TlsCertStore
 import dev.reelisle.lan.TranscodeService
 import dev.reelisle.lan.UploadService
+import dev.reelisle.lan.TranscodePreset
+import dev.reelisle.model.Asset
 import dev.reelisle.lan.reelisleModule
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -284,5 +286,66 @@ class LanEnhanceTest {
             assertFalse(Files.exists(inbox.resolve("fake.jpg")))
         }
         repo.close()
+    }
+
+    @Test fun transcodeQueuePauseCancelRetryAndPresets() = runBlocking {
+        // Fake ffmpeg: sleeps, then writes the output file (last argument).
+        // POSIX-only; on Windows CI the queue-control part is skipped.
+        val sh = Path.of("/bin/sh")
+        if (!Files.isExecutable(sh)) return@runBlocking
+        val script = tmp.resolve("fake-ffmpeg.sh")
+        Files.writeString(script, """
+            #!/bin/sh
+            for last; do :; done
+            echo "out_time_us=500000"
+            sleep 2
+            printf 'fake-mp4' > "${'$'}last"
+            echo "progress=end"
+        """.trimIndent())
+        script.toFile().setExecutable(true)
+        val media = tmp.resolve("media6"); Files.createDirectories(media)
+        val video = media.resolve("clip.mkv"); Files.write(video, ByteArray(1024))
+        fun asset(id: Long) = Asset(
+            id = id, rootId = 1, relPath = "clip.mkv",
+            absolutePath = video.toString(), fileName = "clip.mkv", ext = "mkv",
+            mediaType = "video", sizeBytes = 1024, mtimeMs = 0, durationMs = 1000,
+        )
+        val service = TranscodeService(tmp.resolve("data6"), ffmpegPath = script.toString())
+        try {
+            val j1 = service.start(asset(1), TranscodePreset.SMOOTH)
+            val j2 = service.start(asset(2), TranscodePreset.HD)
+            // One at a time: j2 queued with position, then pause + cancel it.
+            assertEquals("queued", service.job(j2.jobId)!!.status)
+            assertEquals(1, service.job(j2.jobId)!!.queuePosition)
+            assertEquals("paused", service.control(j2.jobId, "pause")!!.status)
+            assertEquals("cancelled", service.control(j2.jobId, "cancel")!!.status)
+            // Retry re-queues; cancel while queued again.
+            assertEquals("queued", service.control(j2.jobId, "retry")!!.status)
+            assertEquals("cancelled", service.control(j2.jobId, "cancel")!!.status)
+            // Pause the running job: ffmpeg stopped, resume re-runs to done.
+            var waited = 0
+            while (service.job(j1.jobId)!!.status != "running" && waited < 5000) {
+                kotlinx.coroutines.delay(50); waited += 50
+            }
+            assertEquals("running", service.job(j1.jobId)!!.status)
+            service.control(j1.jobId, "pause")
+            service.awaitIdle(10_000)
+            assertEquals("paused", service.job(j1.jobId)!!.status)
+            assertFalse(service.isCached(1, TranscodePreset.SMOOTH))
+            service.control(j1.jobId, "resume")
+            service.awaitIdle(15_000)
+            assertEquals("done", service.job(j1.jobId)!!.status)
+            assertTrue(service.isCached(1, TranscodePreset.SMOOTH))
+            assertTrue(Files.isRegularFile(
+                tmp.resolve("data6/transcode-cache/1-smooth.mp4")))
+            // Balanced keeps legacy cache name; presets are separate files.
+            assertEquals("1.mp4", service.cachedFile(1).fileName.toString())
+            assertEquals("1-hd.mp4",
+                service.cachedFile(1, TranscodePreset.HD).fileName.toString())
+            // Cached preset returns done immediately.
+            assertEquals("done", service.start(asset(1), TranscodePreset.SMOOTH).status)
+        } finally {
+            service.close()
+        }
     }
 }

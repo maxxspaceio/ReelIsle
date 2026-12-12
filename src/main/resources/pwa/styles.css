@@ -244,3 +244,8 @@ input:focus { outline: 2px solid var(--brand); outline-offset: 0; }
   padding: 7px 14px; border-radius: 9px; background: var(--surface-2);
   border: 1px solid var(--border); font-size: 13px;
 }
+
+/* Transcode presets / progress */
+.transcode-main { flex: 1; min-width: 0; }
+.transcode-presets { margin-top: 8px; }
+.transcode-bar { align-items: flex-start; }

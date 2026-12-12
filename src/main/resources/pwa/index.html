@@ -148,7 +148,22 @@
   </div>
   <div id="detailMedia" class="detail-media"></div>
   <div id="transcodeBar" class="transcode-bar" hidden>
-    <span id="transcodeText">此视频编码可能无法直接播放。</span>
+    <div class="transcode-main">
+      <span id="transcodeText">此视频编码可能无法直接播放。</span>
+      <div class="chip-row transcode-presets" id="transcodePresets" aria-label="转码档位">
+        <button type="button" class="chip" data-preset="smooth">流畅 720p</button>
+        <button type="button" class="chip active" data-preset="balanced">均衡 1080p</button>
+        <button type="button" class="chip" data-preset="hd">高清</button>
+      </div>
+      <div class="upload-bar" id="transcodeProgressWrap" hidden>
+        <div id="transcodeProgress"></div>
+      </div>
+      <div class="upload-actions" id="transcodeActions" hidden>
+        <button id="transcodePause" type="button">暂停</button>
+        <button id="transcodeCancel" type="button">取消</button>
+        <button id="transcodeRetry" type="button" hidden>重试</button>
+      </div>
+    </div>
     <button id="transcodeButton" type="button">转码播放</button>
   </div>
   <div class="detail-body">

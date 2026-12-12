@@ -33,6 +33,8 @@ var state = {
   lastAuthCheck: 0,
   refreshTimer: null,
   transcodeTimer: null,
+  transcodePreset: 'balanced',
+  transcodeJobId: null,
   serverInfo: null,
   secure: location.protocol === 'https:'
 };
@@ -577,7 +579,9 @@ function startTranscode() {
   stopTranscodePolling();
   $('transcodeButton').disabled = true;
   $('transcodeText').textContent = '正在请求电脑转码…';
-  api('/api/v1/assets/' + asset.id + '/transcode', { method: 'POST' }).then(function (job) {
+  api('/api/v1/assets/' + asset.id + '/transcode', {
+    method: 'POST', body: { preset: state.transcodePreset }
+  }).then(function (job) {
     pollTranscode(asset.id, job);
   }).catch(function (err) {
     $('transcodeButton').disabled = false;
@@ -585,29 +589,67 @@ function startTranscode() {
   });
 }
 
+function transcodeControl(action) {
+  if (!state.transcodeJobId || !state.detailAsset) return;
+  var assetId = state.detailAsset.id;
+  api('/api/v1/transcode/' + encodeURIComponent(state.transcodeJobId) + '/' + action,
+    { method: 'POST' })
+    .then(function (job) { pollTranscode(assetId, job); })
+    .catch(function (err) { toast(err.message || '操作失败'); });
+}
+
 function pollTranscode(assetId, job) {
+  state.transcodeJobId = job.jobId;
   function apply(j) {
     if (!state.detailAsset || state.detailAsset.id !== assetId) { stopTranscodePolling(); return; }
+    state.transcodeJobId = j.jobId;
+    var pct = Math.round((j.progress || 0) * 100);
+    $('transcodeProgressWrap').hidden = !(j.status === 'running' || j.status === 'queued');
+    $('transcodeProgress').style.width = pct + '%';
+    $('transcodeActions').hidden = false;
+    $('transcodePause').hidden = !(j.status === 'running' || j.status === 'queued');
+    $('transcodePause').textContent = '暂停';
+    $('transcodeCancel').hidden = !(j.status === 'running' || j.status === 'queued' ||
+      j.status === 'paused');
+    $('transcodeRetry').hidden = !(j.status === 'failed' || j.status === 'cancelled' ||
+      j.status === 'paused');
+    $('transcodeRetry').textContent = j.status === 'paused' ? '继续转码' : '重试';
     if (j.status === 'done') {
       stopTranscodePolling();
-      $('transcodeText').textContent = '转码完成，正在播放转码版本。';
+      $('transcodeProgressWrap').hidden = true;
+      $('transcodeActions').hidden = true;
+      $('transcodeText').textContent =
+        '转码完成（' + (j.presetLabel || '') + '），正在播放转码版本。';
       $('transcodeButton').disabled = false;
       var video = $('detailMedia').querySelector('video');
       if (video) {
-        video.src = '/api/v1/assets/' + assetId + '/stream?transcoded=1';
+        video.src = j.streamUrl ||
+          ('/api/v1/assets/' + assetId + '/stream?transcoded=1&preset=' + j.preset);
         video.play().catch(function () { /* 等待用户点击播放 */ });
       }
     } else if (j.status === 'failed') {
       stopTranscodePolling();
       $('transcodeButton').disabled = false;
       $('transcodeText').textContent = '转码失败' + (j.error ? '：' + j.error : '');
+    } else if (j.status === 'cancelled') {
+      stopTranscodePolling();
+      $('transcodeButton').disabled = false;
+      $('transcodeText').textContent = '转码已取消。';
+    } else if (j.status === 'paused') {
+      stopTranscodePolling();
+      $('transcodeButton').disabled = false;
+      $('transcodeText').textContent = '转码已暂停，继续时将从头转。';
+    } else if (j.status === 'queued') {
+      $('transcodeText').textContent = '排队转码中' +
+        (j.queuePosition ? '（第 ' + j.queuePosition + ' 个）' : '') + '…';
     } else {
-      var pct = Math.round((j.progress || 0) * 100);
-      $('transcodeText').textContent = (j.status === 'queued' ? '排队转码中…' : '转码中 ' + pct + '%…');
+      $('transcodeText').textContent = '转码中 ' + pct + '%（' +
+        (j.presetLabel || '') + '）…';
     }
   }
   apply(job);
-  if (job.status === 'done' || job.status === 'failed') return;
+  if (['done', 'failed', 'cancelled', 'paused'].indexOf(job.status) >= 0) return;
+  stopTranscodePolling();
   state.transcodeTimer = setInterval(function () {
     api('/api/v1/transcode/' + encodeURIComponent(job.jobId)).then(apply).catch(function () {
       stopTranscodePolling();
@@ -925,6 +967,15 @@ function startEvents() {
       scheduleRefresh(name, payload);
     });
   });
+  source.addEventListener('transcode.progress', function (event) {
+    var payload = {};
+    try { payload = JSON.parse(event.data || '{}'); } catch (e) { /* ignore */ }
+    if (payload.jobId && payload.jobId === state.transcodeJobId && state.detailAsset) {
+      api('/api/v1/transcode/' + encodeURIComponent(payload.jobId))
+        .then(function (job) { pollTranscode(state.detailAsset.id, job); })
+        .catch(function () { /* 轮询兜底 */ });
+    }
+  });
   source.addEventListener('device.updated', function (event) {
     var payload = {};
     try { payload = JSON.parse(event.data || '{}'); } catch (e) { /* ignore */ }
@@ -1085,6 +1136,20 @@ function init() {
     if (e.key === 'Enter') addTagFromInput();
   });
   $('transcodeButton').addEventListener('click', startTranscode);
+  $('transcodePresets').addEventListener('click', function (e) {
+    var chip = e.target.closest('[data-preset]');
+    if (!chip) return;
+    state.transcodePreset = chip.dataset.preset;
+    $('transcodePresets').querySelectorAll('.chip').forEach(function (c) {
+      c.classList.toggle('active', c === chip);
+    });
+  });
+  $('transcodePause').addEventListener('click', function () { transcodeControl('pause'); });
+  $('transcodeCancel').addEventListener('click', function () { transcodeControl('cancel'); });
+  $('transcodeRetry').addEventListener('click', function () {
+    var label = $('transcodeRetry').textContent;
+    transcodeControl(label.indexOf('继续') >= 0 ? 'resume' : 'retry');
+  });
 
   var touchX = null;
   $('detailMedia').addEventListener('touchstart', function (e) {

@@ -8,6 +8,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import dev.reelisle.data.LibraryRepository
 import dev.reelisle.lan.CertInfo
 import dev.reelisle.lan.LanController
+import dev.reelisle.lan.TranscodeJob
 import dev.reelisle.lan.UploadInbox
 import dev.reelisle.model.Asset
 import dev.reelisle.model.AssetFilter
@@ -86,6 +87,7 @@ class AppState(
     var certInfo by mutableStateOf<CertInfo?>(null)
     var pairingCode by mutableStateOf<String?>(null)
     var pairingUrl by mutableStateOf<String?>(null)
+    var transcodeJobs by mutableStateOf<List<TranscodeJob>>(emptyList())
     var uploadInboxPath by mutableStateOf<String?>(null)
     var uploadInboxCustom by mutableStateOf(false)
 
@@ -604,6 +606,15 @@ class AppState(
             certInfo = cert; lanHttpsPort = lan.httpsPort
             uploadInboxPath = inbox; uploadInboxCustom = custom
         }
+    }
+
+    fun refreshTranscodeJobs() {
+        transcodeJobs = lan.transcodeJobs()
+    }
+
+    fun transcodeControl(job: TranscodeJob, action: String) = io {
+        lan.transcodeControl(job.jobId, action)
+        withContext(Dispatchers.Main) { refreshTranscodeJobs() }
     }
 
     fun chooseUploadInbox() = io {

@@ -26,6 +26,10 @@ interface LanController {
     fun regenerateCertificate(): CertInfo?
     fun httpsBaseUrl(): String?
     fun httpBaseUrl(): String?
+    /** Transcode queue snapshot for the desktop queue view. */
+    fun transcodeJobs(): List<TranscodeJob>
+    /** pause | resume | cancel | retry */
+    fun transcodeControl(jobId: String, action: String): TranscodeJob?
 }
 
 fun createLanController(repo: LibraryRepository): LanController = LanServer(repo)

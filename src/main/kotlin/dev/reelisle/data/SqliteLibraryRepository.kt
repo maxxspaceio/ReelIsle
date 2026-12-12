@@ -1841,6 +1841,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
     }
 
+    override fun notifyTranscodeProgress(jobId: String, progress: Double, done: Boolean) {
+        bump(LibraryEvent.TranscodeProgress(jobId, progress, done))
+    }
+
     override fun getSetting(key: String): String? = lock.withLock {
         queryOne("SELECT value FROM schema_meta WHERE key=?", listOf(key)) { it.textOrNull(0) }
     }
