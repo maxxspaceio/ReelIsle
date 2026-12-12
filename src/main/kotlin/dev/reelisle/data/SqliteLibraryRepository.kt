@@ -1854,7 +1854,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     private fun currentAsset(assetId: Long): Asset? =
         lock.withLock { assetsByIdsLocked(listOf(assetId)).firstOrNull() }
 
-    override fun trashAssets(assetIds: Collection<Long>, actor: String): OperationRecord {
+    // File operations hold scanLock for their whole duration so a
+    // watcher-triggered scan cannot observe intermediate states (e.g. the
+    // temp name of a case-only rename on Windows) and rewrite rows
+    // underneath the operation. DB lock is still released during IO.
+    override fun trashAssets(assetIds: Collection<Long>, actor: String): OperationRecord =
+        scanLock.withLock { trashAssetsLocked(assetIds, actor) }
+
+    private fun trashAssetsLocked(assetIds: Collection<Long>, actor: String): OperationRecord {
         val assets = lock.withLock { assetsByIdsLocked(assetIds) }
         val planned = assets.map { asset ->
             OpItem(
@@ -1928,6 +1935,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     }
 
     override fun moveAssets(
+        assetIds: Collection<Long>, targetDir: Path, actor: String,
+    ): OperationRecord = scanLock.withLock { moveAssetsLocked(assetIds, targetDir, actor) }
+
+    private fun moveAssetsLocked(
         assetIds: Collection<Long>, targetDir: Path, actor: String,
     ): OperationRecord {
         val target = targetDir.toAbsolutePath().normalize()
@@ -2095,7 +2106,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         return null
     }
 
-    override fun renameAssets(newNames: Map<Long, String>, actor: String): OperationRecord {
+    override fun renameAssets(newNames: Map<Long, String>, actor: String): OperationRecord =
+        scanLock.withLock { renameAssetsLocked(newNames, actor) }
+
+    private fun renameAssetsLocked(newNames: Map<Long, String>, actor: String): OperationRecord {
         val assets = lock.withLock { assetsByIdsLocked(newNames.keys) }
         val planned = assets.map { asset ->
             OpItem(
@@ -2257,7 +2271,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
      * outside the DB lock, one item at a time.
      * Returns true only when every item is undone (or was a no-op).
      */
-    override fun undoOperation(operationId: Long): Boolean {
+    override fun undoOperation(operationId: Long): Boolean =
+        scanLock.withLock { undoOperationLocked(operationId) }
+
+    private fun undoOperationLocked(operationId: Long): Boolean {
         data class UndoRow(
             val assetId: Long, val before: JsonObject,
             val after: JsonObject, val itemStatus: String,
