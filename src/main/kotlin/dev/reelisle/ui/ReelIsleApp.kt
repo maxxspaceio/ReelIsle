@@ -5,6 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.draganddrop.dragAndDropSource
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -75,6 +77,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.DragAndDropTransferAction
+import androidx.compose.ui.draganddrop.DragAndDropTransferData
+import androidx.compose.ui.draganddrop.DragAndDropTransferable
+import androidx.compose.ui.draganddrop.awtTransferable
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -103,6 +111,8 @@ import dev.reelisle.model.Asset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.StringSelection
 import java.io.File
 
 @Composable
@@ -128,6 +138,7 @@ fun ReelIsleApp(repo: LibraryRepository, lan: LanController) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(
                 Modifier.fillMaxSize()
+                    .externalFileDropTarget(state)
                     .focusRequester(focusRequester)
                     .focusable()
                     .onPreviewKeyEvent { event -> handleCtrlKey(state, event) }
@@ -213,6 +224,65 @@ private fun handleKey(state: AppState, event: androidx.compose.ui.input.key.KeyE
     }
 }
 
+private const val DRAG_PREFIX = "reelisle-assets:"
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+private fun dragPayloadIds(event: DragAndDropEvent): List<Long> {
+    return try {
+        val text = event.awtTransferable.getTransferData(DataFlavor.stringFlavor) as? String ?: return emptyList()
+        if (!text.startsWith(DRAG_PREFIX)) return emptyList()
+        text.removePrefix(DRAG_PREFIX).split(",").mapNotNull { it.trim().toLongOrNull() }
+    } catch (e: Exception) { emptyList() }
+}
+
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun Modifier.assetDropTarget(onDropIds: (List<Long>) -> Unit): Modifier {
+    var highlighted by remember { mutableStateOf(false) }
+    val target = remember(onDropIds) {
+        object : DragAndDropTarget {
+            override fun onEntered(event: DragAndDropEvent) { highlighted = true }
+            override fun onExited(event: DragAndDropEvent) { highlighted = false }
+            override fun onEnded(event: DragAndDropEvent) { highlighted = false }
+            override fun onDrop(event: DragAndDropEvent): Boolean {
+                highlighted = false
+                val ids = dragPayloadIds(event)
+                if (ids.isEmpty()) return false
+                onDropIds(ids)
+                return true
+            }
+        }
+    }
+    return this
+        .background(if (highlighted) Brand.copy(alpha = 0.35f) else Color.Transparent, RoundedCornerShape(8.dp))
+        .dragAndDropTarget(shouldStartDragAndDrop = { dragPayloadIds(it).isNotEmpty() }, target = target)
+}
+
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun Modifier.externalFileDropTarget(state: AppState): Modifier {
+    val target = remember(state) {
+        object : DragAndDropTarget {
+            override fun onDrop(event: DragAndDropEvent): Boolean {
+                val files = try {
+                    @Suppress("UNCHECKED_CAST")
+                    event.awtTransferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>
+                } catch (e: Exception) { null }
+                if (files.isNullOrEmpty()) return false
+                state.importDropped(files)
+                return true
+            }
+        }
+    }
+    return this.dragAndDropTarget(
+        shouldStartDragAndDrop = { event ->
+            try { event.awtTransferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor) }
+            catch (e: Exception) { false }
+        },
+        target = target,
+    )
+}
+
 // ---------------------------------------------------------------- sidebar
 
 @Composable
@@ -261,6 +331,7 @@ private fun Sidebar(state: AppState) {
                         Modifier.fillMaxWidth().padding(horizontal = 8.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (tab.smartId == folder.id && tab.page == Page.Library) Panel3 else Color.Transparent)
+                            .assetDropTarget { ids -> state.dropOnSmartFolder(ids, folder) }
                             .clickable { state.openLibrary(folder.name, smartId = folder.id) }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -277,8 +348,10 @@ private fun Sidebar(state: AppState) {
             if (state.tags.isNotEmpty()) {
                 item { SectionLabel("标签") }
                 items(state.tags, key = { "tag-${it.id}" }) { tag ->
-                    NavRow(Icons.Filled.Label, tag.name, tag.count, tab.page == Page.Library && tab.tag == tag.name) {
-                        state.openLibrary("标签 · ${tag.name}", tag = tag.name)
+                    Box(Modifier.assetDropTarget { ids -> state.dropOnTag(ids, tag.name) }) {
+                        NavRow(Icons.Filled.Label, tag.name, tag.count, tab.page == Page.Library && tab.tag == tag.name) {
+                            state.openLibrary("标签 · ${tag.name}", tag = tag.name)
+                        }
                     }
                 }
             }
@@ -704,6 +777,15 @@ private fun AssetCard(state: AppState, asset: Asset, masonry: Boolean) {
                     }
                     state.contextAsset = asset
                 }
+            }
+            .dragAndDropSource { _ ->
+                val ids = if (asset.id in tab.selection && tab.selection.size > 1) tab.selection else setOf(asset.id)
+                DragAndDropTransferData(
+                    transferable = DragAndDropTransferable(
+                        StringSelection(DRAG_PREFIX + ids.joinToString(","))
+                    ),
+                    supportedActions = listOf(DragAndDropTransferAction.Copy),
+                )
             }
             .combinedClickable(
                 onClick = { onCardClick(state, asset) },

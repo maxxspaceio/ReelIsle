@@ -110,6 +110,75 @@ class AppState(
     fun contextIds(asset: Asset): List<Long> =
         if (asset.id in tab.selection && tab.selection.size > 1) tab.selection.toList() else listOf(asset.id)
 
+    fun dropOnTag(ids: Collection<Long>, tag: String) {
+        if (ids.isEmpty()) return
+        io {
+            repo.setTags(ids, listOf(tag), emptyList())
+            withContext(Dispatchers.Main) { message = "已给 ${ids.size} 个素材打上标签 #$tag（只改索引，不动原文件）" }
+            refresh()
+        }
+    }
+
+    fun dropOnSmartFolder(ids: Collection<Long>, folder: SmartFolder) {
+        if (ids.isEmpty()) return
+        val rule = try {
+            kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                .decodeFromString(SmartRule.serializer(), folder.ruleJson)
+        } catch (e: Exception) { SmartRule() }
+        val actions = mutableListOf<String>()
+        io {
+            rule.tag?.let { repo.setTags(ids, listOf(it), emptyList()); actions += "标签 #$it" }
+            if (rule.favoriteOnly) { repo.setFavorite(ids, true); actions += "收藏" }
+            if (rule.minRating > 0) { repo.setRating(ids, rule.minRating); actions += "${rule.minRating} 星评分" }
+            rule.colorLabel?.let { repo.setColorLabel(ids, it); actions += "颜色标记" }
+            withContext(Dispatchers.Main) {
+                message = when {
+                    actions.isEmpty() ->
+                        "「${folder.name}」的规则无法靠拖放补齐（类型/搜索词条件），未做任何修改"
+                    rule.query.isNotBlank() || rule.mediaType != null ->
+                        "已补齐 ${actions.joinToString("、")}；但「${folder.name}」还有类型/搜索词条件，不保证全部进入"
+                    else -> "已归入「${folder.name}」：${actions.joinToString("、")}（只改索引）"
+                }
+            }
+            refresh()
+        }
+    }
+
+    fun importDropped(files: List<File>) {
+        if (files.isEmpty()) return
+        io {
+            val dirs = files.filter { it.isDirectory }
+            val mediaFiles = files.filter { it.isFile }
+            val existing = repo.roots().map { File(it.absPath).canonicalPath }.toSet()
+            var addedRoots = 0
+            var scanned = 0
+            val targets = LinkedHashSet<File>()
+            targets.addAll(dirs)
+            // Dropped files: index their parent folder as a root (siblings included).
+            mediaFiles.mapNotNull { it.parentFile }.forEach { targets.add(it) }
+            for (dir in targets) {
+                val canonical = try { dir.canonicalPath } catch (e: Exception) { dir.absolutePath }
+                val root = if (canonical in existing) {
+                    repo.roots().first { File(it.absPath).canonicalPath == canonical }
+                } else {
+                    addedRoots++
+                    repo.addRoot(dir.toPath())
+                }
+                repo.scanRoot(root.id)
+                scanned++
+            }
+            withContext(Dispatchers.Main) {
+                message = buildString {
+                    append("拖放导入完成：")
+                    if (dirs.isNotEmpty()) append("${dirs.size} 个文件夹")
+                    if (mediaFiles.isNotEmpty()) append("${if (dirs.isNotEmpty()) "、" else ""}${mediaFiles.size} 个文件（按所在文件夹建索引，同目录素材一并收录）")
+                    append("；新增根目录 $addedRoots 个，扫描 $scanned 处。原文件未复制。")
+                }
+            }
+            refresh()
+        }
+    }
+
     fun revealInExplorer(asset: Asset) {
         val file = File(asset.absolutePath)
         try {
