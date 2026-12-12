@@ -5,3 +5,27 @@ ReelIsle third-party components (verify exact bundled builds before release):
 - AndroidX SQLite bundled: Apache-2.0; SQLite itself is public domain.
 - ZXing core: Apache-2.0
 - FFmpeg (system/bundled for thumbnails and transcoding): LGPL/GPL depending on build configuration.
+- ONNX Runtime Java 1.23.2: MIT (Microsoft); the Maven jar bundles native
+  libraries for win-x64 / linux-x64 / macOS.
+- Local AI models are downloaded by the user at runtime (not bundled):
+  - Chinese-CLIP ViT-B/16 (OFA-Sys; Xenova ONNX int8 export): Apache-2.0.
+    cnclip_quantized.onnx 190842404 bytes
+    sha256 a2c2849329eafb24100acec5a9421a39f8cb445296444c5c98855b69e5e7a751
+    cnclip_vocab.txt 109540 bytes
+    sha256 45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c
+    Source: https://huggingface.co/Xenova/chinese-clip-vit-base-patch16
+  - YuNet face_detection_yunet_2023mar (OpenCV Zoo): MIT.
+    yunet.onnx 232589 bytes
+    sha256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
+  - SFace face_recognition_sface_2021dec (OpenCV Zoo): Apache-2.0.
+    sface.onnx 38696353 bytes
+    sha256 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79
+    Source: https://github.com/opencv/opencv_zoo
+  - PP-OCRv4 Chinese detection/recognition (PaddleOCR, ONNX conversion): Apache-2.0.
+    ocr_det.onnx 4745517 bytes
+    sha256 30a86f5731181461d08021402766601e4302a9b9b9666be8aff402696339cdff
+    ocr_rec.onnx 10822323 bytes
+    sha256 06b3e6af6c59a1ba5d53790ed8c2e4b2de389870b6cf5a97f349f3412cb269c0
+    ocr_keys.txt 26249 bytes
+    sha256 28b2362ad4ab2dc38769aa72feb535e3a9ddb3fd2a7585a05920e6393b1dc7f7
+    Source: https://huggingface.co/webnn/PP-OCRv4-ONNX

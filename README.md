@@ -11,7 +11,7 @@ Clean-room 原创实现：只参考 Piko 的交互模式与技术选型，不含
 
 Kotlin 2.5 · Compose Multiplatform Desktop 1.13 · Material 3（主色 `#0E7C86`）·
 MediaMP 0.6 / libmpv · Coil 3.7 · AndroidX SQLite bundled 2.7.1（WAL / FTS5）·
-Ktor Server 3.6.2（Netty + SSE）· 手机 PWA · Gradle 9.3.1 / jpackage
+Ktor Server 3.6.2（Netty + SSE）· 手机 PWA · ONNX Runtime 1.23.2（本地 AI）· Gradle 9.3.1 / jpackage
 
 依赖版本锁定在 `gradle/libs.versions.toml`。MediaMP 与 Compose 版本成对升级。
 
@@ -60,6 +60,37 @@ windows-latest）。产物在 `build/compose/binaries/main/`。
 - 投屏：DLNA 电视 SSDP 发现 + AVTransport 推送播放；Chromecast 原生投屏未实现，
   非 DLNA 电视可用局域网播放链接二维码在电视浏览器打开（非原生投屏，链接限时限素材）。
 
+## 本地 AI（分类 / 人脸 / OCR / 语义搜索）
+
+全部在本机推理（ONNX Runtime CPU），不上传任何图片。模型不随仓库/安装包分发，
+在「设置 → 本地 AI」按需下载到数据目录 `ai-models/`，可随时删除；未下载模型时
+AI 明确未启用，不用启发式冒充。下载镜像优先、多源轮换、Range 断点续传，
+SHA-256 校验通过后才启用。AI 索引存独立的 `ai.db`，与库索引分离，
+可一键关闭并删除索引与模型，不影响原文件、正式标签与局域网数据。
+
+- 自动分类：中文 CLIP 零样本建议（风景/人物/食物/建筑/动物/文档/截图/交通/植物/夜景），
+  侧栏按类目筛选，详情与「AI 分类建议」页可逐条/批量接受或拒绝；
+  接受才写正式标签，拒绝记录持久化、重扫不再建议同一项；
+  结果标注来源模型与置信度。建议不移动、不删除原文件。
+- 人脸聚类：YuNet 检测 + SFace 特征聚类成人物组；人物页可命名、合并、拆分、
+  把误判素材移出（移出记录持久化，重新检测不会加回）、查看该人物全部素材。
+- OCR：PP-OCRv4 中文检测+识别，文字建索引可搜索；长卡号/证件号与手机号
+  在入库前遮蔽（只留末 4 位），详情页展示遮蔽后的文字与置信度。
+- 语义搜索：搜索框在 AI 开启时融合文件名/标签精确匹配、OCR 文字匹配与
+  中文 CLIP 语义匹配（如「一碗拉面」），结果标注 AI 来源数量；
+  无模型/无向量时不做语义匹配，绝不用文件名冒充。
+- 后台队列：导入/扫描后自动排队分类/人脸/OCR，只处理新增/变更素材
+  （mtime+大小指纹），可暂停/继续、失败重试、重启断点续跑，进度在设置与状态栏可见。
+  视频用封面帧做分类/人脸，OCR 只处理静态图片。
+
+模型清单（名称 / 许可 / 大小 / 来源，校验和见设置页与 `ModelCatalog.kt`）：
+
+| 用途 | 模型 | 许可 | 大小 | 来源 |
+|---|---|---|---|---|
+| 分类+语义 | Chinese-CLIP ViT-B/16（OFA-Sys，Xenova ONNX int8 量化）+ vocab.txt | Apache-2.0 | 190.8 MB + 0.1 MB | huggingface.co/Xenova/chinese-clip-vit-base-patch16（镜像 hf-mirror.com 优先） |
+| 人脸 | YuNet 2023mar + SFace 2021dec（OpenCV Zoo） | MIT / Apache-2.0 | 0.2 MB + 38.7 MB | github.com/opencv/opencv_zoo（HF opencv 镜像优先） |
+| OCR | PP-OCRv4 中文 det+rec+字典（PaddleOCR ONNX） | Apache-2.0 | 4.7 MB + 10.8 MB + 26 KB | huggingface.co/webnn/PP-OCRv4-ONNX（镜像优先） |
+
 ## 数据与安全
 
 - 原文件不复制、不静默改写；标签等元数据存本地 SQLite。评分/颜色/标签/收藏只改索引。
@@ -76,7 +107,9 @@ windows-latest）。产物在 `build/compose/binaries/main/`。
 - HEIC / RAW 预览依赖 ffmpeg 解码能力，随捆绑构建而定。
 - 自签 HTTPS 已实现，但真实 iPhone 证书信任/PWA 安装/离线、真实 DLNA 电视投屏待真机验证；
   Chromecast 原生投屏未实现（播放链接二维码为替代，非原生投屏）。
-- AI 自动分类 / 人脸识别为 V2，未实现。
+- 本地 AI 已实现（见上节）；Windows 实机推理性能、30k 素材索引耗时与分类/人脸准确率
+  需在 Windows 实机与真实相册上验证。OCR 为轴对齐文本框，强旋转文字可能漏检；
+  CLIP 置信度是类目间相对分数，不是绝对概率。
 - 画中画为应用内小窗（主窗口内右下角），不是系统级置顶 PiP；最小化主窗口后小窗不可见。
 - 关闭窗口默认最小化到系统托盘、局域网服务继续运行，可在设置中关闭；托盘行为需 Windows 实机验证，无托盘的平台上关闭即退出。
 - 拖放归类只改索引（打标签/收藏/评分/颜色），不移动真实文件；移动/删除动真实文件，删除进回收站可撤销。
