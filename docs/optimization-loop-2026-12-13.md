@@ -47,10 +47,22 @@ Windows CI 49018150467 成功，artifact 约 402MB（MSI+EXE 两份同载荷）�
 | 迁移框架 | user_version 顺序迁移+迁移前备份 | 旧库打开升级测试 |
 | 多库 | — | 下一批（不在本批冒充） |
 
-## 结果（完成后回填）
+## 结果
 
-- 性能前后：待测
-- 包体积前后：待测
-- 测试：待测
+- 性能前后（30k 合成库，同机中位数，ms）：
+  open 23→41（迁移检查+索引创建，噪音区间）；firstPage 114→1；
+  search 26→1；filter 7→5；tag 67→3；sortSize 140→2；sortName 38→2；
+  smart 12→14；dup 72→20；folder 75→19；total 31→27；
+  list30k 312→212；memDelta 74→46MB。
+  关键改法：两阶段 ID 查询（先索引选 ID 再水合整页）、复合索引、
+  folderCounts/空间分布 SQL 聚合。首屏/搜索/标签/排序为数量级改善。
+- 包体积前后：优化前单 artifact 421,022,005B / 401.52MiB（MSI+EXE 两份）。
+  优化后 ONNX 裁剪（剔除 macOS dSYM/aarch64 约 240MiB 未压缩原生库）
+  且 MSI/EXE 分开 artifact；具体字节以 Windows CI 体积报告为准（见最终报告）。
+- 测试：82 个自动化测试全过（原 73 + OptimizationTest 5 +
+  OptimizationPerfTest 1 + OptimizationLanTest 3），本地全量通过，
+  Windows CI 见最终报告。
+- 截图：screenshots-optimize/（示例数据，Xvfb 实机渲染逐张检查无遮挡溢出）。
+- 多库切换：下一批。
 - 真机项：Windows 托盘/IME/mpv 硬解/回收站/SmartScreen/30k 滚动帧率/1TB；
   iPhone 证书信任/PWA/上传；真实 DLNA 电视；用户网络镜像与 ffmpeg 下载速度。

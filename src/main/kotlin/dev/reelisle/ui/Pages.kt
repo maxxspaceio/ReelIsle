@@ -711,6 +711,11 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                     }
                 }
             }
+            item { HealthCacheBackupCard(state) }
+            item { SettingsGroupLabel("工具") }
+            item { FfmpegCard(state) }
+            item { SettingsGroupLabel("本地 AI") }
+            item { AiSettingsCard(state) }
             item { SettingsGroupLabel("外观与行为") }
             item {
                 Card(Modifier.fillMaxWidth()) {
@@ -750,11 +755,6 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                 }
             }
 
-            item { HealthCacheBackupCard(state) }
-            item { SettingsGroupLabel("工具") }
-            item { FfmpegCard(state) }
-            item { SettingsGroupLabel("本地 AI") }
-            item { AiSettingsCard(state) }
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Text("快捷键", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
