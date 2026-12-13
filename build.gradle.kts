@@ -25,14 +25,49 @@ dependencies {
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.zxing.core)
-    // Local AI inference; the jar bundles win-x64/linux-x64/macOS native libs.
-    implementation(libs.onnxruntime)
+    // Local AI inference. The upstream jar bundles ~274 MiB of natives
+    // (macOS dSYM alone ~221 MiB); compile against it, ship a stripped
+    // win-x64 + linux-x64 jar, keep the full jar for tests only.
+    compileOnly(libs.onnxruntime)
+    runtimeOnly(files(tasks.named("stripOnnxRuntime")))
+    testImplementation(libs.onnxruntime)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.ktor.server.test.host)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 tasks.test { useJUnitPlatform() }
+
+val onnxFull by configurations.creating
+dependencies { onnxFull(libs.onnxruntime) }
+
+tasks.register<Jar>("stripOnnxRuntime") {
+    archiveFileName.set("onnxruntime-stripped.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("stripped"))
+    from({ zipTree(onnxFull.singleFile) }) {
+        exclude("ai/onnxruntime/native/osx-x64/**")
+        exclude("ai/onnxruntime/native/osx-aarch64/**")
+        exclude("ai/onnxruntime/native/linux-aarch64/**")
+    }
+}
+
+tasks.register("verifyStrippedOnnx") {
+    dependsOn("stripOnnxRuntime")
+    doLast {
+        val jar = layout.buildDirectory.file("stripped/onnxruntime-stripped.jar").get().asFile
+        val names = java.util.zip.ZipFile(jar).use { zip ->
+            zip.entries().toList().map { it.name }
+        }
+        check(names.any { it.contains("native/win-x64/") && it.endsWith(".dll") }) {
+            "stripped ONNX jar missing win-x64 native"
+        }
+        check(names.none { it.contains("osx-") || it.contains("aarch64") }) {
+            "stripped ONNX jar still contains macOS/aarch64 natives"
+        }
+        println("ONNX stripped jar: ${jar.length()} bytes, ${names.size} entries")
+    }
+}
+tasks.named("check") { dependsOn("verifyStrippedOnnx") }
 
 compose.desktop {
     application {

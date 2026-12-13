@@ -39,9 +39,18 @@ jobs:
             Write-Host "::error title=Gradle package failed::$tail"
             exit 1
           }
+      - name: Package size report
+        shell: pwsh
+        run: |
+          Get-ChildItem build/compose/binaries/main/msi/*.msi, build/compose/binaries/main/exe/*.exe |
+            ForEach-Object { Write-Host ("PACKAGE {0} {1} bytes ({2:N2} MiB)" -f $_.Name, $_.Length, ($_.Length/1MB)) }
+          Get-ChildItem build/stripped/*.jar -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host ("STRIPPED {0} {1} bytes" -f $_.Name, $_.Length) }
       - uses: actions/upload-artifact@v4
         with:
-          name: reelisle-windows
-          path: |
-            build/compose/binaries/main/msi/*.msi
-            build/compose/binaries/main/exe/*.exe
+          name: reelisle-windows-msi
+          path: build/compose/binaries/main/msi/*.msi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reelisle-windows-exe
+          path: build/compose/binaries/main/exe/*.exe
