@@ -1,4 +1,5 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
@@ -55,7 +56,7 @@ tasks.register("verifyStrippedOnnx") {
     dependsOn("stripOnnxRuntime")
     doLast {
         val jar = layout.buildDirectory.file("stripped/onnxruntime-stripped.jar").get().asFile
-        val names = java.util.zip.ZipFile(jar).use { zip ->
+        val names = ZipFile(jar).use { zip ->
             zip.entries().toList().map { it.name }
         }
         check(names.any { it.contains("native/win-x64/") && it.endsWith(".dll") }) {
