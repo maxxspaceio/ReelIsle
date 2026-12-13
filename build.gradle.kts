@@ -10,6 +10,19 @@ plugins {
 
 kotlin { jvmToolchain(21) }
 
+val onnxFull by configurations.creating
+dependencies { onnxFull(libs.onnxruntime) }
+
+tasks.register<Jar>("stripOnnxRuntime") {
+    archiveFileName.set("onnxruntime-stripped.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("stripped"))
+    from({ zipTree(onnxFull.singleFile) }) {
+        exclude("ai/onnxruntime/native/osx-x64/**")
+        exclude("ai/onnxruntime/native/osx-aarch64/**")
+        exclude("ai/onnxruntime/native/linux-aarch64/**")
+    }
+}
+
 dependencies {
     implementation(compose.desktop.currentOs)
     implementation(libs.compose.material3)
@@ -38,19 +51,6 @@ dependencies {
 }
 
 tasks.test { useJUnitPlatform() }
-
-val onnxFull by configurations.creating
-dependencies { onnxFull(libs.onnxruntime) }
-
-tasks.register<Jar>("stripOnnxRuntime") {
-    archiveFileName.set("onnxruntime-stripped.jar")
-    destinationDirectory.set(layout.buildDirectory.dir("stripped"))
-    from({ zipTree(onnxFull.singleFile) }) {
-        exclude("ai/onnxruntime/native/osx-x64/**")
-        exclude("ai/onnxruntime/native/osx-aarch64/**")
-        exclude("ai/onnxruntime/native/linux-aarch64/**")
-    }
-}
 
 tasks.register("verifyStrippedOnnx") {
     dependsOn("stripOnnxRuntime")
