@@ -85,4 +85,55 @@ interface LibraryRepository : AutoCloseable {
     // Backup / export
     fun exportMetadataJson(): String
     fun importMetadataJson(json: String): ImportReport
+
+    // ---- Optimization loop: organisation / health / backup ----
+    fun albums(): List<Album>
+    fun createAlbum(name: String, description: String? = null): Album
+    fun renameAlbum(albumId: Long, name: String, description: String? = null)
+    fun deleteAlbum(albumId: Long)
+    fun setAlbumCover(albumId: Long, assetId: Long?)
+    fun addToAlbum(albumId: Long, assetIds: Collection<Long>, actor: String = "desktop")
+    fun removeFromAlbum(albumId: Long, assetIds: Collection<Long>, actor: String = "desktop")
+    fun albumIdsForAsset(assetId: Long): List<Long>
+
+    fun tagGroups(): List<TagGroup>
+    fun createTagGroup(name: String, color: String? = null): TagGroup
+    fun renameTagGroup(groupId: Long, name: String)
+    fun deleteTagGroup(groupId: Long)
+    fun setTagGroupMembers(groupId: Long, tagNames: Collection<String>)
+    fun renameTag(oldName: String, newName: String)
+    fun mergeTags(sourceName: String, targetName: String)
+    fun deleteTag(name: String)
+
+    fun renameSmartFolder(id: Long, name: String)
+    fun duplicateSmartFolder(id: Long): SmartFolder?
+    fun updateSmartFolder(id: Long, name: String, rule: SmartRule): SmartFolder
+    fun smartRule(id: Long): SmartRule?
+
+    fun setCaption(assetIds: Collection<Long>, caption: String?, actor: String = "desktop")
+    fun setTakenAt(assetIds: Collection<Long>, takenAtMs: Long?, actor: String = "desktop")
+    fun shiftTakenAt(assetIds: Collection<Long>, deltaMs: Long, actor: String = "desktop")
+
+    /** Recommended keeper first; merges metadata into keeper, trashes losers. */
+    fun recommendedKeeper(assets: List<Asset>): Asset?
+    fun mergeDuplicates(keeperId: Long, loserIds: Collection<Long>, actor: String = "desktop"): OperationRecord
+    fun ignoreDuplicateGroup(kind: String, key: String, assetIds: Collection<Long>)
+    fun ignoredDuplicateKeys(): Set<String>
+
+    fun storageStats(): StorageStats
+    fun healthReport(): HealthReport
+    fun relocateRoot(rootId: Long, newPath: Path): RootFolder
+    fun cacheStats(): CacheStats
+    fun clearCache(kinds: Collection<String>): Long
+
+    fun createBackup(reason: String = "manual"): BackupInfo
+    fun backups(): List<BackupInfo>
+    /** Stages a restore that takes effect on next launch; validates first. */
+    fun stageRestore(backupPath: Path)
+    fun pendingRestore(): String?
+    fun cancelStagedRestore()
+    fun maybeAutoBackup(): BackupInfo?
+
+    fun cancelScan()
+    fun cancelHashing()
 }

@@ -11,7 +11,15 @@ import dev.reelisle.core.ProbeResult
 import dev.reelisle.core.Thumbnailer
 import dev.reelisle.core.Trash
 import dev.reelisle.core.TrashResult
+import dev.reelisle.model.Album
 import dev.reelisle.model.Asset
+import dev.reelisle.model.BackupInfo
+import dev.reelisle.model.CacheBucket
+import dev.reelisle.model.CacheStats
+import dev.reelisle.model.HealthReport
+import dev.reelisle.model.StorageBucket
+import dev.reelisle.model.StorageStats
+import dev.reelisle.model.TagGroup
 import dev.reelisle.model.AssetFilter
 import dev.reelisle.model.AssetMeta
 import dev.reelisle.model.DeviceInfo
@@ -78,6 +86,8 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     @Volatile
     private var closed = false
+    @Volatile private var scanCancelled = false
+    @Volatile private var hashCancelled = false
 
     @Volatile
     private var watcher: DirectoryWatcher? = null
@@ -116,6 +126,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
         instanceChannel = channel
         instanceLock = fileLock
+        applyStagedRestoreIfAny(dataDir)
         conn = BundledSQLiteDriver().open(dataDir.resolve("reelisle.db").toString())
         lock.withLock { initSchema() }
     }
@@ -125,6 +136,21 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     // ------------------------------------------------------------------
 
     private fun initSchema() {
+        // Migration framework (optimization loop): read the stored
+        // version, back up an existing pre-v2 database before any DDL,
+        // then apply idempotent DDL and stamp the new version. The old
+        // code reset user_version=1 on every start, hiding upgrades.
+        val existingVersion = try {
+            queryOne("PRAGMA user_version") { it.getInt(0) } ?: 0
+        } catch (e: Exception) { 0 }
+        val hasAssetsTable = try {
+            (queryOne(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='assets'",
+            ) { it.getInt(0) } ?: 0) > 0
+        } catch (e: Exception) { false }
+        if (hasAssetsTable && existingVersion < SCHEMA_VERSION) {
+            runCatching { backupDatabaseFile("pre-migration-v$existingVersion") }
+        }
         exec("PRAGMA journal_mode=WAL")
         exec("PRAGMA foreign_keys=ON")
         exec("PRAGMA synchronous=NORMAL")
@@ -223,6 +249,48 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                  progress REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
                  last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""",
             "CREATE INDEX IF NOT EXISTS idx_jobs_status_priority ON jobs(status, priority)",
+            // ---- Optimization loop schema v2 ----
+            """CREATE TABLE IF NOT EXISTS albums(
+                 id INTEGER PRIMARY KEY, library_id INTEGER NOT NULL DEFAULT 1,
+                 name TEXT NOT NULL, description TEXT, cover_asset_id INTEGER,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                 UNIQUE(library_id, name))""",
+            """CREATE TABLE IF NOT EXISTS album_assets(
+                 album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+                 asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                 position INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL,
+                 PRIMARY KEY(album_id, asset_id))""",
+            "CREATE INDEX IF NOT EXISTS idx_album_assets_asset ON album_assets(asset_id)",
+            """CREATE TABLE IF NOT EXISTS tag_groups(
+                 id INTEGER PRIMARY KEY, library_id INTEGER NOT NULL DEFAULT 1,
+                 name TEXT NOT NULL, color TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL, UNIQUE(library_id, name))""",
+            """CREATE TABLE IF NOT EXISTS tag_group_members(
+                 group_id INTEGER NOT NULL REFERENCES tag_groups(id) ON DELETE CASCADE,
+                 tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY(group_id, tag_id))""",
+            """CREATE TABLE IF NOT EXISTS asset_user_meta(
+                 asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                 caption TEXT, taken_at_override_ms INTEGER, updated_at INTEGER NOT NULL)""",
+            """CREATE TABLE IF NOT EXISTS dup_ignores(
+                 ignore_key TEXT PRIMARY KEY, kind TEXT NOT NULL,
+                 created_at INTEGER NOT NULL)""",
+            // Query performance indexes (30k library).
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_added ON assets(status, added_at DESC, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_media ON assets(status, media_type, added_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_root ON assets(status, root_id, added_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_size ON assets(status, size_bytes DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_rating ON assets(status, rating, added_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_fav ON assets(status, favorite, rating, added_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_color ON assets(status, color_label, added_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_name ON assets(status, file_name COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_mtime ON assets(status, mtime_ms DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_ext ON assets(status, ext)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_folder ON assets(status, root_id, rel_path, file_name)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_sha ON assets(status, sha256)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_status_phash ON assets(status, phash)",
         )
         tx {
             ddl.forEach { exec(it) }
@@ -230,7 +298,6 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 "INSERT OR IGNORE INTO libraries(id, name, created_at) VALUES(1, 'ReelIsle', ?)",
                 System.currentTimeMillis(),
             )
-            exec("PRAGMA user_version=1")
         }
         // Device permission columns (browse/upload) added after first release.
         runCatching {
@@ -269,14 +336,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             val ftsSql = queryOne(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='assets_fts'",
             ) { it.textOrNull(0) }
-            if (ftsSql != null && !ftsSql.contains("root_name")) {
+            if (ftsSql != null && (!ftsSql.contains("root_name") || !ftsSql.contains("caption"))) {
                 exec("DROP TABLE assets_fts")
             }
         }
         ftsAvailable = try {
             exec(
                 """CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
-                     file_name, rel_path, tags, root_name, asset_id UNINDEXED,
+                     file_name, rel_path, tags, root_name, caption, asset_id UNINDEXED,
                      tokenize='unicode61')""",
             )
             true
@@ -298,8 +365,13 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             // Backfill rows created while FTS was unavailable.
             try {
                 exec(
-                    """INSERT INTO assets_fts(file_name, rel_path, tags, root_name, asset_id)
-                       SELECT a.file_name, a.rel_path, '', r.display_name, a.id
+                    """INSERT INTO assets_fts(file_name, rel_path, tags, root_name, caption, asset_id)
+                       SELECT a.file_name, a.rel_path,
+                              COALESCE((SELECT GROUP_CONCAT(t.name, ' ') FROM asset_tags at
+                                        JOIN tags t ON t.id=at.tag_id WHERE at.asset_id=a.id), ''),
+                              r.display_name,
+                              COALESCE((SELECT caption FROM asset_user_meta WHERE asset_id=a.id), ''),
+                              a.id
                        FROM assets a JOIN roots r ON r.id=a.root_id
                        WHERE a.id NOT IN (SELECT CAST(asset_id AS INTEGER) FROM assets_fts)""",
                 )
@@ -307,6 +379,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 // FTS is an accelerator only; LIKE search remains correct.
             }
         }
+        exec("PRAGMA user_version=$SCHEMA_VERSION")
     }
 
     // ------------------------------------------------------------------
@@ -392,12 +465,13 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         try {
             exec("DELETE FROM assets_fts WHERE CAST(asset_id AS INTEGER)=?", assetId)
             exec(
-                """INSERT INTO assets_fts(file_name, rel_path, tags, root_name, asset_id)
+                """INSERT INTO assets_fts(file_name, rel_path, tags, root_name, caption, asset_id)
                    SELECT a.file_name, a.rel_path,
                           COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
                                     FROM asset_tags at JOIN tags t ON t.id=at.tag_id
                                     WHERE at.asset_id=a.id), ''),
                           r.display_name || ' ' || r.abs_path,
+                          COALESCE((SELECT caption FROM asset_user_meta WHERE asset_id=a.id), ''),
                           a.id
                    FROM assets a JOIN roots r ON r.id=a.root_id WHERE a.id=?""",
                 assetId,
@@ -580,10 +654,12 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         val status: String, val sha256: String?, val rootAbs: String = "",
     )
 
-    override fun scanRoot(rootId: Long, onProgress: (done: Int, total: Int) -> Unit): ScanReport =
+    override fun scanRoot(rootId: Long, onProgress: (done: Int, total: Int) -> Unit): ScanReport {
+        scanCancelled = false
         // Serialize scans: watcher-triggered and manual scans racing on a fresh
         // root would otherwise both see an empty index and double-insert.
-        scanLock.withLock { scanRootLocked(rootId, onProgress) }
+        return scanLock.withLock { scanRootLocked(rootId, onProgress) }
+    }
 
     private fun readExistingLocked(rootId: Long): Map<String, ExistingAsset> =
         query(
@@ -672,6 +748,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (scanCancelled) return FileVisitResult.TERMINATE
                 if (Files.isSymbolicLink(file) || !attrs.isRegularFile) {
                     skipped++
                     return FileVisitResult.CONTINUE
@@ -726,6 +803,11 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 return FileVisitResult.CONTINUE
             }
         })
+
+        if (scanCancelled) {
+            // Cancelled scan writes nothing and marks nothing missing.
+            return ScanReport(skipped = skipped, total = found.size)
+        }
 
         fun isUnchanged(prev: ExistingAsset, file: FoundFile): Boolean {
             if (prev.status != "active" || prev.size != file.size ||
@@ -791,6 +873,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         // Probe metadata only for new/changed files (outside the DB lock).
         val probes = HashMap<String, ProbeResult>()
         found.forEachIndexed { index, file ->
+            if (scanCancelled) return ScanReport(skipped = skipped, total = found.size)
             val prev = snapshot[file.relPath]
             if (prev == null || !isUnchanged(prev, file)) {
                 probes[file.relPath] = MediaProbe.probe(file.path, file.mediaType, file.ext)
@@ -1172,16 +1255,21 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     private val COLOR_LABELS =
         setOf("red", "orange", "yellow", "green", "blue", "purple", "gray")
 
+    // Tags via correlated subquery instead of JOIN+GROUP BY over the
+    // whole table (30k first page 114ms -> see optimization doc).
     private val assetColumns =
         "a.id, a.root_id, a.rel_path, r.abs_path, a.file_name, a.ext, a.media_type, " +
             "a.size_bytes, a.mtime_ms, a.width, a.height, a.duration_ms, a.rating, " +
             "a.favorite, a.color_label, a.status, a.added_at, a.sha256, a.phash, " +
-            "GROUP_CONCAT(t.name, char(31))"
+            "(SELECT GROUP_CONCAT(t.name, char(31)) FROM asset_tags at " +
+            "JOIN tags t ON t.id=at.tag_id WHERE at.asset_id=a.id), " +
+            "um.caption, COALESCE(um.taken_at_override_ms, am.taken_at_ms), " +
+            "um.taken_at_override_ms"
 
     private val assetFrom =
         "FROM assets a JOIN roots r ON r.id=a.root_id " +
-            "LEFT JOIN asset_tags at ON at.asset_id=a.id " +
-            "LEFT JOIN tags t ON t.id=at.tag_id"
+            "LEFT JOIN asset_user_meta um ON um.asset_id=a.id " +
+            "LEFT JOIN asset_meta am ON am.asset_id=a.id"
 
     private fun mapAsset(stmt: SQLiteStatement): Asset {
         val relPath = stmt.getText(2)
@@ -1208,6 +1296,9 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             tags = tagsRaw?.split('\u001F')?.filter { it.isNotEmpty() }?.sorted() ?: emptyList(),
             sha256 = stmt.textOrNull(17),
             phash = stmt.textOrNull(18),
+            caption = stmt.textOrNull(20),
+            takenAtMs = stmt.longOrNull(21),
+            takenAtOverrideMs = stmt.longOrNull(22),
         )
     }
 
@@ -1267,6 +1358,70 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             args.add(tag)
             args.add(escapeLike(tag) + "/%")
         }
+        if (filter.maxRating != null) {
+            where.add("a.rating<=?"); args.add(filter.maxRating.coerceIn(0, 5))
+        }
+        if (filter.albumId != null) {
+            where.add(
+                "EXISTS(SELECT 1 FROM album_assets aa WHERE aa.asset_id=a.id AND aa.album_id=?)",
+            )
+            args.add(filter.albumId)
+        }
+        if (!filter.albumName.isNullOrBlank()) {
+            where.add(
+                """EXISTS(SELECT 1 FROM album_assets aa JOIN albums al ON al.id=aa.album_id
+                          WHERE aa.asset_id=a.id AND al.name=? COLLATE NOCASE)""",
+            )
+            args.add(filter.albumName.trim())
+        }
+        fun tagExists(name: String): Pair<String, List<Any?>> =
+            """EXISTS(SELECT 1 FROM asset_tags atx JOIN tags tx ON tx.id=atx.tag_id
+                      WHERE atx.asset_id=a.id AND
+                        (tx.name=? COLLATE NOCASE OR tx.name LIKE ? ESCAPE '\'))""" to
+                listOf(name, escapeLike(name) + "/%")
+        for (name in filter.tagsAll) {
+            val (clause, clauseArgs) = tagExists(name.trim())
+            where.add(clause); args.addAll(clauseArgs)
+        }
+        if (filter.tagsAny.isNotEmpty()) {
+            val clauses = filter.tagsAny.map { tagExists(it.trim()) }
+            where.add("(" + clauses.joinToString(" OR ") { it.first } + ")")
+            clauses.forEach { args.addAll(it.second) }
+        }
+        for (name in filter.tagsNone) {
+            val (clause, clauseArgs) = tagExists(name.trim())
+            where.add("NOT $clause"); args.addAll(clauseArgs)
+        }
+        if (!filter.ext.isNullOrBlank()) {
+            where.add("a.ext=? COLLATE NOCASE")
+            args.add(filter.ext.trim().trimStart('.').lowercase())
+        }
+        if (filter.minSizeBytes != null) {
+            where.add("a.size_bytes>=?"); args.add(filter.minSizeBytes)
+        }
+        if (filter.maxSizeBytes != null) {
+            where.add("a.size_bytes<=?"); args.add(filter.maxSizeBytes)
+        }
+        if (filter.takenFromMs != null || filter.takenToMs != null) {
+            // Effective taken date, falling back to mtime for undated media.
+            val effective = "COALESCE(um.taken_at_override_ms, am.taken_at_ms, a.mtime_ms)"
+            if (filter.takenFromMs != null) {
+                where.add("$effective>=?"); args.add(filter.takenFromMs)
+            }
+            if (filter.takenToMs != null) {
+                where.add("$effective<?"); args.add(filter.takenToMs)
+            }
+        }
+        if (!filter.folderPrefix.isNullOrBlank()) {
+            val prefix = filter.folderPrefix.trim().trim('/')
+            where.add(
+                "(a.rel_path LIKE ? ESCAPE '\\' OR r.display_name=? COLLATE NOCASE " +
+                    "OR r.abs_path LIKE ? ESCAPE '\\')",
+            )
+            args.add(escapeLike(prefix) + "/%")
+            args.add(prefix)
+            args.add("%" + escapeLike(prefix) + "%")
+        }
         val queryText = filter.query.trim()
         var usedFts = false
         if (queryText.isNotEmpty()) {
@@ -1275,6 +1430,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             val likeClause =
                 "(a.file_name LIKE ? ESCAPE '\\' OR a.rel_path LIKE ? ESCAPE '\\' OR " +
                     "r.display_name LIKE ? ESCAPE '\\' OR r.abs_path LIKE ? ESCAPE '\\' OR " +
+                    "COALESCE(um.caption,'') LIKE ? ESCAPE '\\' OR " +
                     "EXISTS(SELECT 1 FROM asset_tags at3 JOIN tags t3 ON t3.id=at3.tag_id " +
                     "WHERE at3.asset_id=a.id AND t3.name LIKE ? ESCAPE '\\'))"
             val ftsMatch = if (ftsAvailable) ftsMatchExpression(queryText) else null
@@ -1284,43 +1440,52 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                         "WHERE assets_fts MATCH ?) OR $likeClause)",
                 )
                 args.add(ftsMatch)
-                repeat(5) { args.add(like) }
+                repeat(6) { args.add(like) }
                 usedFts = true
             } else {
                 where.add(likeClause)
-                repeat(5) { args.add(like) }
+                repeat(6) { args.add(like) }
             }
         }
         return Triple(where.joinToString(" AND "), args, usedFts)
     }
 
     override fun assets(filter: AssetFilter): List<Asset> = lock.withLock {
-        val (whereClause, args, usedFts) = assetWhere(filter)
-        val orderBy = when (filter.sort) {
-            "added_asc" -> "a.added_at ASC, a.id ASC"
-            "name" -> "a.file_name COLLATE NOCASE ASC, a.id ASC"
-            "size_desc" -> "a.size_bytes DESC, a.id DESC"
-            "mtime_desc" -> "a.mtime_ms DESC, a.id DESC"
-            "rating_desc" -> "a.rating DESC, a.added_at DESC"
-            else -> "a.added_at DESC, a.id DESC" // added_desc
+        // Two-phase query: first select matching IDs (index-friendly,
+        // no tag/caption materialisation), then hydrate only that page.
+        // Hydrating tags for all 30k rows before LIMIT was the dominant
+        // first-page cost in the optimization benchmark.
+        fun run(whereClause: String, args: List<Any?>): List<Asset> {
+            val orderBy = when (filter.sort) {
+                "added_asc" -> "a.added_at ASC, a.id ASC"
+                "name" -> "a.file_name COLLATE NOCASE ASC, a.id ASC"
+                "size_desc" -> "a.size_bytes DESC, a.id DESC"
+                "mtime_desc" -> "a.mtime_ms DESC, a.id DESC"
+                "rating_desc" -> "a.rating DESC, a.added_at DESC"
+                "taken_desc" -> "COALESCE(um.taken_at_override_ms, am.taken_at_ms, a.mtime_ms) DESC, a.id DESC"
+                "taken_asc" -> "COALESCE(um.taken_at_override_ms, am.taken_at_ms, a.mtime_ms) ASC, a.id ASC"
+                "size_asc" -> "a.size_bytes ASC, a.id ASC"
+                else -> "a.added_at DESC, a.id DESC"
+            }
+            val offset = maxOf(0, filter.offset)
+            val limitClause = if (filter.limit > 0) " LIMIT ? OFFSET ?" else " LIMIT -1 OFFSET ?"
+            val limitArgs: List<Any?> =
+                if (filter.limit > 0) listOf(filter.limit, offset) else listOf(offset)
+            val ids = query(
+                "SELECT a.id $assetFrom WHERE $whereClause ORDER BY $orderBy$limitClause",
+                args + limitArgs,
+            ) { it.getLong(0) }
+            if (ids.isEmpty()) return emptyList()
+            val byId = assetsByIdsLocked(ids).associateBy { it.id }
+            return ids.mapNotNull { byId[it] }
         }
-        // #20: limit <= 0 = unlimited (default); no silent 30k truncation.
-        val offset = maxOf(0, filter.offset)
-        val limitClause = if (filter.limit > 0) " LIMIT ? OFFSET ?" else " LIMIT -1 OFFSET ?"
-        val limitArgs: List<Any?> =
-            if (filter.limit > 0) listOf(filter.limit, offset) else listOf(offset)
-        val sql = "SELECT $assetColumns $assetFrom WHERE $whereClause " +
-            "GROUP BY a.id ORDER BY $orderBy$limitClause"
+        val (whereClause, args, usedFts) = assetWhere(filter)
         try {
-            query(sql, args + limitArgs) { mapAsset(it) }
+            run(whereClause, args)
         } catch (e: Exception) {
-            // FTS MATCH can reject exotic input; retry LIKE-only.
             if (!usedFts) throw e
-            val (fallbackWhere, fallbackArgs, _) =
-                assetWhereWithoutFts(filter)
-            val fallbackSql = "SELECT $assetColumns $assetFrom " +
-                "WHERE $fallbackWhere GROUP BY a.id ORDER BY $orderBy$limitClause"
-            query(fallbackSql, fallbackArgs + limitArgs) { mapAsset(it) }
+            val (fallbackWhere, fallbackArgs, _) = assetWhereWithoutFts(filter)
+            run(fallbackWhere, fallbackArgs)
         }
     }
 
@@ -1338,8 +1503,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     /** Total matches ignoring limit/offset (audit #20). */
     override fun assetsTotal(filter: AssetFilter): Int = lock.withLock {
         val (whereClause, args, usedFts) = assetWhere(filter)
-        val sql = "SELECT COUNT(*) FROM assets a JOIN roots r ON r.id=a.root_id " +
-            "WHERE $whereClause"
+        val sql = "SELECT COUNT(*) $assetFrom WHERE $whereClause"
         try {
             queryOne(sql, args) { it.getInt(0) } ?: 0
         } catch (e: Exception) {
@@ -1364,7 +1528,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     override fun asset(id: Long): Asset? = lock.withLock {
         queryOne(
-            "SELECT $assetColumns $assetFrom WHERE a.id=? GROUP BY a.id",
+            "SELECT $assetColumns $assetFrom WHERE a.id=?",
             listOf(id),
         ) { mapAsset(it) }
     }
@@ -1376,7 +1540,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         for (chunk in ids.distinct().chunked(500)) {
             val placeholders = chunk.joinToString(",") { "?" }
             out += query(
-                "SELECT $assetColumns $assetFrom WHERE a.id IN ($placeholders) GROUP BY a.id ORDER BY a.id",
+                "SELECT $assetColumns $assetFrom WHERE a.id IN ($placeholders) ORDER BY a.id",
                 chunk,
             ) { mapAsset(it) }
         }
@@ -1385,9 +1549,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     override fun assetMeta(id: Long): AssetMeta? = lock.withLock {
         queryOne(
-            """SELECT asset_id, taken_at_ms, camera_make, camera_model, lens, aperture,
-                      shutter, iso, focal_length, has_gps, video_codec, audio_codec, fps, bitrate
-               FROM asset_meta WHERE asset_id=?""",
+            """SELECT a.id, am.taken_at_ms, am.camera_make, am.camera_model, am.lens,
+                      am.aperture, am.shutter, am.iso, am.focal_length, am.has_gps,
+                      am.video_codec, am.audio_codec, am.fps, am.bitrate,
+                      um.caption, um.taken_at_override_ms
+               FROM assets a
+               LEFT JOIN asset_meta am ON am.asset_id=a.id
+               LEFT JOIN asset_user_meta um ON um.asset_id=a.id
+               WHERE a.id=?""",
             listOf(id),
         ) { stmt ->
             AssetMeta(
@@ -1400,11 +1569,13 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 shutter = stmt.textOrNull(6),
                 iso = stmt.intOrNull(7),
                 focalLength = stmt.textOrNull(8),
-                hasGps = stmt.getInt(9) != 0,
+                hasGps = (stmt.intOrNull(9) ?: 0) != 0,
                 videoCodec = stmt.textOrNull(10),
                 audioCodec = stmt.textOrNull(11),
                 fps = stmt.doubleOrNull(12),
                 bitrate = stmt.longOrNull(13),
+                caption = stmt.textOrNull(14),
+                takenAtOverrideMs = stmt.longOrNull(15),
             )
         }
     }
@@ -1418,19 +1589,24 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
      * files are keyed by their root's absolute path). Active assets only.
      */
     override fun folderCounts(): Map<String, Int> = lock.withLock {
-        val counts = LinkedHashMap<String, Int>()
+        // Parent = rel_path minus "/file_name", computed and grouped
+        // entirely in SQL (30k rows never leave the database).
         val rows = query(
-            """SELECT r.abs_path, a.rel_path FROM assets a JOIN roots r ON r.id=a.root_id
-               WHERE a.status='active'""",
-        ) { it.getText(0) to it.getText(1) }
-        for ((rootAbs, rel) in rows) {
-            val parentRel = rel.substringBeforeLast('/', "")
-            val key = if (parentRel.isEmpty()) {
-                rootAbs
-            } else {
-                Path.of(rootAbs).resolve(parentRel).toString()
-            }
-            counts[key] = (counts[key] ?: 0) + 1
+            """SELECT r.abs_path,
+                      CASE WHEN instr(a.rel_path, '/') > 0
+                           THEN substr(a.rel_path, 1,
+                                length(a.rel_path) - length(a.file_name) - 1)
+                           ELSE '' END AS parent_rel,
+                      COUNT(*)
+               FROM assets a JOIN roots r ON r.id=a.root_id
+               WHERE a.status='active'
+               GROUP BY r.abs_path, parent_rel""",
+        ) { Triple(it.getText(0), it.getText(1), it.getInt(2)) }
+        val counts = LinkedHashMap<String, Int>()
+        for ((rootAbs, parentRel, count) in rows) {
+            val key = if (parentRel.isEmpty()) rootAbs
+            else Path.of(rootAbs).resolve(parentRel).toString()
+            counts[key] = (counts[key] ?: 0) + count
         }
         counts
     }
@@ -1703,6 +1879,11 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         query(
             "SELECT id, name, rule_json FROM smart_folders ORDER BY sort_order, id",
         ) { stmt -> SmartFolder(stmt.getLong(0), stmt.getText(1), stmt.getText(2)) }
+            .map { folder ->
+                val rule = decodeSmartRule(folder.ruleJson)
+                if (rule == null) folder
+                else folder.copy(sort = rule.sort, layout = rule.layout)
+            }
     }
 
     /**
@@ -1731,15 +1912,22 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         tag = rule.tag?.trim()?.ifEmpty { null },
         colorLabel = rule.colorLabel?.trim()?.lowercase()
             ?.takeIf { it in COLOR_LABELS },
+        tagsAll = rule.tagsAll.map { it.trim() }.filter { it.isNotEmpty() },
+        tagsAny = rule.tagsAny.map { it.trim() }.filter { it.isNotEmpty() },
+        tagsNone = rule.tagsNone.map { it.trim() }.filter { it.isNotEmpty() },
+        albumId = rule.albumId, rootId = rule.rootId,
+        ext = rule.ext?.trim()?.trimStart('.')?.lowercase()?.ifEmpty { null },
+        minSizeBytes = rule.minSizeBytes, maxSizeBytes = rule.maxSizeBytes,
+        takenFromMs = rule.takenFromMs, takenToMs = rule.takenToMs,
+        folderPrefix = rule.folderPrefix?.trim()?.ifEmpty { null },
+        sort = rule.sort, layout = rule.layout,
     )
 
     /** Saves by name: an existing folder with the same name is updated. */
     override fun saveSmartFolder(name: String, rule: SmartRule): SmartFolder = lock.withLock {
         val cleanName = name.trim()
         require(cleanName.isNotEmpty()) { "smart folder name must not be blank" }
-        val ruleJson = ruleJsonFormat.encodeToString(
-            SmartRule.serializer(), normalizeRule(rule),
-        )
+        val ruleJson = encodeSmartRule(rule)
         val now = System.currentTimeMillis()
         val existingId = queryOne(
             "SELECT id FROM smart_folders WHERE library_id=1 AND name=?", listOf(cleanName),
@@ -1755,7 +1943,8 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             )
         }
         bump()
-        SmartFolder(id, cleanName, ruleJson)
+        val normalized = normalizeRule(rule)
+        SmartFolder(id, cleanName, ruleJson, normalized.sort, normalized.layout)
     }
 
     override fun deleteSmartFolder(id: Long) {
@@ -1769,11 +1958,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         val ruleJson = lock.withLock {
             queryOne("SELECT rule_json FROM smart_folders WHERE id=?", listOf(id)) { it.getText(0) }
         } ?: return emptyList()
-        val rule = try {
-            Json { ignoreUnknownKeys = true }.decodeFromString(SmartRule.serializer(), ruleJson)
-        } catch (e: Exception) {
-            return emptyList()
-        }
+        val rule = decodeSmartRule(ruleJson) ?: return emptyList()
         val normalized = normalizeRule(rule)
         return assets(
             AssetFilter(
@@ -1781,6 +1966,15 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 favoriteOnly = normalized.favoriteOnly,
                 minRating = normalized.minRating,
                 tag = normalized.tag, colorLabel = normalized.colorLabel,
+                tagsAll = normalized.tagsAll, tagsAny = normalized.tagsAny,
+                tagsNone = normalized.tagsNone, albumId = normalized.albumId,
+                rootId = normalized.rootId, ext = normalized.ext,
+                minSizeBytes = normalized.minSizeBytes,
+                maxSizeBytes = normalized.maxSizeBytes,
+                takenFromMs = normalized.takenFromMs,
+                takenToMs = normalized.takenToMs,
+                folderPrefix = normalized.folderPrefix,
+                sort = normalized.sort,
                 limit = 0, // smart folders never truncate (#20)
             ),
         )
@@ -2288,6 +2482,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             if (kind !in setOf(
                     "tag", "favorite", "rating", "color",
                     "trash", "move", "rename", "import",
+                    "album", "caption", "taken", "dup_merge_meta",
                 )
             ) {
                 return false
@@ -2429,7 +2624,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                         afterTags.map { it.lowercase() }.toSet() ||
                         current.rating != (after.long("rating") ?: 0L).toInt() ||
                         current.favorite != (after.bool("favorite") ?: false) ||
-                        current.colorLabel != after.str("colorLabel")
+                        current.colorLabel != after.str("colorLabel") ||
+                        (after.containsKey("caption") && current.caption != after.str("caption")) ||
+                        (after.containsKey("takenAtOverrideMs") &&
+                            current.takenAtOverrideMs != after.long("takenAtOverrideMs"))
                 if (conflict) {
                     "conflict"
                 } else {
@@ -2445,6 +2643,119 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                                 before.bool("favorite") ?: false,
                                 before.str("colorLabel"), now, assetId,
                             )
+                            if (before.containsKey("caption")) {
+                                exec(
+                                    """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
+                                       VALUES(?, ?, ?, ?)
+                                       ON CONFLICT(asset_id) DO UPDATE SET
+                                         caption=excluded.caption,
+                                         taken_at_override_ms=excluded.taken_at_override_ms,
+                                         updated_at=excluded.updated_at""",
+                                    assetId, before.str("caption"),
+                                    before.long("takenAtOverrideMs"), now,
+                                )
+                                refreshFts(assetId)
+                            }
+                        }
+                    }
+                    "undone"
+                }
+            }
+            "album" -> {
+                val afterIds = after["albums"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.longOrNull } ?: emptyList()
+                val currentIds = lock.withLock { albumIdsForAsset(assetId) }
+                if (currentIds.sorted() != afterIds.sorted()) {
+                    "conflict"
+                } else {
+                    val beforeIds = before["albums"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.longOrNull } ?: emptyList()
+                    lock.withLock {
+                        tx {
+                            exec("DELETE FROM album_assets WHERE asset_id=?", assetId)
+                            for (albumId in beforeIds) {
+                                exec(
+                                    """INSERT OR IGNORE INTO album_assets(album_id, asset_id, position, added_at)
+                                       VALUES(?, ?, 0, ?)""",
+                                    albumId, assetId, now,
+                                )
+                            }
+                        }
+                    }
+                    "undone"
+                }
+            }
+            "caption", "taken" -> {
+                val afterCaption = after.str("caption")
+                val afterTaken = after.long("takenAtOverrideMs")
+                if (current.caption != afterCaption ||
+                    current.takenAtOverrideMs != afterTaken
+                ) {
+                    "conflict"
+                } else {
+                    lock.withLock {
+                        exec(
+                            """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
+                               VALUES(?, ?, ?, ?)
+                               ON CONFLICT(asset_id) DO UPDATE SET
+                                 caption=excluded.caption,
+                                 taken_at_override_ms=excluded.taken_at_override_ms,
+                                 updated_at=excluded.updated_at""",
+                            assetId, before.str("caption"),
+                            before.long("takenAtOverrideMs"), now,
+                        )
+                        refreshFts(assetId)
+                    }
+                    "undone"
+                }
+            }
+            "dup_merge_meta" -> {
+                val afterTags = after["tags"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                val conflict =
+                    current.tags.map { it.lowercase() }.toSet() !=
+                        afterTags.map { it.lowercase() }.toSet() ||
+                        current.rating != (after.long("rating") ?: 0L).toInt() ||
+                        current.favorite != (after.bool("favorite") ?: false) ||
+                        current.colorLabel != after.str("colorLabel") ||
+                        (after.containsKey("caption") && current.caption != after.str("caption")) ||
+                        (after.containsKey("takenAtOverrideMs") &&
+                            current.takenAtOverrideMs != after.long("takenAtOverrideMs")) ||
+                        current.caption != after.str("caption")
+                if (conflict) {
+                    "conflict"
+                } else {
+                    val tags = before["tags"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                    val beforeAlbums = before["albums"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.longOrNull } ?: emptyList()
+                    lock.withLock {
+                        tx {
+                            setAssetTagsExactLocked(assetId, tags)
+                            exec(
+                                """UPDATE assets SET rating=?, favorite=?, color_label=?,
+                                     updated_at=? WHERE id=?""",
+                                (before.long("rating") ?: 0L).toInt().coerceIn(0, 5),
+                                before.bool("favorite") ?: false,
+                                before.str("colorLabel"), now, assetId,
+                            )
+                            exec(
+                                """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
+                                   VALUES(?, ?, ?, ?)
+                                   ON CONFLICT(asset_id) DO UPDATE SET caption=excluded.caption,
+                                     updated_at=excluded.updated_at""",
+                                assetId, before.str("caption"),
+                                current.takenAtOverrideMs, now,
+                            )
+                            exec("DELETE FROM album_assets WHERE asset_id=?", assetId)
+                            for (albumId in beforeAlbums) {
+                                exec(
+                                    """INSERT OR IGNORE INTO album_assets(album_id, asset_id, position, added_at)
+                                       VALUES(?, ?, 0, ?)""",
+                                    albumId, assetId, now,
+                                )
+                            }
+                            refreshFts(assetId)
                         }
                     }
                     "undone"
@@ -2612,7 +2923,9 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             ) { mapAsset(it) }
         }
         var updated = 0
-        pending.forEachIndexed { index, asset ->
+        hashCancelled = false
+        for ((index, asset) in pending.withIndex()) {
+            if (hashCancelled) break
             val source = Path.of(asset.absolutePath)
             var sha = asset.sha256
             var phash = asset.phash
@@ -2732,9 +3045,15 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     }
                 }
             }
+            val ignored = query("SELECT ignore_key FROM dup_ignores") { it.getText(0) }.toSet()
             groups.map { (key, ids) ->
-                DupGroup(groupKind, key, assetsByIdsLocked(ids))
+                val assets = assetsByIdsLocked(ids)
+                val keeper = recommendedKeeper(assets)
+                val ordered = if (keeper == null) assets
+                else listOf(keeper) + assets.filter { it.id != keeper.id }
+                DupGroup(groupKind, key, ordered)
             }.filter { it.assets.size > 1 }
+                .filter { dupIgnoreKey(it.kind, it.key, it.assets.map { a -> a.id }) !in ignored }
                 .sortedByDescending { it.assets.size }
         }
     }
@@ -3062,14 +3381,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     private val exportJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
     /** Current export format version; imports reject anything newer. */
-    private val EXPORT_VERSION = 2
+    private val EXPORT_VERSION = 3
 
     override fun exportMetadataJson(): String = lock.withLock {
         // #7: only active assets are exported (missing/trashed rows
         // would resurrect stale organisation on import), with sha256
         // and root-relative path as secondary match keys.
         val assets = query(
-            "SELECT $assetColumns $assetFrom WHERE a.status='active' GROUP BY a.id ORDER BY a.id",
+            "SELECT $assetColumns $assetFrom WHERE a.status='active' ORDER BY a.id",
         ) { mapAsset(it) }
         val rootNames = query("SELECT id, display_name FROM roots") {
             it.getLong(0) to it.getText(1)
@@ -3077,6 +3396,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         val folders = query(
             "SELECT name, rule_json FROM smart_folders ORDER BY sort_order, id",
         ) { it.getText(0) to it.getText(1) }
+        val albumRows = albums()
+        val albumMembers = query(
+            """SELECT al.name, aa.asset_id FROM album_assets aa
+               JOIN albums al ON al.id=aa.album_id ORDER BY al.name, aa.position""",
+        ) { it.getText(0) to it.getLong(1) }
+        val membersByAlbum = albumMembers.groupBy({ it.first }, { it.second })
+        val assetPathById = assets.associate { it.id to it.absolutePath }
+        val groupRows = tagGroups()
         val export = ExportFile(
             version = EXPORT_VERSION,
             exportedAt = System.currentTimeMillis(),
@@ -3087,9 +3414,19 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     colorLabel = asset.colorLabel,
                     sha256 = asset.sha256, relPath = asset.relPath,
                     rootName = rootNames[asset.rootId],
+                    caption = asset.caption,
+                    takenAtOverrideMs = asset.takenAtOverrideMs,
                 )
             },
             smartFolders = folders.map { (name, ruleJson) -> ExportSmartFolder(name, ruleJson) },
+            albums = albumRows.map { album ->
+                ExportAlbum(
+                    name = album.name, description = album.description,
+                    memberPaths = membersByAlbum[album.name].orEmpty()
+                        .mapNotNull { assetPathById[it] },
+                )
+            },
+            tagGroups = groupRows.map { ExportTagGroup(it.name, it.color, it.tags) },
         )
         exportJson.encodeToString(ExportFile.serializer(), export)
     }
@@ -3114,7 +3451,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             )
         }
         val all = query(
-            "SELECT $assetColumns $assetFrom WHERE a.status='active' GROUP BY a.id",
+            "SELECT $assetColumns $assetFrom WHERE a.status='active'",
         ) { mapAsset(it) }
         val rootNames = query("SELECT id, display_name FROM roots") {
             it.getLong(0) to it.getText(1)
@@ -3174,12 +3511,16 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                             put("rating", asset.rating)
                             put("favorite", asset.favorite)
                             put("colorLabel", asset.colorLabel)
+                            put("caption", asset.caption)
+                            put("takenAtOverrideMs", asset.takenAtOverrideMs)
                         },
                         buildJsonObject {
                             put("tags", tagsJson(cleanTags))
                             put("rating", entry.rating.coerceIn(0, 5))
                             put("favorite", entry.favorite)
                             put("colorLabel", cleanColor)
+                            put("caption", entry.caption)
+                            put("takenAtOverrideMs", entry.takenAtOverrideMs)
                         },
                     ),
                 )
@@ -3190,22 +3531,28 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     entry.rating.coerceIn(0, 5), entry.favorite, cleanColor,
                     System.currentTimeMillis(), asset.id,
                 )
+                if (entry.caption != null || entry.takenAtOverrideMs != null) {
+                    exec(
+                        """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
+                           VALUES(?, ?, ?, ?)
+                           ON CONFLICT(asset_id) DO UPDATE SET
+                             caption=excluded.caption,
+                             taken_at_override_ms=excluded.taken_at_override_ms,
+                             updated_at=excluded.updated_at""",
+                        asset.id, entry.caption, entry.takenAtOverrideMs,
+                        System.currentTimeMillis(),
+                    )
+                    refreshFts(asset.id)
+                }
                 }
             }
             val now = System.currentTimeMillis()
             for (folder in parsed.smartFolders) {
                 // Validate/normalise imported rules; skip broken ones.
-                val rule = try {
-                    Json { ignoreUnknownKeys = true }
-                        .decodeFromString(SmartRule.serializer(), folder.ruleJson)
-                } catch (e: Exception) {
-                    null
-                }
+                val rule = decodeSmartRule(folder.ruleJson)
                 val cleanName = folder.name.trim()
                 if (rule != null && cleanName.isNotEmpty()) {
-                val ruleJson = ruleJsonFormat.encodeToString(
-                    SmartRule.serializer(), normalizeRule(rule),
-                )
+                val ruleJson = encodeSmartRule(rule)
                 val existingId = queryOne(
                     "SELECT id FROM smart_folders WHERE library_id=1 AND name=?",
                     listOf(cleanName),
@@ -3222,6 +3569,45 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                         cleanName, ruleJson, now, now,
                     )
                 }
+                }
+            }
+            for (album in parsed.albums) {
+                val cleanName = album.name.trim()
+                if (cleanName.isEmpty()) continue
+                val albumId = insert(
+                    """INSERT INTO albums(library_id, name, description, created_at, updated_at)
+                       VALUES(1, ?, ?, ?, ?)
+                       ON CONFLICT(library_id, name) DO UPDATE SET
+                         description=excluded.description, updated_at=excluded.updated_at
+                       RETURNING id""",
+                    cleanName, album.description, now, now,
+                )
+                album.memberPaths.forEachIndexed { index, path ->
+                    val asset = byPath[pathKey(path)] ?: return@forEachIndexed
+                    exec(
+                        """INSERT OR IGNORE INTO album_assets(album_id, asset_id, position, added_at)
+                           VALUES(?, ?, ?, ?)""",
+                        albumId, asset.id, index, now,
+                    )
+                }
+            }
+            for (group in parsed.tagGroups) {
+                val cleanName = group.name.trim()
+                if (cleanName.isEmpty()) continue
+                val groupId = insert(
+                    """INSERT INTO tag_groups(library_id, name, color, created_at)
+                       VALUES(1, ?, ?, ?)
+                       ON CONFLICT(library_id, name) DO UPDATE SET color=excluded.color
+                       RETURNING id""",
+                    cleanName, group.color, now,
+                )
+                group.tags.forEachIndexed { index, tagName ->
+                    val tagId = ensureTagLocked(canonicalTagNameLocked(tagName.trim()))
+                    exec(
+                        """INSERT OR IGNORE INTO tag_group_members(group_id, tag_id, sort_order)
+                           VALUES(?, ?, ?)""",
+                        groupId, tagId, index,
+                    )
                 }
             }
             // Recorded as an undoable operation (#7).
@@ -3244,6 +3630,870 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         // Windows paths compare case-insensitively (spec 5.1).
         return if (Trash.isWindows) normalized.lowercase() else normalized
     }
+
+    // ------------------------------------------------------------------
+    // Optimization loop: albums / tag groups / views / caption / health
+    // ------------------------------------------------------------------
+
+    override fun albums(): List<Album> = lock.withLock {
+        query(
+            """SELECT al.id, al.name, al.description, al.cover_asset_id,
+                      (SELECT COUNT(*) FROM album_assets aa JOIN assets a
+                         ON a.id=aa.asset_id AND a.status='active'
+                        WHERE aa.album_id=al.id),
+                      al.sort_order
+               FROM albums al ORDER BY al.sort_order, al.name COLLATE NOCASE""",
+        ) { stmt ->
+            Album(
+                id = stmt.getLong(0), name = stmt.getText(1),
+                description = stmt.textOrNull(2), coverAssetId = stmt.longOrNull(3),
+                count = stmt.getInt(4), sortOrder = stmt.getInt(5),
+            )
+        }
+    }
+
+    override fun createAlbum(name: String, description: String?): Album = lock.withLock {
+        val clean = name.trim()
+        require(clean.isNotEmpty()) { "相册名不能为空" }
+        val now = System.currentTimeMillis()
+        val id = insert(
+            """INSERT INTO albums(library_id, name, description, created_at, updated_at)
+               VALUES(1, ?, ?, ?, ?)
+               ON CONFLICT(library_id, name) DO UPDATE SET updated_at=excluded.updated_at
+               RETURNING id""",
+            clean, description?.trim()?.ifEmpty { null }, now, now,
+        )
+        bump()
+        albums().first { it.id == id }
+    }
+
+    override fun renameAlbum(albumId: Long, name: String, description: String?) {
+        val clean = name.trim()
+        require(clean.isNotEmpty()) { "相册名不能为空" }
+        lock.withLock {
+            exec(
+                "UPDATE albums SET name=?, description=?, updated_at=? WHERE id=?",
+                clean, description?.trim()?.ifEmpty { null },
+                System.currentTimeMillis(), albumId,
+            )
+            bump()
+        }
+    }
+
+    override fun deleteAlbum(albumId: Long) {
+        lock.withLock {
+            // Only the collection relation is removed; files untouched.
+            exec("DELETE FROM albums WHERE id=?", albumId)
+            bump()
+        }
+    }
+
+    override fun setAlbumCover(albumId: Long, assetId: Long?) {
+        lock.withLock {
+            exec(
+                "UPDATE albums SET cover_asset_id=?, updated_at=? WHERE id=?",
+                assetId, System.currentTimeMillis(), albumId,
+            )
+            bump()
+        }
+    }
+
+    private fun albumMembershipJson(assetId: Long): JsonArray = buildJsonArray {
+        query(
+            "SELECT album_id FROM album_assets WHERE asset_id=? ORDER BY album_id",
+            listOf(assetId),
+        ) { it.getLong(0) }.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+    }
+
+    override fun addToAlbum(albumId: Long, assetIds: Collection<Long>, actor: String) {
+        if (assetIds.isEmpty()) return
+        lock.withLock {
+            val album = albums().firstOrNull { it.id == albumId } ?: return
+            val assets = assetsByIdsLocked(assetIds)
+            val items = ArrayList<OpItem>()
+            tx {
+                for (asset in assets) {
+                    val before = albumMembershipJson(asset.id)
+                    val position = queryOne(
+                        "SELECT COALESCE(MAX(position),0)+1 FROM album_assets WHERE album_id=?",
+                        listOf(albumId),
+                    ) { it.getInt(0) } ?: 1
+                    exec(
+                        """INSERT OR IGNORE INTO album_assets(album_id, asset_id, position, added_at)
+                           VALUES(?, ?, ?, ?)""",
+                        albumId, asset.id, position, System.currentTimeMillis(),
+                    )
+                    items.add(
+                        OpItem(
+                            asset.id,
+                            buildJsonObject { put("albums", before) },
+                            buildJsonObject { put("albums", albumMembershipJson(asset.id)) },
+                        ),
+                    )
+                }
+                recordOperation(
+                    "album", actor,
+                    "将 ${assets.size} 个素材加入相册「${album.name}」（只改索引）", items,
+                )
+            }
+            bump()
+        }
+    }
+
+    override fun removeFromAlbum(albumId: Long, assetIds: Collection<Long>, actor: String) {
+        if (assetIds.isEmpty()) return
+        lock.withLock {
+            val album = albums().firstOrNull { it.id == albumId } ?: return
+            val assets = assetsByIdsLocked(assetIds)
+            val items = ArrayList<OpItem>()
+            tx {
+                for (asset in assets) {
+                    val before = albumMembershipJson(asset.id)
+                    exec(
+                        "DELETE FROM album_assets WHERE album_id=? AND asset_id=?",
+                        albumId, asset.id,
+                    )
+                    items.add(
+                        OpItem(
+                            asset.id,
+                            buildJsonObject { put("albums", before) },
+                            buildJsonObject { put("albums", albumMembershipJson(asset.id)) },
+                        ),
+                    )
+                }
+                recordOperation(
+                    "album", actor,
+                    "将 ${assets.size} 个素材移出相册「${album.name}」（只改索引）", items,
+                )
+            }
+            bump()
+        }
+    }
+
+    override fun albumIdsForAsset(assetId: Long): List<Long> = lock.withLock {
+        query(
+            "SELECT album_id FROM album_assets WHERE asset_id=? ORDER BY album_id",
+            listOf(assetId),
+        ) { it.getLong(0) }
+    }
+
+    override fun tagGroups(): List<TagGroup> = lock.withLock {
+        val groups = query(
+            "SELECT id, name, color, sort_order FROM tag_groups ORDER BY sort_order, name COLLATE NOCASE",
+        ) { stmt ->
+            TagGroup(
+                id = stmt.getLong(0), name = stmt.getText(1),
+                color = stmt.textOrNull(2), sortOrder = stmt.getInt(3),
+            )
+        }
+        groups.map { group ->
+            val tags = query(
+                """SELECT t.name FROM tag_group_members m JOIN tags t ON t.id=m.tag_id
+                   WHERE m.group_id=? ORDER BY m.sort_order, t.name""",
+                listOf(group.id),
+            ) { it.getText(0) }
+            val count = if (tags.isEmpty()) 0 else queryOne(
+                """SELECT COUNT(DISTINCT a.id) FROM assets a
+                   JOIN asset_tags at ON at.asset_id=a.id
+                   JOIN tag_group_members m ON m.tag_id=at.tag_id
+                   WHERE m.group_id=? AND a.status='active'""",
+                listOf(group.id),
+            ) { it.getInt(0) } ?: 0
+            group.copy(tags = tags, count = count)
+        }
+    }
+
+    override fun createTagGroup(name: String, color: String?): TagGroup = lock.withLock {
+        val clean = name.trim()
+        require(clean.isNotEmpty()) { "标签组名不能为空" }
+        val id = insert(
+            """INSERT INTO tag_groups(library_id, name, color, created_at) VALUES(1, ?, ?, ?)
+               ON CONFLICT(library_id, name) DO UPDATE SET color=excluded.color
+               RETURNING id""",
+            clean, color, System.currentTimeMillis(),
+        )
+        bump()
+        tagGroups().first { it.id == id }
+    }
+
+    override fun renameTagGroup(groupId: Long, name: String) {
+        val clean = name.trim()
+        require(clean.isNotEmpty()) { "标签组名不能为空" }
+        lock.withLock {
+            exec("UPDATE tag_groups SET name=? WHERE id=?", clean, groupId)
+            bump()
+        }
+    }
+
+    override fun deleteTagGroup(groupId: Long) {
+        lock.withLock {
+            // Deleting a group never deletes tags or files.
+            exec("DELETE FROM tag_groups WHERE id=?", groupId)
+            bump()
+        }
+    }
+
+    override fun setTagGroupMembers(groupId: Long, tagNames: Collection<String>) {
+        lock.withLock {
+            tx {
+                exec("DELETE FROM tag_group_members WHERE group_id=?", groupId)
+                tagNames.map { it.trim() }.filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() }
+                    .forEachIndexed { index, name ->
+                        val tagId = ensureTagLocked(canonicalTagNameLocked(name))
+                        exec(
+                            """INSERT OR IGNORE INTO tag_group_members(group_id, tag_id, sort_order)
+                               VALUES(?, ?, ?)""",
+                            groupId, tagId, index,
+                        )
+                    }
+            }
+            bump()
+        }
+    }
+
+    override fun renameTag(oldName: String, newName: String) {
+        val cleanNew = newName.trim()
+        require(cleanNew.isNotEmpty()) { "标签名不能为空" }
+        lock.withLock {
+            val old = canonicalTagNameLocked(oldName.trim())
+            if (old.equals(cleanNew, ignoreCase = true)) {
+                exec("UPDATE tags SET name=? WHERE name=? COLLATE NOCASE", cleanNew, old)
+            } else {
+                val targetExists = (queryOne(
+                    "SELECT COUNT(*) FROM tags WHERE name=? COLLATE NOCASE",
+                    listOf(cleanNew),
+                ) { it.getInt(0) } ?: 0) > 0
+                if (targetExists) {
+                    mergeTagsLocked(old, cleanNew)
+                } else {
+                    exec("UPDATE tags SET name=? WHERE name=? COLLATE NOCASE", cleanNew, old)
+                }
+            }
+            // Keep smart-folder rules pointing at the renamed tag.
+            rewriteSmartRuleTagLocked(old, cleanNew)
+            refreshFtsForTagLocked(cleanNew)
+            bump()
+        }
+    }
+
+    override fun mergeTags(sourceName: String, targetName: String) {
+        lock.withLock {
+            mergeTagsLocked(
+                canonicalTagNameLocked(sourceName.trim()),
+                canonicalTagNameLocked(targetName.trim()),
+            )
+            rewriteSmartRuleTagLocked(sourceName.trim(), targetName.trim())
+            bump()
+        }
+    }
+
+    private fun mergeTagsLocked(source: String, target: String) {
+        if (source.equals(target, ignoreCase = true)) return
+        val sourceId = queryOne(
+            "SELECT id FROM tags WHERE name=? COLLATE NOCASE", listOf(source),
+        ) { it.getLong(0) } ?: return
+        val targetId = ensureTagLocked(target)
+        tx {
+            exec(
+                """INSERT OR IGNORE INTO asset_tags(asset_id, tag_id, created_at)
+                   SELECT asset_id, ?, created_at FROM asset_tags WHERE tag_id=?""",
+                targetId, sourceId,
+            )
+            exec(
+                """INSERT OR IGNORE INTO tag_group_members(group_id, tag_id, sort_order)
+                   SELECT group_id, ?, sort_order FROM tag_group_members WHERE tag_id=?""",
+                targetId, sourceId,
+            )
+            exec("DELETE FROM tags WHERE id=?", sourceId)
+        }
+        refreshFtsForTagLocked(target)
+    }
+
+    override fun deleteTag(name: String) {
+        lock.withLock {
+            val ids = query(
+                """SELECT at.asset_id FROM asset_tags at JOIN tags t ON t.id=at.tag_id
+                   WHERE t.name=? COLLATE NOCASE""",
+                listOf(name.trim()),
+            ) { it.getLong(0) }
+            exec("DELETE FROM tags WHERE name=? COLLATE NOCASE", name.trim())
+            ids.forEach { refreshFts(it) }
+            bump()
+        }
+    }
+
+    private fun refreshFtsForTagLocked(tagName: String) {
+        val ids = query(
+            """SELECT at.asset_id FROM asset_tags at JOIN tags t ON t.id=at.tag_id
+               WHERE t.name=? COLLATE NOCASE""",
+            listOf(tagName),
+        ) { it.getLong(0) }
+        ids.forEach { refreshFts(it) }
+    }
+
+    private fun rewriteSmartRuleTagLocked(old: String, new: String) {
+        val rows = query("SELECT id, rule_json FROM smart_folders") {
+            it.getLong(0) to it.getText(1)
+        }
+        for ((id, json) in rows) {
+            val rule = decodeSmartRule(json) ?: continue
+            var changed = false
+            fun mapTag(value: String?): String? =
+                if (value != null && value.equals(old, ignoreCase = true)) {
+                    changed = true; new
+                } else value
+            fun mapTags(values: List<String>): List<String> = values.map {
+                if (it.equals(old, ignoreCase = true)) { changed = true; new } else it
+            }
+            val updated = rule.copy(
+                tag = mapTag(rule.tag),
+                tagsAll = mapTags(rule.tagsAll),
+                tagsAny = mapTags(rule.tagsAny),
+                tagsNone = mapTags(rule.tagsNone),
+            )
+            if (changed) {
+                exec(
+                    "UPDATE smart_folders SET rule_json=?, updated_at=? WHERE id=?",
+                    encodeSmartRule(updated), System.currentTimeMillis(), id,
+                )
+            }
+        }
+    }
+
+    // Saved views: rule_json v2 envelope {v, rule:{...}}; v1 plain rule
+    // JSON (pre-optimization) still decodes.
+    private fun encodeSmartRule(rule: SmartRule): String {
+        val normalized = normalizeRule(rule)
+        val inner = ruleJsonFormat.encodeToString(SmartRule.serializer(), normalized)
+        return """{"v":2,"rule":$inner}"""
+    }
+
+    private fun decodeSmartRule(json: String): SmartRule? = try {
+        val root = Json.parseToJsonElement(json).jsonObject
+        val inner = root["rule"]?.jsonObject
+        if (inner != null) {
+            ruleJsonFormat.decodeFromString(SmartRule.serializer(), inner.toString())
+        } else {
+            ruleJsonFormat.decodeFromString(SmartRule.serializer(), json)
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    override fun smartRule(id: Long): SmartRule? = lock.withLock {
+        val json = queryOne(
+            "SELECT rule_json FROM smart_folders WHERE id=?", listOf(id),
+        ) { it.getText(0) } ?: return@withLock null
+        decodeSmartRule(json)?.let { normalizeRule(it) }
+    }
+
+    override fun renameSmartFolder(id: Long, name: String) {
+        val clean = name.trim()
+        require(clean.isNotEmpty()) { "视图名不能为空" }
+        lock.withLock {
+            exec(
+                "UPDATE smart_folders SET name=?, updated_at=? WHERE id=?",
+                clean, System.currentTimeMillis(), id,
+            )
+            bump()
+        }
+    }
+
+    override fun duplicateSmartFolder(id: Long): SmartFolder? = lock.withLock {
+        val existing = smartFolders().firstOrNull { it.id == id } ?: return@withLock null
+        var name = existing.name + " 副本"
+        var suffix = 2
+        val names = smartFolders().map { it.name }.toSet()
+        while (name in names) name = existing.name + " 副本" + (suffix++)
+        val now = System.currentTimeMillis()
+        val newId = insert(
+            """INSERT INTO smart_folders(library_id, name, rule_json, created_at, updated_at)
+               VALUES(1, ?, ?, ?, ?)""",
+            name, existing.ruleJson, now, now,
+        )
+        bump()
+        smartFolders().first { it.id == newId }
+    }
+
+    override fun updateSmartFolder(id: Long, name: String, rule: SmartRule): SmartFolder =
+        lock.withLock {
+            val clean = name.trim()
+            require(clean.isNotEmpty()) { "视图名不能为空" }
+            exec(
+                "UPDATE smart_folders SET name=?, rule_json=?, updated_at=? WHERE id=?",
+                clean, encodeSmartRule(rule), System.currentTimeMillis(), id,
+            )
+            bump()
+            smartFolders().first { it.id == id }
+        }
+
+    private fun userMetaJson(asset: Asset): JsonObject = buildJsonObject {
+        put("caption", asset.caption)
+        put("takenAtOverrideMs", asset.takenAtOverrideMs)
+    }
+
+    override fun setCaption(assetIds: Collection<Long>, caption: String?, actor: String) {
+        if (assetIds.isEmpty()) return
+        val clean = caption?.trim()?.ifEmpty { null }
+        lock.withLock {
+            val assets = assetsByIdsLocked(assetIds)
+            val items = ArrayList<OpItem>()
+            tx {
+                for (asset in assets) {
+                    exec(
+                        """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
+                           VALUES(?, ?, ?, ?)
+                           ON CONFLICT(asset_id) DO UPDATE SET
+                             caption=excluded.caption, updated_at=excluded.updated_at""",
+                        asset.id, clean, asset.takenAtOverrideMs, System.currentTimeMillis(),
+                    )
+                    refreshFts(asset.id)
+                    items.add(
+                        OpItem(
+                            asset.id, userMetaJson(asset),
+                            buildJsonObject {
+                                put("caption", clean)
+                                put("takenAtOverrideMs", asset.takenAtOverrideMs)
+                            },
+                        ),
+                    )
+                }
+                recordOperation(
+                    "caption", actor,
+                    "为 ${assets.size} 个素材${if (clean == null) "清除" else "设置"}说明（只改索引）",
+                    items,
+                )
+            }
+            bump()
+        }
+    }
+
+    override fun setTakenAt(assetIds: Collection<Long>, takenAtMs: Long?, actor: String) {
+        if (assetIds.isEmpty()) return
+        lock.withLock {
+            val assets = assetsByIdsLocked(assetIds)
+            val items = ArrayList<OpItem>()
+            tx {
+                for (asset in assets) {
+                    exec(
+                        """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
+                           VALUES(?, ?, ?, ?)
+                           ON CONFLICT(asset_id) DO UPDATE SET
+                             taken_at_override_ms=excluded.taken_at_override_ms,
+                             updated_at=excluded.updated_at""",
+                        asset.id, asset.caption, takenAtMs, System.currentTimeMillis(),
+                    )
+                    items.add(
+                        OpItem(
+                            asset.id, userMetaJson(asset),
+                            buildJsonObject {
+                                put("caption", asset.caption)
+                                put("takenAtOverrideMs", takenAtMs)
+                            },
+                        ),
+                    )
+                }
+                recordOperation(
+                    "taken", actor,
+                    "为 ${assets.size} 个素材${if (takenAtMs == null) "清除拍摄日期修正" else "修正拍摄日期"}（只改索引，不写原文件）",
+                    items,
+                )
+            }
+            bump()
+        }
+    }
+
+    override fun shiftTakenAt(assetIds: Collection<Long>, deltaMs: Long, actor: String) {
+        if (assetIds.isEmpty() || deltaMs == 0L) return
+        val assets = lock.withLock { assetsByIdsLocked(assetIds) }
+        // Shift each asset from its own effective date.
+        for (asset in assets) {
+            val base = asset.takenAtMs ?: asset.mtimeMs
+            setTakenAt(listOf(asset.id), base + deltaMs, actor)
+        }
+    }
+
+    override fun recommendedKeeper(assets: List<Asset>): Asset? =
+        assets.maxWithOrNull(
+            compareBy<Asset>(
+                { (it.width ?: 0).toLong() * (it.height ?: 0) },
+                { it.rating },
+                { if (it.favorite) 1 else 0 },
+                { it.tags.size },
+                { it.sizeBytes },
+                { -it.relPath.count { c -> c == '/' } },
+                { -it.id },
+            ),
+        )
+
+    override fun mergeDuplicates(
+        keeperId: Long, loserIds: Collection<Long>, actor: String,
+    ): OperationRecord {
+        val losers = loserIds.distinct().filter { it != keeperId }
+        require(losers.isNotEmpty()) { "没有可合并的副本" }
+        // 1) Merge organisation metadata into the keeper (recorded).
+        lock.withLock {
+            val keeper = assetsByIdsLocked(listOf(keeperId)).firstOrNull()
+                ?: throw IllegalArgumentException("保留项不存在")
+            val loserAssets = assetsByIdsLocked(losers)
+            require(loserAssets.all { it.status == "active" }) { "副本状态已变化，请刷新重复列表" }
+            val mergedTags = (keeper.tags + loserAssets.flatMap { it.tags }).distinctBy { it.lowercase() }
+            val mergedRating = maxOf(keeper.rating, loserAssets.maxOfOrNull { it.rating } ?: 0)
+            val mergedFavorite = keeper.favorite || loserAssets.any { it.favorite }
+            val mergedColor = keeper.colorLabel
+                ?: loserAssets.firstNotNullOfOrNull { it.colorLabel }
+            val mergedCaption = keeper.caption
+                ?: loserAssets.firstNotNullOfOrNull { it.caption }
+            val before = buildJsonObject {
+                put("tags", tagsJson(keeper.tags)); put("rating", keeper.rating)
+                put("favorite", keeper.favorite); put("colorLabel", keeper.colorLabel)
+                put("caption", keeper.caption); put("albums", albumMembershipJson(keeper.id))
+            }
+            tx {
+                setAssetTagsExactLocked(keeper.id, mergedTags)
+                exec(
+                    "UPDATE assets SET rating=?, favorite=?, color_label=?, updated_at=? WHERE id=?",
+                    mergedRating, mergedFavorite, mergedColor,
+                    System.currentTimeMillis(), keeper.id,
+                )
+                if (mergedCaption != keeper.caption) {
+                    exec(
+                        """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
+                           VALUES(?, ?, ?, ?)
+                           ON CONFLICT(asset_id) DO UPDATE SET caption=excluded.caption,
+                             updated_at=excluded.updated_at""",
+                        keeper.id, mergedCaption, keeper.takenAtOverrideMs,
+                        System.currentTimeMillis(),
+                    )
+                    refreshFts(keeper.id)
+                }
+                // Album memberships move to the keeper.
+                for (loser in loserAssets) {
+                    exec(
+                        """INSERT OR IGNORE INTO album_assets(album_id, asset_id, position, added_at)
+                           SELECT album_id, ?, position, added_at FROM album_assets WHERE asset_id=?""",
+                        keeper.id, loser.id,
+                    )
+                }
+                val after = buildJsonObject {
+                    put("tags", tagsJson(mergedTags)); put("rating", mergedRating)
+                    put("favorite", mergedFavorite); put("colorLabel", mergedColor)
+                    put("caption", mergedCaption); put("albums", albumMembershipJson(keeper.id))
+                }
+                recordOperation(
+                    "dup_merge_meta", actor,
+                    "重复合并：将 ${loserAssets.size} 个副本的标签/评分/收藏/相册汇入「${keeper.fileName}」",
+                    listOf(OpItem(keeper.id, before, after)),
+                )
+            }
+            bump()
+        }
+        // 2) Trash the losers through the normal undoable path. The
+        // keeper is never in the loser set, so a group can never lose
+        // every copy through merge.
+        return trashAssets(losers, actor)
+    }
+
+    override fun ignoreDuplicateGroup(kind: String, key: String, assetIds: Collection<Long>) {
+        lock.withLock {
+            exec(
+                "INSERT OR IGNORE INTO dup_ignores(ignore_key, kind, created_at) VALUES(?, ?, ?)",
+                dupIgnoreKey(kind, key, assetIds), kind, System.currentTimeMillis(),
+            )
+            bump()
+        }
+    }
+
+    override fun ignoredDuplicateKeys(): Set<String> = lock.withLock {
+        query("SELECT ignore_key FROM dup_ignores") { it.getText(0) }.toSet()
+    }
+
+    private fun dupIgnoreKey(kind: String, key: String, assetIds: Collection<Long>): String =
+        "$kind:$key:" + assetIds.sorted().joinToString(",")
+
+    override fun storageStats(): StorageStats = lock.withLock {
+        fun buckets(sql: String): List<StorageBucket> = query(sql) { stmt ->
+            val key = stmt.textOrNull(0) ?: "未知"
+            StorageBucket(key, key, stmt.getInt(1), stmt.getLong(2))
+        }
+        val totals = queryOne(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes),0) FROM assets WHERE status='active'",
+        ) { it.getInt(0) to it.getLong(1) } ?: (0 to 0L)
+        val byFolder = query(
+            """SELECT r.display_name || CASE
+                      WHEN instr(a.rel_path, '/') > 0 THEN '/' ||
+                        substr(a.rel_path, 1, length(a.rel_path) - length(a.file_name) - 1)
+                      ELSE '' END AS folder,
+                      COUNT(*), COALESCE(SUM(a.size_bytes),0)
+               FROM assets a JOIN roots r ON r.id=a.root_id
+               WHERE a.status='active' GROUP BY folder
+               ORDER BY SUM(a.size_bytes) DESC LIMIT 50""",
+        ) { stmt ->
+            val key = stmt.getText(0)
+            StorageBucket(key, key, stmt.getInt(1), stmt.getLong(2))
+        }
+        val reclaimable = queryOne(
+            """SELECT COALESCE(SUM(size_bytes * (cnt - 1)),0) FROM (
+                 SELECT MAX(size_bytes) AS size_bytes, COUNT(*) AS cnt
+                 FROM assets WHERE status='active' AND sha256 IS NOT NULL
+                 GROUP BY sha256 HAVING COUNT(*) > 1)""",
+        ) { it.getLong(0) } ?: 0L
+        StorageStats(
+            totalCount = totals.first, totalBytes = totals.second,
+            byFolder = byFolder,
+            byType = buckets(
+                """SELECT media_type, COUNT(*), COALESCE(SUM(size_bytes),0)
+                   FROM assets WHERE status='active' GROUP BY media_type
+                   ORDER BY SUM(size_bytes) DESC""",
+            ),
+            byExt = buckets(
+                """SELECT ext, COUNT(*), COALESCE(SUM(size_bytes),0)
+                   FROM assets WHERE status='active' GROUP BY ext
+                   ORDER BY SUM(size_bytes) DESC LIMIT 20""",
+            ),
+            byMonth = buckets(
+                """SELECT strftime('%Y-%m',
+                      COALESCE(um.taken_at_override_ms, am.taken_at_ms, a.mtime_ms)/1000,
+                      'unixepoch') AS month,
+                      COUNT(*), COALESCE(SUM(a.size_bytes),0)
+                   FROM assets a
+                   LEFT JOIN asset_user_meta um ON um.asset_id=a.id
+                   LEFT JOIN asset_meta am ON am.asset_id=a.id
+                   WHERE a.status='active' GROUP BY month ORDER BY month DESC LIMIT 36""",
+            ),
+            reclaimableBytes = reclaimable,
+            missingCount = queryOne(
+                "SELECT COUNT(*) FROM assets WHERE status='missing'",
+            ) { it.getInt(0) } ?: 0,
+        )
+    }
+
+    override fun healthReport(): HealthReport = lock.withLock {
+        fun count(sql: String): Int = queryOne(sql) { it.getInt(0) } ?: 0
+        val integrity = try {
+            queryOne("PRAGMA quick_check") { it.getText(0) } ?: "unknown"
+        } catch (e: Exception) {
+            "error: ${e.message}"
+        }
+        val fkIssues = try {
+            query("PRAGMA foreign_key_check") { it.getText(0) }.size
+        } catch (e: Exception) {
+            -1
+        }
+        HealthReport(
+            integrity = integrity,
+            foreignKeyIssues = fkIssues,
+            activeCount = count("SELECT COUNT(*) FROM assets WHERE status='active'"),
+            missingCount = count("SELECT COUNT(*) FROM assets WHERE status='missing'"),
+            offlineCount = count("SELECT COUNT(*) FROM assets WHERE status='offline'"),
+            trashedCount = count("SELECT COUNT(*) FROM assets WHERE status='trashed'"),
+            hashedCount = count(
+                "SELECT COUNT(*) FROM assets WHERE status='active' AND sha256 IS NOT NULL",
+            ),
+            hashFailures = count(
+                "SELECT COUNT(*) FROM assets WHERE status='active' AND hash_failures>0",
+            ),
+            orphanThumbnails = count(
+                """SELECT COUNT(*) FROM thumbnails t
+                   LEFT JOIN assets a ON a.id=t.asset_id WHERE a.id IS NULL""",
+            ),
+            dbBytes = fileSize(dataDir.resolve("reelisle.db")),
+            walBytes = fileSize(dataDir.resolve("reelisle.db-wal")),
+            diskFreeBytes = try {
+                Files.getFileStore(dataDir).usableSpace
+            } catch (e: Exception) { 0L },
+            missingSample = query(
+                "SELECT $assetColumns $assetFrom WHERE a.status='missing' ORDER BY a.id LIMIT 20",
+            ) { mapAsset(it) },
+        )
+    }
+
+    private fun fileSize(path: Path): Long =
+        try { if (Files.exists(path)) Files.size(path) else 0L } catch (e: Exception) { 0L }
+
+    override fun relocateRoot(rootId: Long, newPath: Path): RootFolder {
+        val normalized = newPath.toAbsolutePath().normalize()
+        require(Files.isDirectory(normalized)) { "新位置不是可访问的文件夹：$normalized" }
+        val real = realPathOf(normalized)
+        val dataReal = realPathOf(dataDir)
+        require(!samePath(real, dataReal) && !pathStartsWith(dataReal, real)) {
+            "根目录不能包含 ReelIsle 数据目录"
+        }
+        val root = lock.withLock {
+            val others = query(
+                "SELECT id, abs_path FROM roots WHERE library_id=1 AND id<>?",
+                listOf(rootId),
+            ) { it.getLong(0) to it.getText(1) }
+            for ((_, absPath) in others) {
+                val existingReal = realPathOf(Path.of(absPath))
+                require(
+                    !samePath(real, existingReal) &&
+                        !pathStartsWith(real, existingReal) &&
+                        !pathStartsWith(existingReal, real),
+                ) { "新位置与已有根目录重叠：$absPath" }
+            }
+            val old = rootsLocked().firstOrNull { it.id == rootId }
+                ?: throw IllegalArgumentException("根目录不存在")
+            tx {
+                exec(
+                    "UPDATE roots SET abs_path=?, display_name=?, status='online' WHERE id=?",
+                    normalized.toString(),
+                    normalized.fileName?.toString() ?: normalized.toString(),
+                    rootId,
+                )
+                recordOperation(
+                    "relocate", "desktop",
+                    "根目录重新定位：${old.absPath} → $normalized（标签/相册保留）",
+                    emptyList(),
+                )
+            }
+            // FTS root name/path changed for every asset in the root.
+            val ids = query(
+                "SELECT id FROM assets WHERE root_id=?", listOf(rootId),
+            ) { it.getLong(0) }
+            ids.forEach { refreshFts(it) }
+            bump()
+            rootsLocked().first { it.id == rootId }
+        }
+        watcher?.unregisterRoot(rootId)
+        watcher?.registerRoot(rootId, normalized)
+        return root
+    }
+
+    override fun cacheStats(): CacheStats {
+        val kinds = listOf(
+            "thumbs" to "缩略图", "previews" to "预览图", "frames" to "视频帧",
+            "transcode-cache" to "转码缓存",
+        )
+        return CacheStats(kinds.map { (kind, label) ->
+            val dir = dataDir.resolve(kind)
+            var bytes = 0L
+            var files = 0
+            if (Files.isDirectory(dir)) {
+                Files.walk(dir).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }.forEach {
+                        bytes += fileSize(it); files++
+                    }
+                }
+            }
+            CacheBucket(kind, label, bytes, files)
+        })
+    }
+
+    override fun clearCache(kinds: Collection<String>): Long {
+        // Whitelist only: never trash/, upload-tmp/, tls/, ai-models/, *.db.
+        val allowed = setOf("thumbs", "previews", "frames", "transcode-cache")
+        var freed = 0L
+        for (kind in kinds) {
+            require(kind in allowed) { "不允许清理的目录：$kind" }
+            val dir = dataDir.resolve(kind).normalize()
+            require(dir.parent == dataDir.normalize()) { "缓存路径异常" }
+            if (Files.isDirectory(dir)) {
+                Files.walk(dir).use { stream ->
+                    stream.sorted(Comparator.reverseOrder()).forEach { path ->
+                        if (Files.isRegularFile(path)) freed += fileSize(path)
+                        if (path != dir) runCatching { Files.deleteIfExists(path) }
+                    }
+                }
+            }
+        }
+        lock.withLock {
+            if (kinds.any { it in setOf("thumbs", "previews", "frames") }) {
+                exec("DELETE FROM thumbnails")
+            }
+            bump()
+        }
+        return freed
+    }
+
+    /** VACUUM INTO a timestamped backup + manifest; caller holds lock or is init. */
+    private fun backupDatabaseFile(reason: String): BackupInfo {
+        Files.createDirectories(backupDir(dataDir))
+        val safeReason = reason.replace(Regex("[^A-Za-z0-9-]"), "-")
+        var file = backupDir(dataDir)
+            .resolve("reelisle-${backupStamp()}-$safeReason.db")
+        var suffix = 2
+        while (Files.exists(file)) {
+            file = backupDir(dataDir)
+                .resolve("reelisle-${backupStamp()}-$safeReason-${suffix++}.db")
+        }
+        val literal = "'" + file.toString().replace("'", "''") + "'"
+        exec("VACUUM INTO $literal")
+        val count = try {
+            queryOne("SELECT COUNT(*) FROM assets WHERE status='active'") { it.getInt(0) } ?: 0
+        } catch (e: Exception) { 0 }
+        writeBackupManifest(file, System.currentTimeMillis(), count, SCHEMA_VERSION)
+        // Also snapshot the AI index when present (same backup set).
+        val aiDb = dataDir.resolve("ai.db")
+        if (Files.exists(aiDb)) {
+            runCatching {
+                Files.copy(
+                    aiDb,
+                    file.resolveSibling(file.fileName.toString() + ".ai.db"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        }
+        pruneBackups(dataDir)
+        return readBackupInfo(file)
+    }
+
+    override fun createBackup(reason: String): BackupInfo = lock.withLock {
+        val info = backupDatabaseFile(reason)
+        setSettingLocked("lastBackupAt", System.currentTimeMillis().toString())
+        info
+    }
+
+    override fun backups(): List<BackupInfo> {
+        val dir = backupDir(dataDir)
+        if (!Files.isDirectory(dir)) return emptyList()
+        return Files.list(dir).use { stream ->
+            stream.filter { it.fileName.toString().endsWith(".db") }.toList()
+        }.map { readBackupInfo(it) }.sortedByDescending { it.createdAt }
+    }
+
+    override fun stageRestore(backupPath: Path) {
+        require(validateBackupFile(backupPath)) {
+            "备份校验失败（完整性或校验和不通过），已拒绝恢复"
+        }
+        Files.writeString(restoreMarker(dataDir), backupPath.toAbsolutePath().toString())
+    }
+
+    override fun pendingRestore(): String? =
+        if (Files.exists(restoreMarker(dataDir))) {
+            try { Files.readString(restoreMarker(dataDir)).trim() } catch (e: Exception) { null }
+        } else null
+
+    override fun cancelStagedRestore() {
+        runCatching { Files.deleteIfExists(restoreMarker(dataDir)) }
+    }
+
+    override fun maybeAutoBackup(): BackupInfo? = lock.withLock {
+        val last = getSettingLocked("lastBackupAt")?.toLongOrNull() ?: 0L
+        if (System.currentTimeMillis() - last < 24L * 3600 * 1000) return@withLock null
+        val info = backupDatabaseFile("auto")
+        setSettingLocked("lastBackupAt", System.currentTimeMillis().toString())
+        info
+    }
+
+    private fun getSettingLocked(key: String): String? =
+        queryOne("SELECT value FROM schema_meta WHERE key=?", listOf(key)) { it.textOrNull(0) }
+
+    private fun setSettingLocked(key: String, value: String?) {
+        if (value == null) {
+            exec("DELETE FROM schema_meta WHERE key=?", key)
+        } else {
+            exec(
+                """INSERT INTO schema_meta(key, value) VALUES(?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                key, value,
+            )
+        }
+    }
+
+    override fun cancelScan() { scanCancelled = true }
+    override fun cancelHashing() { hashCancelled = true }
 
     override fun close() {
         stopWatching()
@@ -3270,6 +4520,22 @@ private data class ExportFile(
     val exportedAt: Long = 0,
     val assets: List<ExportAsset> = emptyList(),
     val smartFolders: List<ExportSmartFolder> = emptyList(),
+    val albums: List<ExportAlbum> = emptyList(),
+    val tagGroups: List<ExportTagGroup> = emptyList(),
+)
+
+@Serializable
+private data class ExportAlbum(
+    val name: String,
+    val description: String? = null,
+    val memberPaths: List<String> = emptyList(),
+)
+
+@Serializable
+private data class ExportTagGroup(
+    val name: String,
+    val color: String? = null,
+    val tags: List<String> = emptyList(),
 )
 
 @Serializable
@@ -3283,6 +4549,8 @@ private data class ExportAsset(
     val sha256: String? = null,
     val relPath: String? = null,
     val rootName: String? = null,
+    val caption: String? = null,
+    val takenAtOverrideMs: Long? = null,
 )
 
 @Serializable
