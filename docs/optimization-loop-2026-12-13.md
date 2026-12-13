@@ -58,10 +58,14 @@ Windows CI 49018150467 成功，artifact 约 402MB（MSI+EXE 两份同载荷）�
   folderCounts/空间分布 SQL 聚合。首屏/搜索/标签/排序为数量级改善。
 - 包体积前后：优化前单 artifact 421,022,005B / 401.52MiB（MSI+EXE 两份）。
   优化后 ONNX 裁剪（剔除 macOS dSYM/aarch64 约 240MiB 未压缩原生库）
-  且 MSI/EXE 分开 artifact；具体字节以 Windows CI 体积报告为准（见最终报告）。
+  且 MSI/EXE 分开 artifact。Windows CI 49126039516 成功：
+  reelisle-windows-msi 149,614,753B / 142.68MiB，
+  reelisle-windows-exe 149,882,028B / 142.94MiB
+  （单安装包下载量较优化前约 200MiB/份下降约 29%，
+  较双份合包 401.52MiB 下降约 64%）。
 - 测试：82 个自动化测试全过（原 73 + OptimizationTest 5 +
   OptimizationPerfTest 1 + OptimizationLanTest 3），本地全量通过，
-  Windows CI 见最终报告。
+  Windows CI 49126039516 成功。
 - 截图：screenshots-optimize/（示例数据，Xvfb 实机渲染逐张检查无遮挡溢出）。
 - 多库切换：下一批。
 - 真机项：Windows 托盘/IME/mpv 硬解/回收站/SmartScreen/30k 滚动帧率/1TB；
