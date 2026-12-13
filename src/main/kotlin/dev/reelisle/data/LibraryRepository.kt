@@ -47,6 +47,8 @@ interface LibraryRepository : AutoCloseable {
     fun saveSmartFolder(name: String, rule: SmartRule): SmartFolder
     fun deleteSmartFolder(id: Long)
     fun smartFolderAssets(id: Long): List<Asset>
+    fun smartFolderAssets(id: Long, limit: Int, offset: Int): List<Asset> =
+        smartFolderAssets(id).drop(offset).take(limit)
 
     // File operations (recorded, undoable where possible)
     fun trashAssets(assetIds: Collection<Long>, actor: String = "desktop"): OperationRecord

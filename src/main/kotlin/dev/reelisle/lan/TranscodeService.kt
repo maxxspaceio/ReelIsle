@@ -67,7 +67,7 @@ data class TranscodeJob(
  */
 class TranscodeService(
     private val dataDir: Path,
-    private val ffmpegPath: String = "ffmpeg",
+    private val ffmpegPath: String? = null,
     private val maxConcurrent: Int = 1,
     private val maxCacheBytes: Long = MAX_CACHE_BYTES,
     private val terminalTtlMs: Long = TERMINAL_TTL_MS,
@@ -420,7 +420,7 @@ class TranscodeService(
         val tmp = cacheDir.resolve("${asset.id}-${preset.id}.tmp-$jobId.mp4")
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
         val command = mutableListOf(
-            ffmpegPath, "-hide_banner", "-nostdin", "-y",
+            ffmpegPath ?: dev.reelisle.core.ExternalTools.ffmpeg, "-hide_banner", "-nostdin", "-y",
             "-i", input.toString(),
             "-map", "0:v:0", "-map", "0:a?",
             // Cap height per preset, keep aspect, even dimensions for yuv420p.

@@ -7,6 +7,7 @@ import dev.reelisle.model.AssetMeta
 import dev.reelisle.model.DeviceInfo
 import dev.reelisle.model.LibraryEvent
 import dev.reelisle.model.OperationRecord
+import dev.reelisle.model.SearchSyntax
 import dev.reelisle.model.TagInfo
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.json
@@ -77,6 +78,7 @@ data class AssetDto(
     val rating: Int = 0, val favorite: Boolean = false, val colorLabel: String? = null,
     val status: String = "active", val addedAt: Long = 0,
     val tags: List<String> = emptyList(),
+    val caption: String? = null, val takenAtMs: Long? = null,
 )
 
 @Serializable
@@ -88,7 +90,21 @@ data class AssetDetailDto(
     val status: String = "active", val addedAt: Long = 0,
     val tags: List<String> = emptyList(),
     val meta: AssetMeta? = null,
+    val caption: String? = null, val takenAtMs: Long? = null,
+    val albums: List<String> = emptyList(),
 )
+
+@Serializable
+data class AlbumDto(
+    val id: Long, val name: String, val description: String? = null,
+    val assetCount: Int = 0, val coverAssetId: Long? = null,
+)
+
+@Serializable
+data class AlbumsDto(val items: List<AlbumDto>, val albums: List<AlbumDto>)
+
+@Serializable
+data class CaptionRequest(val caption: String? = null)
 
 @Serializable
 data class AssetListDto(
@@ -256,11 +272,13 @@ data class CastResultDto(val ok: Boolean, val message: String)
 private fun Asset.toDto() = AssetDto(
     id, rootId, relPath, fileName, ext, mediaType, sizeBytes, mtimeMs,
     width, height, durationMs, rating, favorite, colorLabel, status, addedAt, tags,
+    caption, takenAtMs,
 )
 
-private fun Asset.toDetailDto(meta: AssetMeta?) = AssetDetailDto(
+private fun Asset.toDetailDto(meta: AssetMeta?, albums: List<String> = emptyList()) = AssetDetailDto(
     id, rootId, relPath, fileName, ext, mediaType, sizeBytes, mtimeMs,
     width, height, durationMs, rating, favorite, colorLabel, status, addedAt, tags, meta,
+    caption, takenAtMs, albums,
 )
 
 private fun TranscodeJob.toDto() = TranscodeDto(
@@ -769,17 +787,33 @@ fun Application.reelisleModule(
                 ?: params["cursor"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
             val smartFolderId = params["smartFolderId"]?.toLongOrNull()
             val page: List<Asset> = if (smartFolderId != null) {
-                io { repo.smartFolderAssets(smartFolderId) }.drop(offset).take(limit + 1)
+                io { repo.smartFolderAssets(smartFolderId, limit + 1, offset) }
             } else {
+                // Same search syntax as desktop: tag:/rating:/type:/date:/
+                // color:/album:/size:/folder: plus plain keywords. Explicit
+                // query parameters below override syntax conditions.
+                val parsed = SearchSyntax.parse(params["query"]?.trim().orEmpty())
+                val syntax = parsed.filter
                 val filter = AssetFilter(
-                    query = params["query"]?.trim().orEmpty(),
-                    mediaType = (params["type"] ?: params["mediaType"])?.trim()?.takeIf { it.isNotEmpty() },
-                    favoriteOnly = params["favorite"]?.lowercase() in setOf("true", "1", "yes"),
+                    query = syntax.query,
+                    mediaType = (params["type"] ?: params["mediaType"])?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: syntax.mediaType,
+                    favoriteOnly = params["favorite"]?.lowercase() in setOf("true", "1", "yes") ||
+                        syntax.favoriteOnly,
                     minRating = params["minRating"]?.toIntOrNull()
-                        ?: params["rating"]?.toIntOrNull() ?: 0,
-                    tag = params["tag"]?.trim()?.takeIf { it.isNotEmpty() },
-                    rootId = params["rootId"]?.toLongOrNull(),
-                    colorLabel = params["colorLabel"]?.trim()?.takeIf { it.isNotEmpty() },
+                        ?: params["rating"]?.toIntOrNull() ?: syntax.minRating,
+                    maxRating = syntax.maxRating,
+                    tag = params["tag"]?.trim()?.takeIf { it.isNotEmpty() } ?: syntax.tag,
+                    tagsAll = syntax.tagsAll, tagsAny = syntax.tagsAny, tagsNone = syntax.tagsNone,
+                    rootId = params["rootId"]?.toLongOrNull() ?: syntax.rootId,
+                    albumId = params["albumId"]?.toLongOrNull() ?: syntax.albumId,
+                    albumName = syntax.albumName,
+                    colorLabel = params["colorLabel"]?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: syntax.colorLabel,
+                    ext = syntax.ext,
+                    minSizeBytes = syntax.minSizeBytes, maxSizeBytes = syntax.maxSizeBytes,
+                    takenFromMs = syntax.takenFromMs, takenToMs = syntax.takenToMs,
+                    folderPrefix = syntax.folderPrefix,
                     sort = params["sort"]?.trim()?.takeIf { it.isNotEmpty() } ?: "added_desc",
                     limit = limit + 1,
                     offset = offset,
@@ -805,7 +839,13 @@ fun Application.reelisleModule(
         get("/api/v1/assets/{id}") {
             val asset = call.assetOr404(repo) ?: return@get
             val meta = runCatching { io { repo.assetMeta(asset.id) } }.getOrNull()
-            call.respond(ApiResponse(data = asset.toDetailDto(meta)))
+            val albumNames = runCatching {
+                io {
+                    val ids = repo.albumIdsForAsset(asset.id).toSet()
+                    repo.albums().filter { it.id in ids }.map { it.name }
+                }
+            }.getOrDefault(emptyList())
+            call.respond(ApiResponse(data = asset.toDetailDto(meta, albumNames)))
         }
 
         get("/api/v1/folders") {
@@ -828,6 +868,15 @@ fun Application.reelisleModule(
         get("/api/v1/smart-folders") {
             val folders = io { repo.smartFolders() }.map { SmartFolderDto(it.id, it.name) }
             call.respond(ApiResponse(data = SmartFoldersDto(items = folders, smartFolders = folders)))
+        }
+
+        get("/api/v1/albums") {
+            // Browse-gated by the auth interceptor: album names never leak
+            // to a device without browse permission.
+            val albums = io { repo.albums() }.map {
+                AlbumDto(it.id, it.name, it.description, it.count, it.coverAssetId)
+            }
+            call.respond(ApiResponse(data = AlbumsDto(items = albums, albums = albums)))
         }
 
         // ---- Media bytes --------------------------------------------------
@@ -962,6 +1011,32 @@ fun Application.reelisleModule(
                 return@put
             }
             call.respond(ApiResponse(data = (updated ?: asset.copy(colorLabel = color)).toDto()))
+        }
+
+        // Caption editing is index-only metadata, same permission level as
+        // tags/rating/colour (browse). Delete/upload stay separate.
+        put("/api/v1/assets/{id}/caption") {
+            val asset = call.assetOr404(repo) ?: return@put
+            val request = call.receiveJsonLimited(CaptionRequest.serializer())
+            if (request == null) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "请求体无效")
+                return@put
+            }
+            val caption = request.caption?.trim()?.takeIf { it.isNotEmpty() }
+            if (caption != null && caption.length > 2000) {
+                call.respondError(HttpStatusCode.BadRequest, "bad_request", "说明文字过长")
+                return@put
+            }
+            val updated = runCatching {
+                io {
+                    repo.setCaption(listOf(asset.id), caption, actor = "device:${device.id}")
+                    repo.asset(asset.id)
+                }
+            }.getOrElse {
+                call.respondError(HttpStatusCode.InternalServerError, "internal", "更新说明失败")
+                return@put
+            }
+            call.respond(ApiResponse(data = (updated ?: asset.copy(caption = caption)).toDto()))
         }
 
         delete("/api/v1/assets/{id}") {

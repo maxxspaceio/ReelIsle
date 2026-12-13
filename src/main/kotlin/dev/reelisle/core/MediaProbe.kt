@@ -57,12 +57,6 @@ data class ProbeResult(
     val bitrate: Long? = null,
 )
 
-/** External tool locations; overridable for bundled builds. */
-object ExternalTools {
-    val ffmpeg: String get() = System.getenv("REELISLE_FFMPEG") ?: "ffmpeg"
-    val ffprobe: String get() = System.getenv("REELISLE_FFPROBE") ?: "ffprobe"
-}
-
 data class ProcessResult(val exitCode: Int?, val stdout: String)
 
 /**

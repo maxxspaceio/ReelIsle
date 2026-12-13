@@ -64,7 +64,7 @@ data class SmartFolder(
 @Serializable
 data class SmartRule(
     val query: String = "", val mediaType: String? = null, val favoriteOnly: Boolean = false,
-    val minRating: Int = 0, val tag: String? = null, val colorLabel: String? = null,
+    val minRating: Int = 0, val maxRating: Int? = null, val tag: String? = null, val colorLabel: String? = null,
     val tagsAll: List<String> = emptyList(), val tagsAny: List<String> = emptyList(),
     val tagsNone: List<String> = emptyList(), val albumId: Long? = null,
     val rootId: Long? = null, val ext: String? = null,

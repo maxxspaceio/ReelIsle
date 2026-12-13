@@ -5,6 +5,7 @@ import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import dev.reelisle.core.DirectoryWatcher
 import dev.reelisle.core.Hashing
+import dev.reelisle.core.ExternalTools
 import dev.reelisle.core.MediaProbe
 import dev.reelisle.core.MediaTypes
 import dev.reelisle.core.ProbeResult
@@ -126,6 +127,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
         instanceChannel = channel
         instanceLock = fileLock
+        ExternalTools.configure(dataDir)
         applyStagedRestoreIfAny(dataDir)
         conn = BundledSQLiteDriver().open(dataDir.resolve("reelisle.db").toString())
         lock.withLock { initSchema() }
@@ -1909,6 +1911,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             ?.takeIf { it in setOf("image", "video", "gif") },
         favoriteOnly = rule.favoriteOnly,
         minRating = rule.minRating.coerceIn(0, 5),
+        maxRating = rule.maxRating?.coerceIn(0, 5),
         tag = rule.tag?.trim()?.ifEmpty { null },
         colorLabel = rule.colorLabel?.trim()?.lowercase()
             ?.takeIf { it in COLOR_LABELS },
@@ -1954,30 +1957,36 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
     }
 
-    override fun smartFolderAssets(id: Long): List<Asset> {
-        val ruleJson = lock.withLock {
-            queryOne("SELECT rule_json FROM smart_folders WHERE id=?", listOf(id)) { it.getText(0) }
-        } ?: return emptyList()
-        val rule = decodeSmartRule(ruleJson) ?: return emptyList()
+    private fun ruleToFilter(rule: SmartRule, limit: Int, offset: Int): AssetFilter {
         val normalized = normalizeRule(rule)
-        return assets(
-            AssetFilter(
-                query = normalized.query, mediaType = normalized.mediaType,
-                favoriteOnly = normalized.favoriteOnly,
-                minRating = normalized.minRating,
-                tag = normalized.tag, colorLabel = normalized.colorLabel,
-                tagsAll = normalized.tagsAll, tagsAny = normalized.tagsAny,
-                tagsNone = normalized.tagsNone, albumId = normalized.albumId,
-                rootId = normalized.rootId, ext = normalized.ext,
-                minSizeBytes = normalized.minSizeBytes,
-                maxSizeBytes = normalized.maxSizeBytes,
-                takenFromMs = normalized.takenFromMs,
-                takenToMs = normalized.takenToMs,
-                folderPrefix = normalized.folderPrefix,
-                sort = normalized.sort,
-                limit = 0, // smart folders never truncate (#20)
-            ),
+        return AssetFilter(
+            query = normalized.query,
+            mediaType = normalized.mediaType,
+            favoriteOnly = normalized.favoriteOnly,
+            minRating = normalized.minRating,
+            maxRating = normalized.maxRating,
+            tag = normalized.tag,
+            tagsAll = normalized.tagsAll,
+            tagsAny = normalized.tagsAny,
+            tagsNone = normalized.tagsNone,
+            rootId = normalized.rootId,
+            albumId = normalized.albumId,
+            colorLabel = normalized.colorLabel,
+            ext = normalized.ext,
+            minSizeBytes = normalized.minSizeBytes,
+            maxSizeBytes = normalized.maxSizeBytes,
+            takenFromMs = normalized.takenFromMs,
+            takenToMs = normalized.takenToMs,
+            folderPrefix = normalized.folderPrefix,
+            sort = normalized.sort,
+            limit = limit,
+            offset = offset,
         )
+    }
+
+    override fun smartFolderAssets(id: Long): List<Asset> {
+        val rule = smartRule(id) ?: return emptyList()
+        return assets(ruleToFilter(rule, 0, 0))
     }
 
     // ------------------------------------------------------------------
@@ -3986,6 +3995,11 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             "SELECT rule_json FROM smart_folders WHERE id=?", listOf(id),
         ) { it.getText(0) } ?: return@withLock null
         decodeSmartRule(json)?.let { normalizeRule(it) }
+    }
+
+    override fun smartFolderAssets(id: Long, limit: Int, offset: Int): List<Asset> {
+        val rule = smartRule(id) ?: return emptyList()
+        return assets(ruleToFilter(rule, limit, offset))
     }
 
     override fun renameSmartFolder(id: Long, name: String) {

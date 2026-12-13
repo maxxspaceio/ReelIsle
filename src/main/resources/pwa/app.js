@@ -26,7 +26,7 @@ var state = {
   offset: 0,
   hasMore: false,
   loading: false,
-  filter: { query: '', type: '', favorite: false, tag: '', rootId: null, smartFolderId: null, label: '' },
+  filter: { query: '', type: '', favorite: false, tag: '', rootId: null, smartFolderId: null, albumId: null, label: '' },
   detailIndex: -1,
   detailAsset: null,
   events: null,
@@ -297,6 +297,7 @@ function assetsUrl(offset, limit) {
   if (f.tag) params.set('tag', f.tag);
   if (f.rootId != null) params.set('rootId', String(f.rootId));
   if (f.smartFolderId != null) params.set('smartFolderId', String(f.smartFolderId));
+  if (f.albumId != null) params.set('albumId', String(f.albumId));
   return '/api/v1/assets?' + params.toString();
 }
 
@@ -315,6 +316,12 @@ function loadMore() {
   var generation = state.listGeneration;
   state.loading = true;
   $('gridLoading').hidden = false;
+  $('gridError').hidden = true;
+  if (!state.assets.length) {
+    $('gridSkeleton').innerHTML = new Array(12).join('<div class="skeleton-tile"></div>') +
+      '<div class="skeleton-tile"></div>';
+    $('gridSkeleton').hidden = false;
+  }
   return api(assetsUrl(state.offset, 90)).then(function (data) {
     if (generation !== state.listGeneration) return; // stale page: filter changed
     state.assets = state.assets.concat(data.items || []);
@@ -339,12 +346,16 @@ function loadMore() {
         return;
       }
     }
-    $('gridEmpty').hidden = state.assets.length > 0;
-    if (!state.assets.length) $('gridEmpty').textContent = '无法连接电脑，恢复后会自动刷新。';
+    if (!state.assets.length) {
+      $('gridEmpty').hidden = true;
+      $('gridErrorText').textContent = '无法连接电脑。请确认同一 Wi-Fi 且电脑上的映屿正在运行，恢复后点重试。';
+      $('gridError').hidden = false;
+    }
   }).then(function () {
     if (generation === state.listGeneration) {
       state.loading = false;
       $('gridLoading').hidden = true;
+      $('gridSkeleton').hidden = true;
     }
   });
 }
@@ -366,7 +377,7 @@ function renderGrid() {
   }).join('');
   grid.innerHTML = html;
   $('gridEmpty').hidden = state.assets.length > 0;
-  if (!state.assets.length) $('gridEmpty').textContent = '没有符合条件的素材。';
+  if (!state.assets.length) $('gridEmpty').textContent = '没有符合条件的素材。试试清除筛选或换个关键词。';
   updateFilterBanner();
 }
 
@@ -378,7 +389,7 @@ function updateFilterBanner() {
 }
 
 function setFilter(patch, label) {
-  state.filter = { query: state.filter.query, type: '', favorite: false, tag: '', rootId: null, smartFolderId: null, label: label || '' };
+  state.filter = { query: state.filter.query, type: '', favorite: false, tag: '', rootId: null, smartFolderId: null, albumId: null, label: label || '' };
   Object.assign(state.filter, patch);
   syncTypeChips();
   switchTab('home');
@@ -408,7 +419,14 @@ function loadFolders() {
         '<span class="count">' + (r.assetCount || 0) + '</span></button></li>';
     }).join('');
     $('foldersEmpty').hidden = roots.length > 0;
-    return api('/api/v1/smart-folders');
+    return api('/api/v1/albums').then(function (albumData) {
+      var albums = (albumData && (albumData.items || albumData.albums)) || [];
+      $('albumList').innerHTML = albums.map(function (a) {
+        return '<li><button type="button" data-album="' + a.id + '" data-name="' + esc(a.name) + '">' +
+          '<span>' + esc(a.name) + '</span><span class="count">' + (a.assetCount || 0) + '</span></button></li>';
+      }).join('') || '<li><button type="button" disabled><span>暂无相册，在电脑上创建</span></button></li>';
+      return api('/api/v1/smart-folders');
+    });
   }).then(function (data) {
     var folders = (data && (data.items || data.smartFolders)) || [];
     $('smartList').innerHTML = folders.map(function (s) {
@@ -505,6 +523,10 @@ function renderDetail(asset, keepMedia) {
   if (asset.relPath) lines.push(asset.relPath);
   $('detailMeta').textContent = lines.filter(Boolean).join(' · ');
 
+  $('detailCaptionText').textContent = asset.caption || '暂无说明';
+  $('captionInput').value = asset.caption || '';
+  $('detailAlbums').textContent = asset.albums && asset.albums.length
+    ? '所在相册：' + asset.albums.join('、') : '';
   renderRatingColors(asset);
   if (!keepMedia) $('castPanel').innerHTML = '';
 
@@ -576,6 +598,18 @@ function changeTags(add, remove) {
     updateDetailAsset(updated);
     loadTags();
   }).catch(function (err) { toast(err.message || '操作失败'); });
+}
+
+function saveCaption() {
+  var asset = state.detailAsset;
+  if (!asset) return;
+  var value = $('captionInput').value.trim();
+  api('/api/v1/assets/' + asset.id + '/caption', {
+    method: 'PUT', body: { caption: value || null }
+  }).then(function (updated) {
+    updateDetailAsset(updated);
+    toast(value ? '说明已保存，可搜索' : '说明已清除');
+  }).catch(function (err) { toast(err.message || '保存说明失败'); });
 }
 
 function deleteCurrent() {
@@ -1274,6 +1308,15 @@ function init() {
   $('folderList').addEventListener('click', function (e) {
     var btn = e.target.closest('[data-root]');
     if (btn) setFilter({ rootId: Number(btn.dataset.root) }, '文件夹：' + btn.dataset.name);
+  });
+  $('albumList').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-album]');
+    if (btn) setFilter({ albumId: Number(btn.dataset.album) }, '相册：' + btn.dataset.name);
+  });
+  $('gridRetry').addEventListener('click', function () { reloadAssets(); });
+  $('captionSaveButton').addEventListener('click', saveCaption);
+  $('captionInput').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') saveCaption();
   });
   $('smartList').addEventListener('click', function (e) {
     var btn = e.target.closest('[data-smart]');
