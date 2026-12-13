@@ -17,8 +17,8 @@ val Panel = Color(0xFF121A1E)
 val Panel2 = Color(0xFF182227)
 val Panel3 = Color(0xFF1F2C33)
 val Line = Color(0xFF26363E)
-val Muted = Color(0xFF93A7AF)
-val Faint = Color(0xFF647A83)
+val Muted = Color(0xFFA9BFC7)
+val Faint = Color(0xFF8299A3)
 
 private val DarkScheme = darkColorScheme(
     primary = BrandBright,

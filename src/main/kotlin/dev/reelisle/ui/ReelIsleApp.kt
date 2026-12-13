@@ -190,7 +190,7 @@ fun ReelIsleApp(
         }
     }
     // Re-query when the active tab's filter changes (debounced for typing).
-    LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page, tab.masonry, tab.aiCategory, tab.personId) {
+    LaunchedEffect(tab.id, tab.query, tab.chip, tab.tag, tab.rootId, tab.smartId, tab.page, tab.masonry, tab.aiCategory, tab.personId, tab.albumId, tab.sort, tab.folderPrefix) {
         state.saveSession()
         delay(180)
         state.refresh()
@@ -222,6 +222,7 @@ fun ReelIsleApp(
                             Page.Settings -> SettingsPage(state, Modifier.weight(1f))
                             Page.AiReview -> AiReviewPage(state, Modifier.weight(1f))
                             Page.People -> PeoplePage(state, Modifier.weight(1f))
+                            Page.Space -> SpacePage(state, Modifier.weight(1f))
                         }
                     }
                     if (tab.page == Page.Library) {
@@ -271,6 +272,10 @@ private fun handleCtrlKey(state: AppState, event: androidx.compose.ui.input.key.
 private fun handleKey(state: AppState, event: androidx.compose.ui.input.key.KeyEvent): Boolean {
     if (event.type != KeyEventType.KeyDown) return false
     if (state.textInputFocused || state.modalOpen) return false
+    if (event.key == Key.F1 || (event.key == Key.Slash && event.isShiftPressed)) {
+        state.showShortcutHelp = true
+        return true
+    }
     if (state.tab.page != Page.Library) return false
     if (event.isCtrlPressed) {
         if (state.miniPlayerAsset != null) return false
@@ -368,17 +373,26 @@ private fun Modifier.externalFileDropTarget(state: AppState): Modifier {
 @Composable
 private fun Sidebar(state: AppState) {
     val tab = state.tab
-    Column(Modifier.width(232.dp).fillMaxHeight().background(Panel)) {
+    Column(Modifier.width(if (state.sidebarCollapsed) 64.dp else 232.dp).fillMaxHeight().background(Panel)) {
         Row(Modifier.padding(start = 16.dp, top = 18.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(Brand),
                 contentAlignment = Alignment.Center,
             ) { Text("屿", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold) }
-            Spacer(Modifier.width(10.dp))
-            Column {
-                Text("映屿", fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                Text("ReelIsle", color = Faint, fontSize = 11.sp)
+            if (!state.sidebarCollapsed) {
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("映屿", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("ReelIsle", color = Faint, fontSize = 11.sp)
+                }
             }
+            Text(
+                if (state.sidebarCollapsed) "»" else "«",
+                color = Muted, fontSize = 15.sp,
+                modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                    .clickable { state.sidebarCollapsed = !state.sidebarCollapsed }
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+            )
         }
 
         LazyColumn(Modifier.weight(1f)) {
@@ -442,15 +456,60 @@ private fun Sidebar(state: AppState) {
                     }
                 }
             }
+            item {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 10.dp, top = 14.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("相册", color = Faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f))
+                    Text("＋新建", color = BrandBright, fontSize = 11.sp,
+                        modifier = Modifier.clickable {
+                            state.prompt = PromptReq("新建相册", "相册名", hint = "相册是真集合，不复制原文件；手机端可见。") { name ->
+                                if (name.isNotBlank()) state.createAlbum(name)
+                            }
+                        }.padding(4.dp))
+                }
+                if (state.albums.isEmpty()) {
+                    Text("暂无相册，点「＋新建」创建", color = Faint, fontSize = 11.sp,
+                        modifier = Modifier.padding(start = 18.dp, bottom = 4.dp))
+                }
+            }
+            items(state.albums, key = { "album-${it.id}" }) { album ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (tab.albumId == album.id && tab.page == Page.Library) Panel3 else Color.Transparent)
+                        .assetDropTarget { ids -> state.dropOnAlbum(ids, album) }
+                        .clickable { state.openLibrary("相册 · ${album.name}", albumId = album.id) }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("▦", color = BrandBright, fontSize = 12.sp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(album.name, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${album.count}", color = Faint, fontSize = 11.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("改名", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
+                        state.prompt = PromptReq("重命名相册", "相册名", album.name) { name ->
+                            if (name.isNotBlank()) state.renameAlbum(album, name)
+                        }
+                    }.padding(2.dp))
+                    Text("删除", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
+                        state.deleteAlbum(album)
+                    }.padding(2.dp))
+                }
+            }
             if (state.smartFolders.isNotEmpty()) {
-                item { SectionLabel("智能文件夹") }
+                item { SectionLabel("智能文件夹 / 保存视图") }
                 items(state.smartFolders, key = { "smart-${it.id}" }) { folder ->
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 8.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (tab.smartId == folder.id && tab.page == Page.Library) Panel3 else Color.Transparent)
                             .assetDropTarget { ids -> state.dropOnSmartFolder(ids, folder) }
-                            .clickable { state.openLibrary(folder.name, smartId = folder.id) }
+                            .clickable { state.openLibrary(folder.name, smartId = folder.id, sort = folder.sort, layout = folder.layout) }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -458,8 +517,69 @@ private fun Sidebar(state: AppState) {
                         Spacer(Modifier.width(8.dp))
                         Text(folder.name, fontSize = 13.sp, modifier = Modifier.weight(1f),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("改名", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
+                            state.prompt = PromptReq("重命名保存视图", "名称", folder.name) { name ->
+                                if (name.isNotBlank()) state.renameSmartFolder(folder, name)
+                            }
+                        }.padding(2.dp))
+                        Text("复制", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
+                            state.duplicateSmartFolder(folder)
+                        }.padding(2.dp))
                         Icon(Icons.Filled.Close, "删除智能文件夹", tint = Faint,
                             modifier = Modifier.size(14.dp).clickable { state.deleteSmartFolder(folder) })
+                    }
+                }
+            }
+            item {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 10.dp, top = 14.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("标签分组", color = Faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f))
+                    Text("＋新建", color = BrandBright, fontSize = 11.sp,
+                        modifier = Modifier.clickable {
+                            state.prompt = PromptReq(
+                                "新建标签分组", "分组名（标签用逗号分隔写在名称后？请分两步）",
+                                hint = "先建分组，再点分组旁「成员」填写标签（逗号分隔）。",
+                            ) { name -> if (name.isNotBlank()) state.createTagGroup(name, emptyList()) }
+                        }.padding(4.dp))
+                }
+            }
+            items(state.tagGroups, key = { "group-${it.id}" }) { group ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("▤ ${group.name}", fontSize = 13.sp, modifier = Modifier.weight(1f),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${group.count}", color = Faint, fontSize = 11.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("成员", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
+                            state.prompt = PromptReq(
+                                "编辑分组「${group.name}」成员", "标签（逗号分隔）",
+                                group.tags.joinToString(","),
+                                hint = "不存在的标签会自动创建；清空则分组无成员。",
+                            ) { value ->
+                                state.setTagGroupMembers(
+                                    group,
+                                    value.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() },
+                                )
+                            }
+                        }.padding(2.dp))
+                        Text("删除", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
+                            state.deleteTagGroup(group)
+                        }.padding(2.dp))
+                    }
+                    group.tags.forEach { tagName ->
+                        Box(Modifier.padding(start = 16.dp).assetDropTarget { ids -> state.dropOnTag(ids, tagName) }) {
+                            NavRow(Icons.Filled.Label, tagName, null,
+                                tab.page == Page.Library && tab.tag == tagName) {
+                                state.openLibrary("标签 · $tagName", tag = tagName)
+                            }
+                        }
                     }
                 }
             }
@@ -510,6 +630,9 @@ private fun Sidebar(state: AppState) {
                         Text("重扫", color = Muted, fontSize = 10.sp,
                             modifier = Modifier.clickable { state.scanRoot(root) })
                         Spacer(Modifier.width(10.dp))
+                        Text("重新定位", color = Muted, fontSize = 10.sp,
+                            modifier = Modifier.clickable { state.relocateRoot(root) })
+                        Spacer(Modifier.width(10.dp))
                         Text("移除", color = Muted, fontSize = 10.sp,
                             modifier = Modifier.clickable { state.removeRoot(root) })
                     }
@@ -517,6 +640,10 @@ private fun Sidebar(state: AppState) {
             }
             item {
                 SectionLabel("管理")
+                NavRow(Icons.Filled.Folder, "空间分布", null, tab.page == Page.Space) {
+                    state.openPage(Page.Space, "空间分布")
+                    state.loadStorage()
+                }
                 NavRow(Icons.Filled.History, "操作记录", null, tab.page == Page.Operations) {
                     state.openPage(Page.Operations, "操作记录")
                 }
@@ -540,7 +667,7 @@ private fun Sidebar(state: AppState) {
 }
 
 @Composable
-private fun NavRow(icon: ImageVector, label: String, count: Int?, selected: Boolean, onClick: () -> Unit) {
+private fun NavRow(icon: ImageVector, label: String, count: Int?, selected: Boolean, collapsed: Boolean = false, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp)
             .clip(RoundedCornerShape(8.dp))
@@ -549,12 +676,14 @@ private fun NavRow(icon: ImageVector, label: String, count: Int?, selected: Bool
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = if (selected) BrandBright else Muted, modifier = Modifier.size(17.dp))
-        Spacer(Modifier.width(9.dp))
-        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f),
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (count != null) Text("$count", color = Faint, fontSize = 11.sp)
+        Icon(icon, label, tint = if (selected) BrandBright else Muted, modifier = Modifier.size(17.dp))
+        if (!collapsed) {
+            Spacer(Modifier.width(9.dp))
+            Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (count != null) Text("$count", color = Faint, fontSize = 11.sp)
+        }
     }
 }
 
@@ -674,7 +803,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
             OutlinedTextField(
                 value = tab.query,
                 onValueChange = { tab.query = it },
-                placeholder = { Text(if (state.aiEnabled) "搜索文件名、标签、OCR 文字或语义（如：一碗拉面）" else "搜索文件名、标签、路径", fontSize = 13.sp) },
+                placeholder = { Text("搜索文件名/说明/标签；语法 tag:旅行 rating:>=4", fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(17.dp)) },
                 singleLine = true,
                 shape = RoundedCornerShape(50),
@@ -696,7 +825,28 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
             Pill("收藏", tab.chip == "favorite") { tab.chip = "favorite" }
             Pill("4 星以上", tab.chip == "rating4") { tab.chip = "rating4" }
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = { state.showSaveSmart = true }) { Text("保存为智能文件夹", fontSize = 12.sp) }
+            SortMenu(state)
+            TextButton(onClick = { state.showSaveSmart = true }) { Text("保存为视图", fontSize = 12.sp) }
+            TextButton(onClick = { state.showShortcutHelp = true }) { Text("快捷键 ?", fontSize = 12.sp) }
+        }
+        val parsedSearch = dev.reelisle.model.SearchSyntax.parse(tab.query)
+        if (parsedSearch.conditions.isNotEmpty() || parsedSearch.errors.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                parsedSearch.conditions.forEach { condition ->
+                    Text(condition, color = BrandBright, fontSize = 11.sp,
+                        modifier = Modifier.clip(RoundedCornerShape(50)).background(Panel2)
+                            .padding(horizontal = 8.dp, vertical = 3.dp))
+                }
+                parsedSearch.errors.forEach { error ->
+                    Text("⚠ ${error.token}：${error.message}", color = Color(0xFFF2C94C), fontSize = 11.sp,
+                        modifier = Modifier.clip(RoundedCornerShape(50)).background(Panel2)
+                            .padding(horizontal = 8.dp, vertical = 3.dp))
+                }
+            }
         }
         Spacer(Modifier.height(10.dp))
 
@@ -712,10 +862,15 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("这里还没有素材", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(6.dp))
-                    Text("换个筛选条件，或重新扫描根目录。", color = Muted, fontSize = 13.sp)
+                    Text("换个筛选条件、清除搜索，或重新扫描根目录。", color = Muted, fontSize = 13.sp)
                     Spacer(Modifier.height(14.dp))
-                    OutlinedButton(onClick = { state.rescanAll() }) {
-                        Icon(Icons.Filled.Refresh, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text("重新扫描")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { tab.query = ""; state.openLibrary("全部素材") }) {
+                            Text("清除筛选")
+                        }
+                        OutlinedButton(onClick = { state.rescanAll() }) {
+                            Icon(Icons.Filled.Refresh, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text("重新扫描")
+                        }
                     }
                 }
             }
@@ -836,6 +991,22 @@ private fun AssetContextMenu(state: AppState) {
                 },
                 onClick = {},
             )
+            state.albums.forEach { album ->
+                DropdownMenuItem(
+                    text = { Text("加入相册「${album.name}」") },
+                    onClick = { state.contextAsset = null; state.addToAlbum(album.id, ids) },
+                )
+            }
+            if (state.tab.albumId != null) {
+                DropdownMenuItem(
+                    text = { Text("从当前相册移除") },
+                    onClick = {
+                        val albumId = state.tab.albumId!!
+                        state.contextAsset = null
+                        state.removeFromAlbum(albumId, ids)
+                    },
+                )
+            }
             DropdownMenuItem(
                 text = { Text("移动到…") },
                 onClick = { state.contextAsset = null; state.batchMove(ids) },
@@ -897,9 +1068,27 @@ private fun BatchBar(state: AppState) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text("已选 ${ids.size} 个", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+        Text("已选 ${ids.size} 个（当前视图「${tab.title}」共 ${state.assets.size} 个）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
         TextButton(onClick = { state.setFavorite(ids, true) }) { Text("收藏") }
         TextButton(onClick = { state.showBatchTag = true }) { Text("加标签") }
+        var albumMenu by remember { mutableStateOf(false) }
+        Box {
+            TextButton(onClick = { albumMenu = true }) { Text("加入相册") }
+            DropdownMenu(expanded = albumMenu, onDismissRequest = { albumMenu = false }) {
+                if (state.albums.isEmpty()) {
+                    DropdownMenuItem(text = { Text("暂无相册，先在侧栏新建") }, onClick = { albumMenu = false })
+                }
+                state.albums.forEach { album ->
+                    DropdownMenuItem(
+                        text = { Text(album.name) },
+                        onClick = { albumMenu = false; state.addToAlbum(album.id, ids) },
+                    )
+                }
+            }
+        }
+        if (tab.albumId != null) {
+            TextButton(onClick = { state.removeFromAlbum(tab.albumId!!, ids) }) { Text("移出相册") }
+        }
         TextButton(onClick = { state.batchMove(ids) }) { Text("移动") }
         TextButton(onClick = { state.showBatchRename = true }) { Text("重命名") }
         TextButton(onClick = { state.askDelete(ids) }) { Text("删除", color = MaterialTheme.colorScheme.error) }
@@ -1149,6 +1338,13 @@ private fun StatusBar(state: AppState) {
                 fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (state.longTaskLabel != null || state.progressLabel != null) {
+                Text("取消任务", color = Color(0xFFF2C94C), fontSize = 12.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                        .clickable { state.cancelLongTask() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp))
+                Spacer(Modifier.width(10.dp))
+            }
             Box(
                 Modifier.size(8.dp).clip(CircleShape)
                     .background(if (state.lanRunning) Color(0xFF4CAF7D) else Faint)
@@ -1232,13 +1428,13 @@ private fun Dialogs(state: AppState) {
         var name by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { state.showSaveSmart = false },
-            title = { Text("保存为智能文件夹") },
+            title = { Text("保存为视图（智能文件夹）") },
             text = {
                 Column {
                     AutoFocusTextField(state, name, { name = it }, label = "名称",
                         modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    Text("将保存当前搜索与筛选条件，打开时实时查询，不复制文件。", color = Muted, fontSize = 12.sp)
+                    Text("将保存当前搜索语法、筛选、根目录/相册范围、排序与布局，打开时实时查询，不复制文件。", color = Muted, fontSize = 12.sp)
                 }
             },
             confirmButton = {
@@ -1251,6 +1447,30 @@ private fun Dialogs(state: AppState) {
             dismissButton = { TextButton(onClick = { state.showSaveSmart = false }) { Text("取消") } },
         )
     }
+    state.prompt?.let { req ->
+        var value by remember(req) { mutableStateOf(req.initial) }
+        AlertDialog(
+            onDismissRequest = { state.prompt = null },
+            title = { Text(req.title) },
+            text = {
+                Column {
+                    AutoFocusTextField(state, value, { value = it }, label = req.label,
+                        modifier = Modifier.fillMaxWidth())
+                    if (req.hint.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(req.hint, color = Muted, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { state.prompt = null; req.action(value.trim()) }) {
+                    Text(req.confirmLabel)
+                }
+            },
+            dismissButton = { TextButton(onClick = { state.prompt = null }) { Text("取消") } },
+        )
+    }
+    if (state.showShortcutHelp) ShortcutHelpDialog(state)
     if (state.showCommandPalette) CommandPalette(state)
     state.viewerAsset?.let { ImageViewer(state, it) }
     state.playerAsset?.let { VideoPlayer(state, it) }
@@ -1261,7 +1481,7 @@ private data class Command(val title: String, val hint: String, val run: (AppSta
 @Composable
 private fun CommandPalette(state: AppState) {
     var query by remember { mutableStateOf("") }
-    val commands = remember(state.tags, state.smartFolders) {
+    val commands = remember(state.tags, state.smartFolders, state.albums) {
         buildList {
             add(Command("切换到瀑布流", "视图") { it.tab.masonry = true; it.tab.page = Page.Library })
             add(Command("切换到网格", "视图") { it.tab.masonry = false; it.tab.page = Page.Library })
@@ -1278,10 +1498,18 @@ private fun CommandPalette(state: AppState) {
             add(Command("导出元数据 JSON", "备份") { it.exportMetadata() })
             add(Command("导入元数据 JSON", "备份") { it.importMetadata() })
             add(Command("打开设置", "管理") { it.openPage(Page.Settings, "设置") })
+            add(Command("打开空间分布", "管理") { it.openPage(Page.Space, "空间分布"); it.loadStorage() })
+            add(Command("快捷键帮助", "帮助") { it.showShortcutHelp = true })
+            add(Command("新建相册", "相册") {
+                it.prompt = PromptReq("新建相册", "相册名") { name ->
+                    if (name.isNotBlank()) it.createAlbum(name)
+                }
+            })
             add(Command("新建标签页", "标签页") { it.newTab() })
             add(Command("恢复最近关闭的标签页", "标签页") { it.restoreClosedTab() })
             state.tags.forEach { tag -> add(Command("标签 · ${tag.name}", "标签") { it.openLibrary("标签 · ${tag.name}", tag = tag.name) }) }
-            state.smartFolders.forEach { f -> add(Command("智能文件夹 · ${f.name}", "智能文件夹") { it.openLibrary(f.name, smartId = f.id) }) }
+            state.smartFolders.forEach { f -> add(Command("保存视图 · ${f.name}", "智能文件夹") { it.openLibrary(f.name, smartId = f.id, sort = f.sort, layout = f.layout) }) }
+            state.albums.forEach { a -> add(Command("相册 · ${a.name}", "相册") { it.openLibrary("相册 · ${a.name}", albumId = a.id) }) }
         }
     }
     val filtered = if (query.isBlank()) commands
@@ -1371,4 +1599,77 @@ private fun CommandPalette(state: AppState) {
             }
         }
     }
+}
+
+@Composable
+private fun SortMenu(state: AppState) {
+    val options = listOf(
+        "added_desc" to "最新添加", "added_asc" to "最早添加",
+        "taken_desc" to "拍摄最新", "taken_asc" to "拍摄最早",
+        "name" to "文件名", "size_desc" to "大小从大到小",
+        "size_asc" to "大小从小到大", "rating_desc" to "评分最高",
+        "mtime_desc" to "修改最新",
+    )
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { expanded = true }) {
+            Text("排序：${options.firstOrNull { it.first == state.tab.sort }?.second ?: "最新添加"} ▾", fontSize = 12.sp)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (value, label) ->
+                DropdownMenuItem(
+                    text = { Text((if (state.tab.sort == value) "✓ " else "") + label) },
+                    onClick = {
+                        expanded = false
+                        state.tab.sort = value
+                        state.saveSession()
+                        state.refresh()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortcutHelpDialog(state: AppState) {
+    val rows = listOf(
+        "?" to "打开本帮助（或 F1）",
+        "Ctrl+K" to "命令面板",
+        "Ctrl+T / Ctrl+Shift+T" to "新建 / 恢复标签页",
+        "Ctrl+W" to "关闭标签页",
+        "Ctrl+Z" to "撤销最近操作",
+        "Ctrl+A" to "全选当前视图",
+        "← → ↑ ↓" to "移动焦点（Shift 扩展选择）",
+        "Space / Enter" to "打开或播放焦点素材",
+        "F" to "收藏 / 取消收藏",
+        "1–5 / 0" to "评分 / 清除评分",
+        "Delete" to "移入回收站（需确认）",
+        "Ctrl+滚轮" to "调整网格密度",
+        "Esc" to "关闭查看器 / 对话框",
+    )
+    AlertDialog(
+        onDismissRequest = { state.showShortcutHelp = false },
+        title = { Text("快捷键") },
+        text = {
+            Column {
+                rows.forEach { (key, desc) ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                        Text(key, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                            modifier = Modifier.width(150.dp))
+                        Text(desc, color = Muted, fontSize = 13.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "搜索语法：tag:旅行 · -tag:截图 · rating:>=4 · type:video · " +
+                        "color:red · date:2026-05 · album:假期 · size:>10MB · folder:旅行/日本",
+                    color = Muted, fontSize = 12.sp,
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { state.showShortcutHelp = false }) { Text("知道了") }
+        },
+    )
 }

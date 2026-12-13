@@ -27,6 +27,13 @@ import dev.reelisle.model.OperationRecord
 import dev.reelisle.model.RootFolder
 import dev.reelisle.model.SmartFolder
 import dev.reelisle.model.SmartRule
+import dev.reelisle.model.Album
+import dev.reelisle.model.TagGroup
+import dev.reelisle.model.SearchSyntax
+import dev.reelisle.model.StorageStats
+import dev.reelisle.model.HealthReport
+import dev.reelisle.model.CacheStats
+import dev.reelisle.model.BackupInfo
 import dev.reelisle.model.TagInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class Page { Library, Lan, Duplicates, Operations, Settings, AiReview, People }
+enum class Page { Library, Lan, Duplicates, Operations, Settings, AiReview, People, Space }
 
 class TabState(val id: Long, title: String) {
     var title by mutableStateOf(title)
@@ -46,6 +53,9 @@ class TabState(val id: Long, title: String) {
     var smartId by mutableStateOf<Long?>(null)
     var aiCategory by mutableStateOf<String?>(null)
     var personId by mutableStateOf<Long?>(null)
+    var albumId by mutableStateOf<Long?>(null)
+    var sort by mutableStateOf("added_desc")
+    var folderPrefix by mutableStateOf<String?>(null)
     var masonry by mutableStateOf(true)
     var pinned by mutableStateOf(false)
     var selection by mutableStateOf<Set<Long>>(emptySet())
@@ -54,6 +64,11 @@ class TabState(val id: Long, title: String) {
 }
 
 data class ConfirmReq(val title: String, val body: String, val confirmLabel: String, val action: () -> Unit)
+data class PromptReq(
+    val title: String, val label: String, val initial: String = "",
+    val hint: String = "", val confirmLabel: String = "保存",
+    val action: (String) -> Unit,
+)
 
 /**
  * Batch-rename naming, shared by the dialog preview and execution so the
@@ -129,6 +144,38 @@ fun applyQueryFilter(list: List<Asset>, query: String): List<Asset> {
     }
 }
 
+/** In-memory search-syntax match for AI/person/smart scopes. */
+fun assetMatchesSyntax(asset: Asset, parsed: dev.reelisle.model.ParsedSearch): Boolean {
+    val f = parsed.filter
+    if (f.query.isNotBlank()) {
+        val q = f.query.lowercase()
+        val hit = asset.fileName.lowercase().contains(q) ||
+            (asset.caption?.lowercase()?.contains(q) == true) ||
+            asset.tags.any { it.lowercase().contains(q) } ||
+            asset.relPath.lowercase().contains(q)
+        if (!hit) return false
+    }
+    if (f.mediaType != null && asset.mediaType != f.mediaType &&
+        !(f.mediaType == "image" && asset.mediaType == "gif")) return false
+    if (f.favoriteOnly && !asset.favorite) return false
+    if (asset.rating < f.minRating) return false
+    if (f.maxRating != null && asset.rating > f.maxRating) return false
+    if (f.tag != null && f.tag !in asset.tags) return false
+    if (!asset.tags.containsAll(f.tagsAll)) return false
+    if (f.tagsAny.isNotEmpty() && asset.tags.none { it in f.tagsAny }) return false
+    if (asset.tags.any { it in f.tagsNone }) return false
+    if (f.colorLabel != null && asset.colorLabel != f.colorLabel) return false
+    if (f.ext != null && asset.ext != f.ext) return false
+    if (f.minSizeBytes != null && asset.sizeBytes < f.minSizeBytes) return false
+    if (f.maxSizeBytes != null && asset.sizeBytes > f.maxSizeBytes) return false
+    val taken = asset.takenAtMs ?: asset.mtimeMs
+    if (f.takenFromMs != null && taken < f.takenFromMs) return false
+    if (f.takenToMs != null && taken >= f.takenToMs) return false
+    if (f.folderPrefix != null &&
+        !asset.relPath.startsWith(f.folderPrefix.trim('/') + "/")) return false
+    return true
+}
+
 class AppState(
     val repo: LibraryRepository,
     val lan: LanController,
@@ -142,6 +189,18 @@ class AppState(
     var roots by mutableStateOf<List<RootFolder>>(emptyList())
     var tags by mutableStateOf<List<TagInfo>>(emptyList())
     var smartFolders by mutableStateOf<List<SmartFolder>>(emptyList())
+    var albums by mutableStateOf<List<Album>>(emptyList())
+    var tagGroups by mutableStateOf<List<TagGroup>>(emptyList())
+    var storageStats by mutableStateOf<StorageStats?>(null)
+    var healthReport by mutableStateOf<HealthReport?>(null)
+    var cacheStatsState by mutableStateOf<CacheStats?>(null)
+    var backups by mutableStateOf<List<BackupInfo>>(emptyList())
+    var pendingRestorePath by mutableStateOf<String?>(null)
+    var toolStatuses by mutableStateOf<List<dev.reelisle.core.ToolStatus>>(emptyList())
+    var showShortcutHelp by mutableStateOf(false)
+    var sidebarCollapsed by mutableStateOf(false)
+    var longTaskLabel by mutableStateOf<String?>(null)
+    @Volatile var toolDownloadCancelled = false
     var devices by mutableStateOf<List<DeviceInfo>>(emptyList())
     var operations by mutableStateOf<List<OperationRecord>>(emptyList())
     var assets by mutableStateOf<List<Asset>>(emptyList())
@@ -152,6 +211,7 @@ class AppState(
     var progressFraction by mutableStateOf<Float?>(null)
 
     var confirm by mutableStateOf<ConfirmReq?>(null)
+    var prompt by mutableStateOf<PromptReq?>(null)
     var showCommandPalette by mutableStateOf(false)
     var viewerAsset by mutableStateOf<Asset?>(null)
     var playerAsset by mutableStateOf<Asset?>(null)
@@ -226,7 +286,7 @@ class AppState(
     var localModalCount by mutableStateOf(0)
 
     val modalOpen: Boolean
-        get() = confirm != null || showBatchTag || showBatchRename || showSaveSmart ||
+        get() = confirm != null || prompt != null || showShortcutHelp || showBatchTag || showBatchRename || showSaveSmart ||
             showCommandPalette || viewerAsset != null || playerAsset != null ||
             localModalCount > 0
 
@@ -326,6 +386,7 @@ class AppState(
             t.rootId?.toString() ?: "", t.smartId?.toString() ?: "",
             t.masonry.toString(), t.pinned.toString(),
             enc(t.aiCategory), t.personId?.toString() ?: "",
+            t.albumId?.toString() ?: "", t.sort, enc(t.folderPrefix),
         ).joinToString("|")
     }
 
@@ -346,6 +407,11 @@ class AppState(
         if (parts.size > 10) {
             t.aiCategory = dec(parts[9])
             t.personId = parts[10].toLongOrNull()
+        }
+        if (parts.size > 13) {
+            t.albumId = parts[11].toLongOrNull()
+            t.sort = parts[12].ifBlank { "added_desc" }
+            t.folderPrefix = dec(parts[13])
         }
         return t
     }
@@ -387,12 +453,16 @@ class AppState(
         tagNames: Set<String>,
         smartIds: Set<Long>,
         personIds: Set<Long>?,
+        albumIds: Set<Long> = emptySet(),
     ) {
         var changed = false
         for (t in tabs) {
             if (t.rootId != null && t.rootId !in rootIds) { t.rootId = null; changed = true }
             if (t.tag != null && t.tag !in tagNames) { t.tag = null; changed = true }
             if (t.smartId != null && t.smartId !in smartIds) { t.smartId = null; changed = true }
+            if (t.albumId != null && albumIds.isNotEmpty() && t.albumId !in albumIds) {
+                t.albumId = null; changed = true
+            }
             if (t.aiCategory != null &&
                 t.aiCategory !in dev.reelisle.ai.AiCategories.labels
             ) {
@@ -696,6 +766,8 @@ class AppState(
     fun openLibrary(
         title: String, chip: String = "all", tag: String? = null, rootId: Long? = null,
         smartId: Long? = null, aiCategory: String? = null, personId: Long? = null,
+        albumId: Long? = null, sort: String? = null, folderPrefix: String? = null,
+        layout: String? = null,
     ) {
         val t = tab
         t.page = Page.Library
@@ -706,6 +778,10 @@ class AppState(
         t.smartId = smartId
         t.aiCategory = aiCategory
         t.personId = personId
+        t.albumId = albumId
+        if (sort != null) t.sort = sort
+        t.folderPrefix = folderPrefix
+        if (layout != null) t.masonry = layout != "grid"
         t.selection = emptySet()
         t.focusedId = null
         t.anchorId = null
@@ -734,15 +810,20 @@ class AppState(
         val smartId: Long?,
         val aiCategory: String?,
         val personId: Long?,
+        val albumId: Long?,
+        val sort: String,
+        val folderPrefix: String?,
     ) {
         fun matches(t: TabState): Boolean =
             tabId == t.id && query == t.query && chip == t.chip && tag == t.tag &&
                 rootId == t.rootId && smartId == t.smartId &&
-                aiCategory == t.aiCategory && personId == t.personId
+                aiCategory == t.aiCategory && personId == t.personId &&
+                albumId == t.albumId && sort == t.sort && folderPrefix == t.folderPrefix
     }
 
     private fun snapshotOf(t: TabState) = TabSnapshot(
         t.id, t.query, t.chip, t.tag, t.rootId, t.smartId, t.aiCategory, t.personId,
+        t.albumId, t.sort, t.folderPrefix,
     )
 
     /**
@@ -761,6 +842,8 @@ class AppState(
                 val newRoots = repo.roots()
                 val newTags = repo.tags()
                 val newSmart = repo.smartFolders()
+                val newAlbums = runCatching { repo.albums() }.getOrDefault(emptyList())
+                val newGroups = runCatching { repo.tagGroups() }.getOrDefault(emptyList())
                 val newDevices = repo.devices()
                 val newOps = repo.operations(100)
                 val count = repo.assetCount()
@@ -778,6 +861,7 @@ class AppState(
                 withContext(Dispatchers.Main) {
                     if (gen != refreshGeneration.get()) return@withContext
                     roots = newRoots; tags = newTags; smartFolders = newSmart
+                    albums = newAlbums; tagGroups = newGroups
                     devices = newDevices; operations = newOps; totalCount = count
                     modelInstalled = installed; modelDownloadedBytes = downloaded
                     modelVerified = modelVerified.filterKeys { installed[it] == true }
@@ -786,6 +870,7 @@ class AppState(
                         newTags.map { it.name }.toSet(),
                         newSmart.map { it.id }.toSet(),
                         personIds,
+                        newAlbums.map { it.id }.toSet(),
                     )
                     if (snap.matches(tab)) {
                         assets = list
@@ -834,52 +919,64 @@ class AppState(
     private var lastSemanticResult: List<Pair<Long, Double>> = emptyList()
 
     private fun loadAssets(snap: TabSnapshot): List<Asset> {
+        val parsed = SearchSyntax.parse(snap.query)
+        val syntax = parsed.filter
         val aiCategory = snap.aiCategory
         if (aiCategory != null) {
             val ids = ai.store.assetIdsForCategory(aiCategory)
             val list = ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
-            return applyChipFilter(applyQueryFilter(list, snap.query), snap.chip)
+            return applyChipFilter(list.filter { assetMatchesSyntax(it, parsed) }, snap.chip)
         }
         val personId = snap.personId
         if (personId != null) {
             val ids = ai.store.assetIdsForPerson(personId)
             val list = ids.mapNotNull { repo.asset(it) }.filter { it.status == "active" }
-            return applyChipFilter(applyQueryFilter(list, snap.query), snap.chip)
+            return applyChipFilter(list.filter { assetMatchesSyntax(it, parsed) }, snap.chip)
         }
         val smart = snap.smartId
         if (smart != null) {
             val list = repo.smartFolderAssets(smart)
-            return applyChipFilter(applyQueryFilter(list, snap.query), snap.chip)
+            return applyChipFilter(list.filter { assetMatchesSyntax(it, parsed) }, snap.chip)
         }
         val base = repo.assets(
             AssetFilter(
-                query = snap.query,
+                query = syntax.query,
                 mediaType = when (snap.chip) {
-                    "image" -> "image"; "video" -> "video"; else -> null
+                    "image" -> "image"; "video" -> "video"; else -> syntax.mediaType
                 },
-                favoriteOnly = snap.chip == "favorite",
-                minRating = if (snap.chip == "rating4") 4 else 0,
-                tag = snap.tag,
-                rootId = snap.rootId,
+                favoriteOnly = snap.chip == "favorite" || syntax.favoriteOnly,
+                minRating = maxOf(if (snap.chip == "rating4") 4 else 0, syntax.minRating),
+                maxRating = syntax.maxRating,
+                tag = snap.tag ?: syntax.tag,
+                tagsAll = syntax.tagsAll, tagsAny = syntax.tagsAny, tagsNone = syntax.tagsNone,
+                rootId = snap.rootId ?: syntax.rootId,
+                albumId = snap.albumId ?: syntax.albumId,
+                albumName = syntax.albumName,
+                colorLabel = syntax.colorLabel,
+                ext = syntax.ext,
+                minSizeBytes = syntax.minSizeBytes, maxSizeBytes = syntax.maxSizeBytes,
+                takenFromMs = syntax.takenFromMs, takenToMs = syntax.takenToMs,
+                folderPrefix = snap.folderPrefix ?: syntax.folderPrefix,
+                sort = snap.sort,
             ),
         )
         // AI-augmented search: OCR text matches + CLIP semantic matches are
         // appended after exact filename/tag matches, and labelled as such.
         // They obey the same chip/tag/root scope as the base results.
-        if (snap.query.isBlank() || !aiEnabled) {
+        if (syntax.query.isBlank() || !aiEnabled) {
             scope.launch(Dispatchers.Main) { aiSearchNote = null }
             return base
         }
-        val ocrIds = try { ai.ocrSearch(snap.query) } catch (e: Exception) { emptyList() }
+        val ocrIds = try { ai.ocrSearch(syntax.query) } catch (e: Exception) { emptyList() }
         val semantic = try {
             // Cache invalidates whenever the library version moves (new /
             // changed / deleted assets change the embedding set).
             val version = repo.version.value
-            if (lastSemanticQuery == snap.query && lastSemanticVersion == version) {
+            if (lastSemanticQuery == syntax.query && lastSemanticVersion == version) {
                 lastSemanticResult
             } else {
-                ai.semanticSearch(snap.query).also {
-                    lastSemanticQuery = snap.query
+                ai.semanticSearch(syntax.query).also {
+                    lastSemanticQuery = syntax.query
                     lastSemanticVersion = version
                     lastSemanticResult = it
                 }
@@ -889,6 +986,9 @@ class AppState(
             if (asset.status != "active") return false
             if (snap.tag != null && snap.tag !in asset.tags) return false
             if (snap.rootId != null && asset.rootId != snap.rootId) return false
+            if (!assetMatchesSyntax(asset, parsed.copy(
+                    filter = syntax.copy(query = ""),
+                ))) return false
             return applyChipFilter(listOf(asset), snap.chip).isNotEmpty()
         }
         val seen = base.map { it.id }.toHashSet()
@@ -922,14 +1022,12 @@ class AppState(
         val dir = chooseDirectory("选择要添加的文件夹") ?: return@io
         val root = repo.addRoot(dir.toPath())
         withContext(Dispatchers.Main) { progressLabel = "正在扫描 ${root.displayName}…"; progressFraction = null }
+        longTaskLabel = "扫描"
         val report = repo.scanRoot(root.id) { done, total ->
-            scope.launch(Dispatchers.Main) {
-                progressLabel = "扫描中 $done / $total"
-                progressFraction = if (total > 0) done.toFloat() / total else null
-            }
+            reportProgress("扫描中 $done / $total", done, total)
         }
         withContext(Dispatchers.Main) {
-            progressLabel = null; progressFraction = null
+            progressLabel = null; progressFraction = null; longTaskLabel = null
             message = "已添加「${root.displayName}」：新增 ${report.added}，更新 ${report.updated}，跳过 ${report.skipped}"
         }
         refresh()
@@ -937,14 +1035,12 @@ class AppState(
 
     fun scanRoot(root: RootFolder) = io {
         withContext(Dispatchers.Main) { progressLabel = "正在扫描 ${root.displayName}…" }
+        longTaskLabel = "扫描"
         val report = repo.scanRoot(root.id) { done, total ->
-            scope.launch(Dispatchers.Main) {
-                progressLabel = "扫描中 $done / $total"
-                progressFraction = if (total > 0) done.toFloat() / total else null
-            }
+            reportProgress("扫描中 $done / $total", done, total)
         }
         withContext(Dispatchers.Main) {
-            progressLabel = null; progressFraction = null
+            progressLabel = null; progressFraction = null; longTaskLabel = null
             message = "扫描完成：新增 ${report.added}，更新 ${report.updated}，消失 ${report.missing}"
         }
         refresh()
@@ -952,14 +1048,12 @@ class AppState(
 
     fun rescanAll() = io {
         withContext(Dispatchers.Main) { progressLabel = "正在重新扫描全部根目录…" }
+        longTaskLabel = "扫描"
         val report = repo.scanAll { done, total ->
-            scope.launch(Dispatchers.Main) {
-                progressLabel = "扫描中 $done / $total"
-                progressFraction = if (total > 0) done.toFloat() / total else null
-            }
+            reportProgress("扫描中 $done / $total", done, total)
         }
         withContext(Dispatchers.Main) {
-            progressLabel = null; progressFraction = null
+            progressLabel = null; progressFraction = null; longTaskLabel = null
             message = "重新扫描完成：新增 ${report.added}，更新 ${report.updated}，消失 ${report.missing}"
         }
         refresh()
@@ -1100,7 +1194,6 @@ class AppState(
         val unsupported = buildList {
             if (t.aiCategory != null) add("AI 类目「${t.aiCategory}」")
             if (t.personId != null) add("人物范围")
-            if (t.rootId != null) add("根目录范围")
             if (t.smartId != null) add("智能文件夹范围")
         }
         if (unsupported.isNotEmpty()) {
@@ -1108,16 +1201,28 @@ class AppState(
                 "未保存；请先切换到全部素材再用搜索/筛选保存"
             return false
         }
+        val syntax = SearchSyntax.parse(t.query).filter
         val rule = SmartRule(
-            query = t.query,
-            mediaType = when (t.chip) { "image" -> "image"; "video" -> "video"; else -> null },
-            favoriteOnly = t.chip == "favorite",
-            minRating = if (t.chip == "rating4") 4 else 0,
-            tag = t.tag,
+            query = syntax.query,
+            mediaType = when (t.chip) { "image" -> "image"; "video" -> "video"; else -> syntax.mediaType },
+            favoriteOnly = t.chip == "favorite" || syntax.favoriteOnly,
+            minRating = maxOf(if (t.chip == "rating4") 4 else 0, syntax.minRating),
+            maxRating = syntax.maxRating,
+            tag = t.tag ?: syntax.tag,
+            tagsAll = syntax.tagsAll, tagsAny = syntax.tagsAny, tagsNone = syntax.tagsNone,
+            albumId = t.albumId ?: syntax.albumId,
+            rootId = t.rootId ?: syntax.rootId,
+            colorLabel = syntax.colorLabel,
+            ext = syntax.ext,
+            minSizeBytes = syntax.minSizeBytes, maxSizeBytes = syntax.maxSizeBytes,
+            takenFromMs = syntax.takenFromMs, takenToMs = syntax.takenToMs,
+            folderPrefix = t.folderPrefix ?: syntax.folderPrefix,
+            sort = t.sort,
+            layout = if (t.masonry) "masonry" else "grid",
         )
         io {
             repo.saveSmartFolder(name.ifBlank { "智能文件夹" }, rule)
-            withContext(Dispatchers.Main) { message = "已保存智能文件夹" }
+            withContext(Dispatchers.Main) { message = "已保存视图（智能文件夹）" }
             refresh()
         }
         return true
@@ -1143,13 +1248,13 @@ class AppState(
 
     fun computeHashesAndLoad() = io {
         withContext(Dispatchers.Main) { progressLabel = "正在计算哈希…"; progressFraction = null }
+        longTaskLabel = "哈希"
         repo.computeHashes { done, total ->
-            scope.launch(Dispatchers.Main) {
-                progressLabel = "计算哈希 $done / $total"
-                progressFraction = if (total > 0) done.toFloat() / total else null
-            }
+            reportProgress("计算哈希 $done / $total", done, total)
         }
-        withContext(Dispatchers.Main) { progressLabel = null; progressFraction = null }
+        withContext(Dispatchers.Main) {
+            progressLabel = null; progressFraction = null; longTaskLabel = null
+        }
         loadDuplicates()
     }
 
@@ -1823,4 +1928,245 @@ class AppState(
         if (dir.exists()) dir.walkTopDown().forEach { f: File -> if (f.isFile) { bytes += f.length(); files++ } }
         return bytes to files
     }
+    // ---- Optimization loop actions -------------------------------------
+    @Volatile private var lastProgressAt = 0L
+    private fun reportProgress(label: String, done: Int, total: Int) {
+        val now = System.currentTimeMillis()
+        if (done < total && now - lastProgressAt < 150) return
+        lastProgressAt = now
+        scope.launch(Dispatchers.Main) {
+            progressLabel = label
+            progressFraction = if (total > 0) done.toFloat() / total else null
+        }
+    }
+
+    fun cancelLongTask() {
+        repo.cancelScan()
+        repo.cancelHashing()
+        toolDownloadCancelled = true
+        message = "已请求取消当前任务"
+    }
+
+    fun createAlbum(name: String, addIds: Collection<Long> = emptyList()) = io {
+        val album = repo.createAlbum(name)
+        if (addIds.isNotEmpty()) repo.addToAlbum(album.id, addIds)
+        withContext(Dispatchers.Main) { message = "已创建相册「${album.name}」" }
+        refresh()
+    }
+
+    fun renameAlbum(album: Album, name: String) = io {
+        repo.renameAlbum(album.id, name, album.description); refresh()
+    }
+
+    fun deleteAlbum(album: Album) {
+        confirm = ConfirmReq(
+            "删除相册",
+            "删除相册「${album.name}」？只删除相册与成员关系，不删除任何原文件。",
+            "删除相册",
+        ) { io { repo.deleteAlbum(album.id); refresh() } }
+    }
+
+    fun addToAlbum(albumId: Long, ids: Collection<Long>) = io {
+        repo.addToAlbum(albumId, ids)
+        withContext(Dispatchers.Main) { message = "已加入相册 ${ids.size} 个素材（可撤销）" }
+        refresh()
+    }
+
+    fun removeFromAlbum(albumId: Long, ids: Collection<Long>) = io {
+        repo.removeFromAlbum(albumId, ids)
+        withContext(Dispatchers.Main) { message = "已从相册移除 ${ids.size} 个素材（可撤销）" }
+        refresh()
+    }
+
+    fun dropOnAlbum(ids: Collection<Long>, album: Album) = addToAlbum(album.id, ids)
+
+    fun createTagGroup(name: String, tags: List<String>) = io {
+        repo.createTagGroup(name)
+        repo.setTagGroupMembers(repo.tagGroups().first { it.name == name.trim() }.id, tags)
+        refresh()
+    }
+
+    fun renameTagGroup(group: TagGroup, name: String) = io {
+        repo.renameTagGroup(group.id, name); refresh()
+    }
+
+    fun deleteTagGroup(group: TagGroup) {
+        confirm = ConfirmReq(
+            "删除标签分组",
+            "删除分组「${group.name}」？标签本身与素材都不受影响。",
+            "删除分组",
+        ) { io { repo.deleteTagGroup(group.id); refresh() } }
+    }
+
+    fun setTagGroupMembers(group: TagGroup, tags: List<String>) = io {
+        repo.setTagGroupMembers(group.id, tags); refresh()
+    }
+
+    fun renameTag(old: String, new: String) = io {
+        repo.renameTag(old, new)
+        withContext(Dispatchers.Main) { message = "标签已重命名/合并" }
+        refresh()
+    }
+
+    fun deleteTag(name: String) {
+        confirm = ConfirmReq(
+            "删除标签",
+            "删除标签「$name」？只移除标签关系，不删除素材；此操作不可撤销。",
+            "删除标签",
+        ) { io { repo.deleteTag(name); refresh() } }
+    }
+
+    fun renameSmartFolder(folder: SmartFolder, name: String) = io {
+        repo.renameSmartFolder(folder.id, name); refresh()
+    }
+
+    fun duplicateSmartFolder(folder: SmartFolder) = io {
+        repo.duplicateSmartFolder(folder.id); refresh()
+    }
+
+    fun setCaption(ids: Collection<Long>, caption: String?) = io {
+        repo.setCaption(ids, caption)
+        withContext(Dispatchers.Main) { message = "说明已保存（可搜索，可撤销）" }
+        refresh()
+    }
+
+    fun setTakenAt(ids: Collection<Long>, takenAtMs: Long?) = io {
+        repo.setTakenAt(ids, takenAtMs)
+        withContext(Dispatchers.Main) {
+            message = if (takenAtMs == null) "已恢复原始拍摄日期" else "拍摄日期已修改（只改索引，可撤销）"
+        }
+        refresh()
+    }
+
+    fun shiftTakenAt(ids: Collection<Long>, deltaMs: Long) = io {
+        repo.shiftTakenAt(ids, deltaMs)
+        withContext(Dispatchers.Main) { message = "拍摄日期已平移（只改索引，可撤销）" }
+        refresh()
+    }
+
+    fun mergeDuplicateGroup(group: DupGroup) {
+        val keeper = group.assets.firstOrNull() ?: return
+        val losers = group.assets.drop(1)
+        if (losers.isEmpty()) return
+        confirm = ConfirmReq(
+            "合并重复组",
+            "保留「${keeper.fileName}」（推荐保留：分辨率/评分/标签最完整），" +
+                "把其余 ${losers.size} 份的标签、评分、收藏、颜色、说明与相册汇入保留项，" +
+                "其余移入回收站。不会删除全部副本，合并与删除都可在操作记录撤销。",
+            "合并并移入回收站",
+        ) {
+            io {
+                repo.mergeDuplicates(keeper.id, losers.map { it.id })
+                withContext(Dispatchers.Main) { message = "重复组已合并，保留 1 份" }
+                refresh()
+                loadDuplicates()
+            }
+        }
+    }
+
+    fun ignoreDuplicateGroup(group: DupGroup) = io {
+        repo.ignoreDuplicateGroup(group.kind, group.key, group.assets.map { it.id })
+        withContext(Dispatchers.Main) { message = "已忽略该重复组，不再提示" }
+        loadDuplicates()
+    }
+
+    fun loadStorage() = io {
+        val stats = repo.storageStats()
+        withContext(Dispatchers.Main) { storageStats = stats }
+    }
+
+    fun loadHealthAndCaches() = io {
+        val health = repo.healthReport()
+        val caches = repo.cacheStats()
+        val backupList = repo.backups()
+        val pending = repo.pendingRestore()
+        val tools = dev.reelisle.core.ExternalTools.statuses()
+        withContext(Dispatchers.Main) {
+            healthReport = health; cacheStatsState = caches
+            backups = backupList; pendingRestorePath = pending
+            toolStatuses = tools
+        }
+    }
+
+    fun clearCache(kinds: Set<String>) {
+        confirm = ConfirmReq(
+            "清理缓存",
+            "清理 ${kinds.joinToString("、")} 缓存？只删可重新生成的缓存，不动原文件、索引、回收站与 AI 模型。",
+            "清理",
+        ) {
+            io {
+                val freed = repo.clearCache(kinds)
+                withContext(Dispatchers.Main) { message = "缓存已清理，释放 ${freed / 1024} KB" }
+                loadHealthAndCaches()
+            }
+        }
+    }
+
+    fun createBackupNow() = io {
+        val info = repo.createBackup("manual")
+        withContext(Dispatchers.Main) { message = "备份完成：${java.io.File(info.path).name}" }
+        loadHealthAndCaches()
+    }
+
+    fun stageRestore(backup: BackupInfo) {
+        confirm = ConfirmReq(
+            "恢复备份",
+            "下次启动时用「${java.io.File(backup.path).name}」替换当前索引？当前索引会先自动备份；" +
+                "原文件不受影响。恢复前会校验备份完整性。",
+            "下次启动恢复",
+        ) {
+            io {
+                repo.stageRestore(java.nio.file.Path.of(backup.path))
+                withContext(Dispatchers.Main) { message = "已安排恢复，重启映屿后生效" }
+                loadHealthAndCaches()
+            }
+        }
+    }
+
+    fun cancelStagedRestore() = io {
+        repo.cancelStagedRestore(); loadHealthAndCaches()
+    }
+
+    fun relocateRoot(root: RootFolder) = io {
+        val dir = chooseDirectory("选择「${root.displayName}」的新位置") ?: return@io
+        repo.relocateRoot(root.id, dir.toPath())
+        withContext(Dispatchers.Main) { message = "根目录已重新定位，标签与相册保留" }
+        refresh()
+    }
+
+    fun downloadFfmpeg() {
+        val spec = dev.reelisle.core.ExternalTools.downloadSpec
+        confirm = ConfirmReq(
+            "下载 FFmpeg",
+            "下载 FFmpeg ${spec.version}（约 ${spec.bytes / 1024 / 1024} MB，${spec.license}）" +
+                "到映屿数据目录 tools/？支持断点续传与 SHA-256 校验；" +
+                "只安装 ffmpeg/ffprobe 与许可文件。缺失时视频封面、转码与部分格式预览不可用。",
+            "开始下载",
+        ) {
+            toolDownloadCancelled = false
+            longTaskLabel = "FFmpeg 下载"
+            io {
+                dev.reelisle.core.ExternalTools.downloadAndInstall(
+                    onProgress = { done, total ->
+                        reportProgress(
+                            "下载 FFmpeg ${done / 1024 / 1024} / ${total / 1024 / 1024} MB",
+                            (done / 1024).toInt(), (total / 1024).toInt(),
+                        )
+                    },
+                    isCancelled = { toolDownloadCancelled },
+                )
+                withContext(Dispatchers.Main) {
+                    progressLabel = null; progressFraction = null; longTaskLabel = null
+                    message = "FFmpeg 已安装到数据目录"
+                }
+                loadHealthAndCaches()
+            }
+        }
+    }
+
+    fun deleteDownloadedFfmpeg() = io {
+        dev.reelisle.core.ExternalTools.deleteDownloadedTools()
+        loadHealthAndCaches()
+    }
+
 }

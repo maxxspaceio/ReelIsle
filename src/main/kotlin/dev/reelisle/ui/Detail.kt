@@ -96,6 +96,13 @@ fun DetailPanel(state: AppState, asset: Asset) {
     var preview by remember(asset.id, asset.mtimeMs) { mutableStateOf<File?>(null) }
     var meta by remember(asset.id) { mutableStateOf<AssetMeta?>(null) }
     var newTag by remember(asset.id) { mutableStateOf("") }
+    var caption by remember(asset.id, asset.caption) { mutableStateOf(asset.caption ?: "") }
+    var albumIds by remember(asset.id, state.albums) { mutableStateOf<Set<Long>>(emptySet()) }
+    LaunchedEffect(asset.id, state.albums) {
+        albumIds = withContext(Dispatchers.IO) {
+            try { state.repo.albumIdsForAsset(asset.id).toSet() } catch (e: Exception) { emptySet() }
+        }
+    }
     LaunchedEffect(asset.id, asset.mtimeMs) {
         val (p, m) = withContext(Dispatchers.IO) {
             val previewFile = try {
@@ -184,7 +191,13 @@ fun DetailPanel(state: AppState, asset: Asset) {
                             .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("#$tag", fontSize = 12.sp, maxLines = 1)
+                        Text("#$tag", fontSize = 12.sp, maxLines = 1,
+                            modifier = Modifier.clickable {
+                                state.prompt = PromptReq(
+                                    "重命名标签", "新标签名", tag,
+                                    hint = "若新名已存在，两个标签会合并；智能文件夹规则同步更新。",
+                                ) { name -> if (name.isNotBlank()) state.renameTag(tag, name) }
+                            })
                         Icon(Icons.Filled.Close, "移除标签", tint = Faint,
                             modifier = Modifier.size(13.dp).clickable { state.removeTag(listOf(asset.id), tag) })
                     }
@@ -203,6 +216,44 @@ fun DetailPanel(state: AppState, asset: Asset) {
             Spacer(Modifier.width(8.dp))
             Button(onClick = { state.addTag(listOf(asset.id), newTag); newTag = "" }, shape = RoundedCornerShape(9.dp)) {
                 Text("添加")
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("说明（可搜索）", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = caption,
+            onValueChange = { caption = it },
+            placeholder = { Text("写一句说明，如：京都岚山清晨", fontSize = 12.sp) },
+            shape = RoundedCornerShape(9.dp),
+            modifier = Modifier.fillMaxWidth().trackTextFocus(state),
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("只保存在索引里，不改原文件；可撤销。", color = Faint, fontSize = 11.sp,
+                modifier = Modifier.weight(1f))
+            TextButton(onClick = {
+                state.setCaption(listOf(asset.id), caption.trim().ifEmpty { null })
+            }) { Text("保存说明", fontSize = 12.sp) }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("相册", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        if (state.albums.isEmpty()) {
+            Text("暂无相册，在侧栏「相册」新建后可加入。", color = Faint, fontSize = 12.sp)
+        } else {
+            state.albums.forEach { album ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Checkbox(
+                        checked = album.id in albumIds,
+                        onCheckedChange = { checked ->
+                            if (checked) state.addToAlbum(album.id, listOf(asset.id))
+                            else state.removeFromAlbum(album.id, listOf(asset.id))
+                        },
+                    )
+                    Text(album.name, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${album.count}", color = Faint, fontSize = 11.sp)
+                }
             }
         }
         Spacer(Modifier.height(18.dp))
@@ -276,6 +327,42 @@ fun DetailPanel(state: AppState, asset: Asset) {
         if (asset.durationMs != null) MetaRow("时长", fmtDuration(asset.durationMs))
         MetaRow("大小", fmtBytes(asset.sizeBytes))
         MetaRow("修改日期", fmtDate(asset.mtimeMs))
+        MetaRow(
+            "拍摄日期",
+            fmtDate(asset.takenAtMs ?: asset.mtimeMs) +
+                if (asset.takenAtOverrideMs != null) "（已修改 · 只改索引）" else "",
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = {
+                val current = java.time.Instant.ofEpochMilli(asset.takenAtMs ?: asset.mtimeMs)
+                    .atZone(java.time.ZoneId.systemDefault()).toLocalDateTime()
+                state.prompt = PromptReq(
+                    "修改拍摄日期", "日期时间（yyyy-MM-dd HH:mm）",
+                    current.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")),
+                    hint = "只改映屿索引并标注，rescan 不丢；不改原文件 EXIF。可撤销。",
+                ) { value ->
+                    val parsed = runCatching {
+                        java.time.LocalDateTime.parse(
+                            value.trim(),
+                            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
+                        ).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+                    }.getOrNull()
+                    if (parsed != null) state.setTakenAt(listOf(asset.id), parsed)
+                    else state.message = "日期格式应为 yyyy-MM-dd HH:mm"
+                }
+            }) { Text("改拍摄日期", fontSize = 12.sp) }
+            TextButton(onClick = { state.shiftTakenAt(listOf(asset.id), 3600_000L) }) {
+                Text("+1 小时", fontSize = 12.sp)
+            }
+            TextButton(onClick = { state.shiftTakenAt(listOf(asset.id), -3600_000L) }) {
+                Text("-1 小时", fontSize = 12.sp)
+            }
+            if (asset.takenAtOverrideMs != null) {
+                TextButton(onClick = { state.setTakenAt(listOf(asset.id), null) }) {
+                    Text("恢复原始", fontSize = 12.sp)
+                }
+            }
+        }
         MetaRow("添加日期", fmtDate(asset.addedAt))
         val m = meta
         if (m != null) {

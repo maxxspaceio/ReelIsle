@@ -64,6 +64,12 @@ fun main(args: Array<String>) {
             }
         }
     }
+    // Daily automatic index backup (background; failure never blocks start).
+    thread(name = "reelisle-auto-backup", isDaemon = true) {
+        try { repo.maybeAutoBackup() } catch (e: Exception) {
+            System.err.println("ReelIsle auto backup failed: ${e.message}")
+        }
+    }
     try {
         repo.startWatching()
     } catch (e: Exception) {
@@ -133,6 +139,7 @@ fun main(args: Array<String>) {
         ) {
             // Clear stuck modifier state when the window loses focus.
             DisposableEffect(window) {
+                window.minimumSize = java.awt.Dimension(960, 620)
                 val listener = object : java.awt.event.WindowFocusListener {
                     override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {}
                     override fun windowLostFocus(e: java.awt.event.WindowEvent?) {

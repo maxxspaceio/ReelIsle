@@ -522,7 +522,19 @@ private fun DupGroupCard(state: AppState, group: DupGroup, label: String) {
             Text("${group.assets.size} 个文件", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
             Spacer(Modifier.weight(1f))
             Text("可释放 ${fmtBytes(group.assets.drop(1).sumOf { it.sizeBytes })}", color = Muted, fontSize = 12.sp)
+            Spacer(Modifier.width(10.dp))
+            OutlinedButton(onClick = { state.ignoreDuplicateGroup(group) }, shape = RoundedCornerShape(9.dp)) {
+                Text("忽略此组", fontSize = 12.sp)
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { state.mergeDuplicateGroup(group) }, shape = RoundedCornerShape(9.dp)) {
+                Text("合并到保留项", fontSize = 12.sp)
+            }
         }
+        Text(
+            "推荐保留第一份（分辨率→评分→收藏→标签→大小排序）；合并会把其余副本的标签/评分/收藏/颜色/说明/相册汇入保留项，其余进回收站且可撤销，绝不删全部副本。",
+            color = Muted, fontSize = 11.sp,
+        )
         Spacer(Modifier.height(12.dp))
         group.assets.forEachIndexed { index, asset ->
             Row(
@@ -544,7 +556,7 @@ private fun DupGroupCard(state: AppState, group: DupGroup, label: String) {
                         Text(asset.fileName, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (index == 0) {
                             Spacer(Modifier.width(8.dp))
-                            Text("建议保留", color = BrandBright, fontSize = 11.sp,
+                            Text("推荐保留", color = BrandBright, fontSize = 11.sp,
                                 modifier = Modifier.clip(RoundedCornerShape(50)).background(Panel3)
                                     .padding(horizontal = 8.dp, vertical = 2.dp))
                         }
@@ -643,13 +655,15 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
     var stats by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     LaunchedEffect(state.totalCount) {
         stats = withContext(Dispatchers.IO) { try { state.cacheStats() } catch (e: Exception) { null } }
+        state.loadHealthAndCaches()
     }
     Column(modifier) {
-        PageHeader("设置", "库、缓存与备份。原文件不会被映屿复制或上传。")
+        PageHeader("设置", "库与备份 · 工具 · 本地 AI · 外观与行为。原文件不会被映屿复制或上传。")
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            item { SettingsGroupLabel("库与备份") }
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -661,7 +675,9 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                     StatRow("素材总数", "${state.totalCount}")
                     StatRow("根目录", "${state.roots.size} 个（在线 ${state.roots.count { it.status != "offline" }}）")
                     StatRow("标签", "${state.tags.size} 个")
-                    StatRow("智能文件夹", "${state.smartFolders.size} 个")
+                    StatRow("智能文件夹 / 保存视图", "${state.smartFolders.size} 个")
+                    StatRow("相册", "${state.albums.size} 个")
+                    StatRow("标签分组", "${state.tagGroups.size} 个")
                     StatRow("数据目录", state.repo.dataDir.toString())
                     StatRow("索引与缓存占用", stats?.let { "${fmtBytes(it.first)} · ${it.second} 个文件" } ?: "计算中…")
                     Spacer(Modifier.height(14.dp))
@@ -695,6 +711,7 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                     }
                 }
             }
+            item { SettingsGroupLabel("外观与行为") }
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Text("窗口与托盘", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
@@ -732,6 +749,11 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                     )
                 }
             }
+
+            item { HealthCacheBackupCard(state) }
+            item { SettingsGroupLabel("工具") }
+            item { FfmpegCard(state) }
+            item { SettingsGroupLabel("本地 AI") }
             item { AiSettingsCard(state) }
             item {
                 Card(Modifier.fillMaxWidth()) {
@@ -1331,6 +1353,270 @@ private fun PersonCard(
                     Text("删除组", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupLabel(text: String) {
+    Text(text, color = Faint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 6.dp))
+}
+
+@Composable
+private fun HealthCacheBackupCard(state: AppState) {
+    Card(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("库健康 · 缓存 · 自动备份", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                modifier = Modifier.weight(1f))
+            OutlinedButton(onClick = { state.loadHealthAndCaches() }, shape = RoundedCornerShape(9.dp)) {
+                Text("重新检查", fontSize = 12.sp)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        val health = state.healthReport
+        if (health == null) {
+            Text("正在检查库健康…", color = Muted, fontSize = 13.sp)
+        } else {
+            StatRow("数据库完整性", if (health.integrity == "ok") "正常" else "异常：${health.integrity}")
+            StatRow("素材", "正常 ${health.activeCount} · 失效 ${health.missingCount} · 离线根目录 ${health.offlineCount} · 回收站 ${health.trashedCount}")
+            StatRow("哈希", "已计算 ${health.hashedCount} · 失败 ${health.hashFailures}")
+            StatRow("孤立缩略图", "${health.orphanThumbnails} 个")
+            StatRow("数据库占用", fmtBytes(health.dbBytes + health.walBytes))
+            StatRow("数据目录可用空间", fmtBytes(health.diskFreeBytes))
+            if (health.missingSample.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text("失效文件（前 ${health.missingSample.size} 个）：在侧栏根目录点「重新定位」可指向新位置，标签与相册保留。",
+                    color = Color(0xFFF2C94C), fontSize = 12.sp)
+                health.missingSample.take(5).forEach { asset ->
+                    Text("· ${asset.absolutePath}", color = Muted, fontSize = 11.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Text("缓存（只含可重新生成的数据）", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        val caches = state.cacheStatsState
+        if (caches == null) {
+            Text("正在统计缓存…", color = Muted, fontSize = 13.sp)
+        } else {
+            caches.buckets.forEach { bucket ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(bucket.label, color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text("${fmtBytes(bucket.bytes)} · ${bucket.files} 个文件", fontSize = 13.sp)
+                    Spacer(Modifier.width(10.dp))
+                    TextButton(onClick = { state.clearCache(setOf(bucket.kind)) }) { Text("清理") }
+                }
+            }
+            OutlinedButton(
+                onClick = { state.clearCache(caches.buckets.map { it.kind }.toSet()) },
+                shape = RoundedCornerShape(9.dp),
+            ) { Text("清理全部缓存（${fmtBytes(caches.totalBytes)}）") }
+            Text("回收站、上传暂存、证书、AI 模型与索引不在缓存清理范围内。",
+                color = Faint, fontSize = 11.sp)
+        }
+        Spacer(Modifier.height(14.dp))
+        Text("自动备份与恢复", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text(
+            "每 24 小时自动备份索引（保留最近 7 份，迁移/恢复前也会备份）。" +
+                "备份含设备令牌哈希，请勿分享。恢复在下次启动时校验后替换索引，原文件不受影响。",
+            color = Muted, fontSize = 12.sp,
+        )
+        if (state.pendingRestorePath != null) {
+            Spacer(Modifier.height(8.dp))
+            Text("已安排恢复：${state.pendingRestorePath}（重启后生效）",
+                color = Color(0xFFF2C94C), fontSize = 12.sp)
+            TextButton(onClick = { state.cancelStagedRestore() }) { Text("取消恢复") }
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = { state.createBackupNow() }, shape = RoundedCornerShape(9.dp)) {
+            Text("立即备份")
+        }
+        state.backups.take(7).forEach { backup ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(java.io.File(backup.path).name, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${fmtDate(backup.createdAt)} · ${backup.assetCount} 个素材 · ${fmtBytes(backup.bytes)}" +
+                            if (backup.valid) " · 校验正常" else " · 校验异常",
+                        color = if (backup.valid) Muted else Color(0xFFF2C94C), fontSize = 11.sp,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { state.stageRestore(backup) },
+                    enabled = backup.valid,
+                    shape = RoundedCornerShape(9.dp),
+                ) { Text("恢复", fontSize = 12.sp) }
+            }
+        }
+        if (state.backups.isEmpty()) {
+            Text("暂无备份，点「立即备份」创建第一份。", color = Muted, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun FfmpegCard(state: AppState) {
+    Card(Modifier.fillMaxWidth()) {
+        Text("FFmpeg（视频封面 / 转码 / 特殊格式预览）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Spacer(Modifier.height(8.dp))
+        if (state.toolStatuses.isEmpty()) {
+            Text("正在检测 FFmpeg…", color = Muted, fontSize = 13.sp)
+        } else {
+            state.toolStatuses.forEach { tool ->
+                StatRow(
+                    tool.name,
+                    if (tool.found) "已找到 · ${tool.source} · ${tool.path}" else "未找到",
+                )
+                if (tool.version != null) {
+                    Text(tool.version, color = Faint, fontSize = 11.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        val missing = state.toolStatuses.any { !it.found }
+        if (missing) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "未检测到 FFmpeg：视频封面、手机转码与 HEIC/RAW 等预览会受影响；" +
+                    "图片浏览与桌面 mpv 播放不受影响。安装包不捆绑 FFmpeg（官方精简构建约 110MB），" +
+                    "可在此引导下载到数据目录（断点续传 + SHA-256 校验）。",
+                color = Color(0xFFF2C94C), fontSize = 12.sp,
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(onClick = { state.downloadFfmpeg() }, shape = RoundedCornerShape(9.dp)) {
+                Text(if (missing) "下载 FFmpeg（约 104MB）" else "重新下载 FFmpeg")
+            }
+            OutlinedButton(onClick = { state.deleteDownloadedFfmpeg() }, shape = RoundedCornerShape(9.dp)) {
+                Text("删除已下载工具")
+            }
+            OutlinedButton(onClick = { state.loadHealthAndCaches() }, shape = RoundedCornerShape(9.dp)) {
+                Text("重新检测")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- space
+
+@Composable
+fun SpacePage(state: AppState, modifier: Modifier) {
+    LaunchedEffect(Unit) { state.loadStorage() }
+    Column(modifier) {
+        PageHeader("空间分布", "按文件夹、类型、扩展名与月份看占用；点一行跳转到对应素材清理。") {
+            OutlinedButton(onClick = { state.loadStorage() }, shape = RoundedCornerShape(10.dp)) {
+                Text("刷新")
+            }
+        }
+        val stats = state.storageStats
+        if (stats == null) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("正在统计空间…", color = Muted, fontSize = 13.sp)
+            }
+            return@Column
+        }
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Text("总览", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(10.dp))
+                    StatRow("素材", "${stats.totalCount} 个 · ${fmtBytes(stats.totalBytes)}")
+                    StatRow("精确重复可释放", fmtBytes(stats.reclaimableBytes))
+                    StatRow("失效文件", "${stats.missingCount} 个")
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { state.openPage(Page.Duplicates, "重复"); state.loadDuplicates() },
+                            shape = RoundedCornerShape(9.dp),
+                        ) { Text("去查重清理") }
+                        OutlinedButton(
+                            onClick = { state.openLibrary("大文件", sort = "size_desc") },
+                            shape = RoundedCornerShape(9.dp),
+                        ) { Text("查看大文件") }
+                    }
+                }
+            }
+            item { SpaceSection(state, "按文件夹", stats.byFolder) { bucket ->
+                val root = state.roots.firstOrNull {
+                    bucket.key == it.displayName || bucket.key.startsWith(it.displayName + "/")
+                }
+                val prefix = if (root != null) {
+                    bucket.key.removePrefix(root.displayName).trim('/')
+                } else ""
+                state.openLibrary(
+                    "文件夹 · ${bucket.label}",
+                    rootId = root?.id,
+                    folderPrefix = prefix.takeIf { it.isNotEmpty() && it != "." },
+                )
+            } }
+            item { SpaceSection(state, "按类型", stats.byType) { bucket ->
+                state.openLibrary(
+                    "类型 · ${bucket.label}",
+                    chip = if (bucket.key == "video") "video" else "image",
+                )
+            } }
+            item { SpaceSection(state, "按扩展名", stats.byExt) { bucket ->
+                state.tab.query = "ext:${bucket.key}"
+                state.openLibrary("扩展名 · ${bucket.label}")
+                state.tab.query = "ext:${bucket.key}"
+                state.refresh()
+            } }
+            item { SpaceSection(state, "按月份", stats.byMonth) { bucket ->
+                state.openLibrary("月份 · ${bucket.label}")
+                state.tab.query = "date:${bucket.key}"
+                state.refresh()
+            } }
+            item { Spacer(Modifier.height(16.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun SpaceSection(
+    state: AppState,
+    title: String,
+    buckets: List<dev.reelisle.model.StorageBucket>,
+    onClick: (dev.reelisle.model.StorageBucket) -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Text(title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Spacer(Modifier.height(10.dp))
+        if (buckets.isEmpty()) {
+            Text("暂无数据", color = Muted, fontSize = 13.sp)
+            return@Card
+        }
+        val maxBytes = buckets.maxOf { it.bytes }.coerceAtLeast(1)
+        buckets.take(12).forEach { bucket ->
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                    .clickable { onClick(bucket) }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(bucket.label, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${bucket.count} 个 · ${fmtBytes(bucket.bytes)}", color = Muted, fontSize = 12.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("›", color = Faint, fontSize = 14.sp)
+                }
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)).background(Panel3),
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth(bucket.bytes.toFloat() / maxBytes)
+                            .height(6.dp).clip(RoundedCornerShape(50)).background(Brand),
+                    )
+                }
+            }
+        }
+        if (buckets.size > 12) {
+            Text("…共 ${buckets.size} 项，仅显示占用最大的 12 项", color = Faint, fontSize = 11.sp)
         }
     }
 }
