@@ -4229,6 +4229,13 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         query("SELECT ignore_key FROM dup_ignores") { it.getText(0) }.toSet()
     }
 
+    override fun clearIgnoredDuplicates(): Int = lock.withLock {
+        val count = queryOne("SELECT COUNT(*) FROM dup_ignores") { it.getInt(0) } ?: 0
+        exec("DELETE FROM dup_ignores")
+        bump()
+        count
+    }
+
     private fun dupIgnoreKey(kind: String, key: String, assetIds: Collection<Long>): String =
         "$kind:$key:" + assetIds.sorted().joinToString(",")
 

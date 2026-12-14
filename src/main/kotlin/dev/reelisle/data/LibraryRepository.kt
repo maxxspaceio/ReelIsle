@@ -121,6 +121,8 @@ interface LibraryRepository : AutoCloseable {
     fun mergeDuplicates(keeperId: Long, loserIds: Collection<Long>, actor: String = "desktop"): OperationRecord
     fun ignoreDuplicateGroup(kind: String, key: String, assetIds: Collection<Long>)
     fun ignoredDuplicateKeys(): Set<String>
+    /** Forget all ignored duplicate groups; returns how many were cleared. */
+    fun clearIgnoredDuplicates(): Int
 
     fun storageStats(): StorageStats
     fun healthReport(): HealthReport

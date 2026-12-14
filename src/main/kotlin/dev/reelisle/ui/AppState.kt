@@ -236,6 +236,7 @@ class AppState(
     var dupApprox by mutableStateOf<List<DupGroup>>(emptyList())
     var dupChecked by mutableStateOf<Set<Long>>(emptySet())
     var dupLoaded by mutableStateOf(false)
+    var dupIgnoredCount by mutableStateOf(0)
 
     var lanRunning by mutableStateOf(lan.running)
     var lanPort by mutableStateOf(lan.port)
@@ -243,6 +244,7 @@ class AppState(
     var certInfo by mutableStateOf<CertInfo?>(null)
     var pairingCode by mutableStateOf<String?>(null)
     var pairingUrl by mutableStateOf<String?>(null)
+    var pairingExpiresAtMs by mutableStateOf(0L)
     var transcodeJobs by mutableStateOf<List<TranscodeJob>>(emptyList())
     var castDevices by mutableStateOf<List<CastDevice>>(emptyList())
     var castSearched by mutableStateOf(false)
@@ -1276,9 +1278,10 @@ class AppState(
         io {
             val exact = repo.duplicateGroups("sha256")
             val approx = repo.duplicateGroups("phash", 5)
+            val ignored = repo.ignoredDuplicateKeys().size
             withContext(Dispatchers.Main) {
                 if (gen != dupGeneration.get()) return@withContext
-                dupExact = exact; dupApprox = approx; dupLoaded = true
+                dupExact = exact; dupApprox = approx; dupLoaded = true; dupIgnoredCount = ignored
                 // Prune stale checks and re-apply the keep-one-copy rule.
                 val known = (exact + approx).flatMap { g -> g.assets.map { it.id } }.toSet()
                 dupChecked = enforceDuplicateKeepers(dupChecked intersect known, exact + approx)
@@ -1359,6 +1362,7 @@ class AppState(
             lanRunning = lan.running; lanPort = lan.port; lanHttpsPort = lan.httpsPort
             certInfo = cert
             pairingCode = code
+            pairingExpiresAtMs = System.currentTimeMillis() + 5 * 60_000L
             pairingUrl = base?.let { "$it/?code=$code" }
         }
     }
@@ -1908,7 +1912,15 @@ class AppState(
             refresh()
         }
 
-    fun removeAssetFromPerson(assetId: Long, person: Person) = io {
+    fun removeAssetFromPerson(assetId: Long, person: Person) {
+        confirm = ConfirmReq(
+            "移出此人",
+            "把该素材移出「${person.name ?: "未命名人物"}」后，重新检测也不会把该素材加回此人。此操作不可撤销。",
+            "移出",
+        ) { doRemoveAssetFromPerson(assetId, person) }
+    }
+
+    private fun doRemoveAssetFromPerson(assetId: Long, person: Person) = io {
         ai.store.excludeAssetFromPerson(assetId, person.id)
         withContext(Dispatchers.Main) {
             message = "已把该素材移出「${person.name ?: "未命名人物"}」，重新检测不会加回"
@@ -2178,9 +2190,32 @@ class AppState(
         }
     }
 
-    fun deleteDownloadedFfmpeg() = io {
-        dev.reelisle.core.ExternalTools.deleteDownloadedTools()
-        loadHealthAndCaches()
+    fun deleteDownloadedFfmpeg() {
+        confirm = ConfirmReq(
+            "删除已下载工具",
+            "删除数据目录中已下载的 FFmpeg 工具文件。视频封面、转码与特殊格式预览将受影响，可重新下载。",
+            "删除",
+        ) {
+            io {
+                dev.reelisle.core.ExternalTools.deleteDownloadedTools()
+                withContext(Dispatchers.Main) { message = "已删除下载的 FFmpeg 工具" }
+                loadHealthAndCaches()
+            }
+        }
+    }
+
+    fun clearIgnoredDuplicates() {
+        confirm = ConfirmReq(
+            "恢复已忽略的重复组",
+            "当前已忽略 $dupIgnoredCount 组。恢复后这些组会重新出现在查重结果中，不删除任何文件。",
+            "恢复",
+        ) {
+            io {
+                val cleared = repo.clearIgnoredDuplicates()
+                withContext(Dispatchers.Main) { message = "已恢复 $cleared 组被忽略的重复" }
+                loadDuplicates()
+            }
+        }
     }
 
 }

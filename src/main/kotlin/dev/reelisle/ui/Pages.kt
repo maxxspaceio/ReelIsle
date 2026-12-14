@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -200,7 +201,32 @@ fun LanPage(state: AppState, modifier: Modifier) {
                                 Spacer(Modifier.height(12.dp))
                                 Text("配对码", color = Faint, fontSize = 11.sp)
                                 Text(code, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = BrandBright)
-                                state.pairingUrl?.let { Text(it, color = Muted, fontSize = 12.sp) }
+                                var nowMs by remember(code) { mutableStateOf(System.currentTimeMillis()) }
+                                LaunchedEffect(code) {
+                                    while (true) {
+                                        nowMs = System.currentTimeMillis()
+                                        if (nowMs >= state.pairingExpiresAtMs) break
+                                        kotlinx.coroutines.delay(1000)
+                                    }
+                                }
+                                val remainSec = ((state.pairingExpiresAtMs - nowMs) / 1000).coerceAtLeast(0)
+                                Text(
+                                    if (remainSec > 0) {
+                                        "有效期剩余 ${remainSec / 60}:${"%02d".format(remainSec % 60)}，一次性使用"
+                                    } else {
+                                        "配对码已过期，请重新生成"
+                                    },
+                                    color = if (remainSec > 0) Muted else MaterialTheme.colorScheme.error,
+                                    fontSize = 12.sp,
+                                )
+                                state.pairingUrl?.let { url ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(url, color = Muted, fontSize = 12.sp,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        CopyButton(url, "复制链接")
+                                    }
+                                }
                             }
                             Spacer(Modifier.height(14.dp))
                             Button(onClick = { state.newPairingCode() }, shape = RoundedCornerShape(10.dp)) {
@@ -228,7 +254,14 @@ fun LanPage(state: AppState, modifier: Modifier) {
                     } else {
                         Text("SHA-256 指纹（与手机上看到的证书指纹核对一致再信任）",
                             color = Faint, fontSize = 11.sp)
-                        Text(cert.fingerprintSha256, fontSize = 12.sp, color = BrandBright)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                cert.fingerprintSha256, fontSize = 12.sp, color = BrandBright,
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                modifier = Modifier.weight(1f),
+                            )
+                            CopyButton(cert.fingerprintSha256, "复制指纹")
+                        }
                         Spacer(Modifier.height(6.dp))
                         Text(
                             "有效期至 ${fmtDate(cert.notAfterMs)}" +
@@ -298,6 +331,10 @@ fun LanPage(state: AppState, modifier: Modifier) {
                     Spacer(Modifier.height(10.dp))
                     if (state.transcodeJobs.isEmpty()) {
                         Text("暂无转码任务。", color = Muted, fontSize = 13.sp)
+                    }
+                    if (state.transcodeJobs.size > 12) {
+                        Text("共 ${state.transcodeJobs.size} 个任务，仅显示最近 12 个",
+                            color = Faint, fontSize = 11.sp)
                     }
                     state.transcodeJobs.take(12).forEach { job ->
                         Row(
@@ -499,6 +536,11 @@ fun DuplicatesPage(state: AppState, modifier: Modifier) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("精确重复 ${state.dupExact.size} 组 · 近似重复 ${state.dupApprox.size} 组",
                             fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        if (state.dupIgnoredCount > 0) {
+                            TextButton(onClick = { state.clearIgnoredDuplicates() }) {
+                                Text("恢复已忽略（${state.dupIgnoredCount} 组）")
+                            }
+                        }
                         TextButton(onClick = { state.checkExtraDuplicates() }) {
                             Text("勾选每组多余副本")
                         }
@@ -1203,17 +1245,20 @@ fun PeoplePage(state: AppState, modifier: Modifier) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
-                // Person cards in rows of 4.
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    state.persons.chunked(4).forEach { rowPeople ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            rowPeople.forEach { person ->
-                                PersonCard(state, person, Modifier.weight(1f),
-                                    onRename = { renameTarget = person; renameText = person.name ?: "" },
-                                    onMerge = { mergeFrom = person },
-                                )
+                // Person cards: column count adapts to width.
+                BoxWithConstraints {
+                    val cols = (maxWidth.value / 210).toInt().coerceIn(2, 6)
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        state.persons.chunked(cols).forEach { rowPeople ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                rowPeople.forEach { person ->
+                                    PersonCard(state, person, Modifier.weight(1f),
+                                        onRename = { renameTarget = person; renameText = person.name ?: "" },
+                                        onMerge = { mergeFrom = person },
+                                    )
+                                }
+                                repeat(cols - rowPeople.size) { Spacer(Modifier.weight(1f)) }
                             }
-                            repeat(4 - rowPeople.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
                 }
@@ -1419,6 +1464,14 @@ private fun PersonCard(
 }
 
 @Composable
+private fun CopyButton(text: String, label: String = "复制") {
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    TextButton(onClick = {
+        clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
+    }) { Text(label, fontSize = 12.sp) }
+}
+
+@Composable
 private fun SettingsGroupLabel(text: String) {
     Text(text, color = Faint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(top = 6.dp))
@@ -1603,7 +1656,7 @@ fun SpacePage(state: AppState, modifier: Modifier) {
                     }
                 }
             }
-            item { SpaceSection(state, "按文件夹", stats.byFolder) { bucket ->
+            item { SpaceSection(state, "按文件夹", stats.byFolder, stats.totalBytes) { bucket ->
                 val root = state.roots.firstOrNull {
                     bucket.key == it.displayName || bucket.key.startsWith(it.displayName + "/")
                 }
@@ -1616,19 +1669,19 @@ fun SpacePage(state: AppState, modifier: Modifier) {
                     folderPrefix = prefix.takeIf { it.isNotEmpty() && it != "." },
                 )
             } }
-            item { SpaceSection(state, "按类型", stats.byType) { bucket ->
+            item { SpaceSection(state, "按类型", stats.byType, stats.totalBytes) { bucket ->
                 state.openLibrary(
                     "类型 · ${bucket.label}",
                     chip = if (bucket.key == "video") "video" else "image",
                 )
             } }
-            item { SpaceSection(state, "按扩展名", stats.byExt) { bucket ->
+            item { SpaceSection(state, "按扩展名", stats.byExt, stats.totalBytes) { bucket ->
                 state.tab.query = "ext:${bucket.key}"
                 state.openLibrary("扩展名 · ${bucket.label}")
                 state.tab.query = "ext:${bucket.key}"
                 state.refresh()
             } }
-            item { SpaceSection(state, "按月份", stats.byMonth) { bucket ->
+            item { SpaceSection(state, "按月份", stats.byMonth, stats.totalBytes) { bucket ->
                 state.openLibrary("月份 · ${bucket.label}")
                 state.tab.query = "date:${bucket.key}"
                 state.refresh()
@@ -1643,6 +1696,7 @@ private fun SpaceSection(
     state: AppState,
     title: String,
     buckets: List<dev.reelisle.model.StorageBucket>,
+    totalBytes: Long,
     onClick: (dev.reelisle.model.StorageBucket) -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -1662,7 +1716,11 @@ private fun SpaceSection(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(bucket.label, fontSize = 13.sp, modifier = Modifier.weight(1f),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${bucket.count} 个 · ${fmtBytes(bucket.bytes)}", color = Muted, fontSize = 12.sp)
+                    Text(
+                        "${bucket.count} 个 · ${fmtBytes(bucket.bytes)}" +
+                            if (totalBytes > 0) " · 占总量 ${"%.1f".format(bucket.bytes * 100.0 / totalBytes)}%" else "",
+                        color = Muted, fontSize = 12.sp,
+                    )
                     Spacer(Modifier.width(6.dp))
                     Text("›", color = Faint, fontSize = 14.sp)
                 }
@@ -1672,7 +1730,7 @@ private fun SpaceSection(
                 ) {
                     Box(
                         Modifier.fillMaxWidth(bucket.bytes.toFloat() / maxBytes)
-                            .height(6.dp).clip(RoundedCornerShape(50)).background(Brand),
+                            .height(6.dp).clip(RoundedCornerShape(50)).background(BrandBright),
                     )
                 }
             }
