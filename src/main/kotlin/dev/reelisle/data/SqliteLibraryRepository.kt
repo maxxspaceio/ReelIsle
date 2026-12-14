@@ -1526,8 +1526,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             if (!usedFts) throw e
             val (fallbackWhere, fallbackArgs, _) = assetWhereWithoutFts(filter)
             queryOne(
-                "SELECT COUNT(*) FROM assets a JOIN roots r ON r.id=a.root_id " +
-                    "WHERE $fallbackWhere",
+                "SELECT COUNT(*) $assetFrom WHERE $fallbackWhere",
                 fallbackArgs,
             ) { it.getInt(0) } ?: 0
         }
@@ -3347,8 +3346,8 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
     }
 
-    override fun notifyTranscodeProgress(jobId: String, progress: Double, done: Boolean) {
-        bump(LibraryEvent.TranscodeProgress(jobId, progress, done))
+    override fun notifyTranscodeProgress(jobId: String, progress: Double, done: Boolean, deviceId: Long?) {
+        bump(LibraryEvent.TranscodeProgress(jobId, progress, done, deviceId))
     }
 
     override fun getSetting(key: String): String? = lock.withLock {

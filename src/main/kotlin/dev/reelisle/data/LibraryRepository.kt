@@ -79,7 +79,7 @@ interface LibraryRepository : AutoCloseable {
     fun getSetting(key: String): String?
     fun setSetting(key: String, value: String?)
     /** Emits a transcode progress event for SSE subscribers (desktop + phones). */
-    fun notifyTranscodeProgress(jobId: String, progress: Double, done: Boolean)
+    fun notifyTranscodeProgress(jobId: String, progress: Double, done: Boolean, deviceId: Long? = null)
     fun revokeDevice(deviceId: Long)
     /** Rotates the token of an existing device (HTTP->HTTPS migration); null when revoked/unknown. */
     fun rotateDeviceToken(deviceId: Long): PairResult?

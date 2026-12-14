@@ -210,11 +210,13 @@ class AiService(
             if (generation == gen) store.finishJob(job, asset.mtimeMs, asset.sizeBytes, null)
             true
         } catch (e: ModelMissingException) {
-            // Not done, not failed: stays queued for when the model arrives.
+            // Not done, not failed: deferred 60s so other kinds proceed;
+            // the worker stops only when no kind has a model at all.
             if (generation == gen) store.deferJob(job, e.message ?: "模型未下载")
             currentLabel = null
-            false
-        } catch (e: Exception) {
+            availableKinds().isNotEmpty()
+        } catch (e: Throwable) {
+            if (e is InterruptedException) throw e
             if (generation == gen) {
                 store.finishJob(job, asset.mtimeMs, asset.sizeBytes, e.message ?: e.javaClass.simpleName)
             }

@@ -825,12 +825,22 @@ fun Application.reelisleModule(
             val activePage = page.filter { it.status == "active" }
             val hasMore = page.size > limit
             val items = activePage.take(limit).map { it.toDto() }
+            // Advance by rows actually consumed from the raw page, so a
+            // non-active row inside the page can never rewind the offset
+            // and duplicate items on the next page.
+            var consumed = 0
+            var taken = 0
+            for (row in page) {
+                if (taken >= limit) break
+                consumed++
+                if (row.status == "active") taken++
+            }
             call.respond(
                 ApiResponse(
                     data = AssetListDto(
                         items = items, limit = limit, offset = offset,
                         hasMore = hasMore,
-                        nextOffset = if (hasMore) offset + items.size else null,
+                        nextOffset = if (hasMore) offset + consumed else null,
                     ),
                 ),
             )
@@ -1419,6 +1429,15 @@ fun Application.reelisleModule(
                     coroutineScope {
                         val collector = launch {
                             repo.events.collect { event ->
+                                // Per-device events stay with their owner.
+                                if (event is LibraryEvent.TranscodeProgress &&
+                                    event.deviceId != null && event.deviceId != device?.id
+                                ) return@collect
+                                if ((event is LibraryEvent.DeviceRevoked &&
+                                        event.deviceId != device?.id) ||
+                                    (event is LibraryEvent.DeviceUpdated &&
+                                        event.deviceId != device?.id)
+                                ) return@collect
                                 val (name, data) = when (event) {
                                     is LibraryEvent.AssetUpdated -> "asset.updated" to """{"assetId":${event.assetId}}"""
                                     is LibraryEvent.AssetDeleted -> "asset.deleted" to """{"assetId":${event.assetId}}"""
@@ -1825,7 +1844,7 @@ class LanServer(private val repo: LibraryRepository) : LanController {
     @Volatile
     private var server: EmbeddedServer<*, *>? = null
     private val transcodeService = TranscodeService(repo).apply {
-        onUpdate = { job -> repo.notifyTranscodeProgress(job.jobId, job.progress, job.done) }
+        onUpdate = { job -> repo.notifyTranscodeProgress(job.jobId, job.progress, job.done, job.deviceId) }
     }
     private val runtime = LanRuntimeInfo()
     @Volatile

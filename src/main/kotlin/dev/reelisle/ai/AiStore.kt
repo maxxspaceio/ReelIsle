@@ -479,9 +479,12 @@ class AiStore(dataDir: Path) : AutoCloseable {
      */
     fun deferJob(job: AiJob, reason: String) = lock.withLock {
         exec(
+            // Deferred into the future so other kinds keep flowing
+            // instead of the missing-model kind head-of-line blocking.
             """UPDATE ai_jobs SET status='queued', attempts=MAX(0, attempts-1),
-                 last_error=?, next_attempt_at=0, updated_at=? WHERE asset_id=? AND kind=?""",
-            reason.take(300), System.currentTimeMillis(), job.assetId, job.kind,
+                 last_error=?, next_attempt_at=?, updated_at=? WHERE asset_id=? AND kind=?""",
+            reason.take(300), System.currentTimeMillis() + 60_000,
+            System.currentTimeMillis(), job.assetId, job.kind,
         )
     }
 

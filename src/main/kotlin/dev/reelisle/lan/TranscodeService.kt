@@ -423,8 +423,9 @@ class TranscodeService(
             ffmpegPath ?: dev.reelisle.core.ExternalTools.ffmpeg, "-hide_banner", "-nostdin", "-y",
             "-i", input.toString(),
             "-map", "0:v:0", "-map", "0:a?",
-            // Cap height per preset, keep aspect, even dimensions for yuv420p.
-            "-vf", "scale=w=-2:h='min(${preset.maxHeight},ih)'",
+            // Cap height per preset, keep aspect, BOTH dimensions even
+            // for yuv420p (odd source height < cap used to fail outright).
+            "-vf", "scale=w=-2:h='trunc(min(${preset.maxHeight},ih)/2)*2'",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", preset.crf.toString(),
             "-pix_fmt", "yuv420p", "-threads", threads.toString(),
         )
@@ -447,9 +448,25 @@ class TranscodeService(
         // Pause/cancel may have landed while ffmpeg was starting (no process
         // was registered for control() to kill): re-check now that it is.
         if (controlRequests.containsKey(jobId)) process.destroyForcibly()
+        // Watchdog: a hung ffmpeg must not block the single queue forever.
+        val timeoutMs = ((asset.durationMs ?: 0) * 4).coerceIn(600_000L, 6 * 3600_000L)
+        val watchdog = Thread {
+            try {
+                Thread.sleep(timeoutMs)
+                if (process.isAlive) process.destroyForcibly()
+            } catch (_: InterruptedException) {
+            }
+        }.apply { isDaemon = true; start() }
+        val stderrTail = ArrayDeque<String>()
         try {
             process.inputStream.bufferedReader().useLines { lines ->
                 for (line in lines) {
+                    if (!line.contains('=') || line.startsWith("frame=")) {
+                        if (line.isNotBlank()) {
+                            stderrTail.addLast(line.take(300))
+                            while (stderrTail.size > 12) stderrTail.removeFirst()
+                        }
+                    }
                     if (line.startsWith("out_time_us=") && durationUs != null) {
                         val us = line.substringAfter('=').trim().toLongOrNull()
                         if (us != null) {
@@ -468,7 +485,10 @@ class TranscodeService(
             }
             if (exit != 0 || !Files.isRegularFile(tmp) || Files.size(tmp) == 0L) {
                 Files.deleteIfExists(tmp)
-                throw IllegalStateException("ffmpeg 转码失败（退出码 $exit）")
+                val tail = stderrTail.takeLast(3).joinToString(" / ")
+                throw IllegalStateException(
+                    "ffmpeg 转码失败（退出码 $exit）" + if (tail.isBlank()) "" else "：$tail",
+                )
             }
             try {
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -484,6 +504,8 @@ class TranscodeService(
             if (process.isAlive) process.destroyForcibly()
             runCatching { Files.deleteIfExists(tmp) }
             throw e
+        } finally {
+            watchdog.interrupt()
         }
     }
 

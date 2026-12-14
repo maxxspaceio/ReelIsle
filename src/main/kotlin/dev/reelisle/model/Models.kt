@@ -119,7 +119,7 @@ sealed interface LibraryEvent {
     data object LibraryChanged : LibraryEvent
     data class DeviceRevoked(val deviceId: Long) : LibraryEvent
     data class DeviceUpdated(val deviceId: Long) : LibraryEvent
-    data class TranscodeProgress(val jobId: String, val progress: Double, val done: Boolean) : LibraryEvent
+    data class TranscodeProgress(val jobId: String, val progress: Double, val done: Boolean, val deviceId: Long? = null) : LibraryEvent
 }
 
 @Serializable
