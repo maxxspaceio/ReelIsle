@@ -211,6 +211,8 @@ class AppState(
     var assets by mutableStateOf<List<Asset>>(emptyList())
     var totalCount by mutableStateOf(0)
     var loading by mutableStateOf(false)
+    /** Last refresh failure; shown with retry instead of fake loading. */
+    var loadError by mutableStateOf<String?>(null)
     var message by mutableStateOf<String?>(null)
     var progressLabel by mutableStateOf<String?>(null)
     var progressFraction by mutableStateOf<Float?>(null)
@@ -899,13 +901,14 @@ class AppState(
                         }
                     }
                     lanRunning = lan.running; lanPort = lan.port; lanHttpsPort = lan.httpsPort
-                    loading = false
+                    loading = false; loadError = null
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     if (gen == refreshGeneration.get()) {
                         loading = false
-                        message = "加载失败：${e.message ?: e.javaClass.simpleName}"
+                        loadError = e.message ?: e.javaClass.simpleName
+                        message = "加载失败：$loadError"
                     }
                 }
             }

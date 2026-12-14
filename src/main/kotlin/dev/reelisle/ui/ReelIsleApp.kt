@@ -72,6 +72,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -239,7 +240,11 @@ fun ReelIsleApp(
         state.refresh()
     }
     LaunchedEffect(state.message) {
-        if (state.message != null) { delay(4200); state.message = null }
+        val msg = state.message
+        if (msg != null) {
+            val isError = listOf("失败", "错误", "无法", "不能", "异常").any { msg.contains(it) }
+            if (!isError) { delay(4200); if (state.message == msg) state.message = null }
+        }
     }
 
     ReelIsleTheme {
@@ -1274,10 +1279,29 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
         }
         Spacer(Modifier.height(10.dp))
 
-        if (!state.assetsBelongToActiveTab) {
+        if (!state.assetsBelongToActiveTab && state.loadError != null) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(32.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("加载失败", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(state.loadError ?: "", color = Muted, fontSize = 13.sp)
+                    Spacer(Modifier.height(14.dp))
+                    Button(onClick = { state.refresh() }, shape = RoundedCornerShape(10.dp)) {
+                        Text("重试")
+                    }
+                }
+            }
+        } else if (!state.assetsBelongToActiveTab) {
             // Tab switched / scope changed: never show the previous list.
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("加载中…", color = Muted, fontSize = 13.sp)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(Modifier.size(28.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("加载中…", color = Muted, fontSize = 13.sp)
+                }
             }
         } else if (state.roots.isEmpty()) {
             EmptyLibrary(state, Modifier.weight(1f))
@@ -1289,7 +1313,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
                     Text("换个筛选条件、清除搜索，或重新扫描根目录。", color = Muted, fontSize = 13.sp)
                     Spacer(Modifier.height(14.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { tab.query = ""; state.openLibrary("全部素材") }) {
+                        OutlinedButton(onClick = { tab.query = ""; tab.chip = "all" }) {
                             Text("清除筛选")
                         }
                         OutlinedButton(onClick = { state.rescanAll() }) {
@@ -1753,12 +1777,34 @@ private fun StatusBar(state: AppState) {
                 )
             }
             Spacer(Modifier.width(14.dp))
+            val msgIsError = state.message?.let { m ->
+                listOf("失败", "错误", "无法", "不能", "异常").any { m.contains(it) }
+            } == true
             Text(
                 state.progressLabel ?: state.aiCurrentLabel ?: state.message ?: "就绪",
-                color = if (state.progressLabel != null) BrandBright else Muted,
+                color = when {
+                    state.progressLabel != null -> BrandBright
+                    msgIsError && state.aiCurrentLabel == null -> MaterialTheme.colorScheme.error
+                    else -> Muted
+                },
                 fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (state.message != null && state.progressLabel == null &&
+                (state.message!!.contains("回收站") || state.message!!.contains("已移动") ||
+                    state.message!!.contains("移出相册"))
+            ) {
+                Text("撤销", color = BrandBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                        .clickable { state.undoLatest() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp))
+                Spacer(Modifier.width(6.dp))
+            }
+            if (msgIsError && state.progressLabel == null) {
+                Icon(Icons.Filled.Close, "关闭提示", tint = Muted,
+                    modifier = Modifier.size(15.dp).clickable { state.message = null })
+                Spacer(Modifier.width(10.dp))
+            }
             if (state.longTaskLabel != null || state.progressLabel != null) {
                 Text("取消任务", color = Warning, fontSize = 12.sp,
                     modifier = Modifier.clip(RoundedCornerShape(6.dp))
