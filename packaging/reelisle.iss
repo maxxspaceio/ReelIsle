@@ -150,12 +150,61 @@ begin
   Result := GetArrayLength(Codes);
 end;
 
+// CloseApplications only sends a close request, which ReelIsle treats
+// as minimise-to-tray: the process (and file locks) survive and the
+// overwrite can fail. Detect a running copy and really close it.
+function IsReelIsleRunning(): Boolean;
+var
+  ResultCode: Integer;
+  Lines: TArrayOfString;
+  TmpFile: String;
+  I: Integer;
+begin
+  Result := False;
+  TmpFile := ExpandConstant('{tmp}\\reelisle-tasklist.txt');
+  if Exec(ExpandConstant('{cmd}'),
+      '/C tasklist /FI "IMAGENAME eq ReelIsle.exe" /NH > "' + TmpFile + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if LoadStringsFromFile(TmpFile, Lines) then
+      for I := 0 to GetArrayLength(Lines) - 1 do
+        if Pos('ReelIsle.exe', Lines[I]) > 0 then
+          Result := True;
+  end;
+end;
+
+function CloseRunningReelIsle(): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  if not IsReelIsleRunning() then
+    Exit;
+  if not WizardSilent() then
+  begin
+    if MsgBox('ReelIsle 正在运行（可能在系统托盘中）。继续安装需要先关闭它，' +
+              '素材库与设置不会受影响。是否关闭并继续？',
+              mbConfirmation, MB_YESNO) = IDNO then
+    begin
+      Result := '已取消：请先退出 ReelIsle（托盘图标右键 → 退出），再运行本安装程序。';
+      Exit;
+    end;
+  end;
+  Exec('taskkill.exe', '/IM ReelIsle.exe /F', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode);
+  Sleep(800);
+  if IsReelIsleRunning() then
+    Result := '无法关闭正在运行的 ReelIsle。请先退出它（托盘图标右键 → 退出），再运行本安装程序。';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Codes: TArrayOfString;
   I, ResultCode: Integer;
 begin
-  Result := '';
+  Result := CloseRunningReelIsle();
+  if Result <> '' then
+    Exit;
   if FindOldMsiProductCodes(Codes) = 0 then
     Exit;
   if not WizardSilent() then

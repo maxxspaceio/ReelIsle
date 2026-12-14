@@ -47,6 +47,19 @@ fun main(args: Array<String>) {
     val dataDir = options.dataDir
     Files.createDirectories(dataDir)
 
+    // Single instance per data dir: a second copy would fight over the
+    // database, LAN ports and tray icon.
+    if (!acquireInstanceLock(dataDir)) {
+        System.err.println("ReelIsle 已在运行（数据目录 $dataDir），本次启动退出")
+        runCatching {
+            javax.swing.JOptionPane.showMessageDialog(
+                null, "ReelIsle 已在运行，请从系统托盘或任务栏打开。",
+                "ReelIsle", javax.swing.JOptionPane.INFORMATION_MESSAGE,
+            )
+        }
+        return
+    }
+
     val repo = createRepository(dataDir)
     val lan = createLanController(repo)
 
@@ -130,7 +143,10 @@ fun main(args: Array<String>) {
         // Here the PopupMenu and every MenuItem get an explicit
         // Chinese font (Microsoft YaHei UI / YaHei, SansSerif last).
         if (trayProbe.available) AwtTray(
-            onOpen = { windowVisible = true },
+            onOpen = {
+                windowVisible = true
+                windowState.isMinimized = false
+            },
             onExit = { exitApp() },
             onFailure = { reason ->
                 UiPrefs.trayAvailable = false
@@ -494,4 +510,25 @@ private fun loadTrayAwtImage(): java.awt.Image {
     g.fillPolygon(intArrayOf(14, 28, 38, 44, 52), intArrayOf(46, 22, 36, 28, 46), 5)
     g.dispose()
     return image
+}
+
+
+private var instanceLockChannel: java.nio.channels.FileChannel? = null
+
+private fun acquireInstanceLock(dataDir: Path): Boolean = try {
+    val channel = java.nio.channels.FileChannel.open(
+        dataDir.resolve(".instance.lock"),
+        java.nio.file.StandardOpenOption.CREATE,
+        java.nio.file.StandardOpenOption.WRITE,
+    )
+    val lock = channel.tryLock()
+    if (lock == null) {
+        channel.close()
+        false
+    } else {
+        instanceLockChannel = channel // held for process lifetime
+        true
+    }
+} catch (e: Exception) {
+    true // never block startup on lock infrastructure failure
 }
