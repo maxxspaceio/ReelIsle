@@ -11,6 +11,8 @@ import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -53,6 +55,8 @@ import androidx.compose.material.icons.filled.KeyboardDoubleArrowLeft
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -108,6 +112,9 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
@@ -164,6 +171,18 @@ fun AutoFocusTextField(
     )
 }
 
+enum class ResizeEdge { Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight }
+
+/** Window chrome callbacks supplied by Main (undecorated window). */
+class WindowControls(
+    val isMaximized: Boolean,
+    val onMinimize: () -> Unit,
+    val onToggleMaximize: () -> Unit,
+    val onClose: () -> Unit,
+    val onMove: (dxPx: Int, dyPx: Int) -> Unit,
+    val onResize: (edge: ResizeEdge, dxPx: Int, dyPx: Int) -> Unit,
+)
+
 @Composable
 fun ReelIsleApp(
     repo: LibraryRepository,
@@ -171,6 +190,7 @@ fun ReelIsleApp(
     windowVisible: Boolean = true,
     trayNotice: String? = null,
     focusClearNonce: Long = 0L,
+    windowControls: WindowControls? = null,
 ) {
     val scope = rememberCoroutineScope()
     val state = remember { AppState(repo, lan, scope) }
@@ -211,6 +231,7 @@ fun ReelIsleApp(
                     .onPreviewKeyEvent { event -> handleCtrlKey(state, event) }
                     .onKeyEvent { event -> handleKey(state, event) }
             ) {
+                if (windowControls != null) TitleBar(windowControls)
                 Row(Modifier.weight(1f).fillMaxWidth()) {
                     Sidebar(state)
                     Box(Modifier.width(1.dp).fillMaxHeight().background(Line))
@@ -238,6 +259,9 @@ fun ReelIsleApp(
                 }
                 StatusBar(state)
             }
+        }
+        if (windowControls != null && !windowControls.isMaximized) {
+            ResizeHandles(windowControls)
         }
         Dialogs(state)
         state.miniPlayerAsset?.let { mini ->
@@ -369,6 +393,125 @@ private fun Modifier.externalFileDropTarget(state: AppState): Modifier {
         },
         target = target,
     )
+}
+
+
+// ---------------------------------------------------------------- title bar
+
+/**
+ * In-app title bar replacing the OS one: logo + ReelIsle on the left,
+ * drag-to-move blank area (double-click toggles maximise), Windows-style
+ * minimise / maximise-restore / close buttons at the top-right.
+ */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun TitleBar(controls: WindowControls) {
+    Column(Modifier.fillMaxWidth().background(Panel)) {
+        Row(
+            Modifier.fillMaxWidth().height(42.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier.weight(1f).fillMaxHeight()
+                    .pointerInput(controls) {
+                        detectTapGestures(onDoubleTap = { controls.onToggleMaximize() })
+                    }
+                    .pointerInput(controls) {
+                        detectDragGestures { change, drag ->
+                            change.consume()
+                            controls.onMove(drag.x.toInt(), drag.y.toInt())
+                        }
+                    }
+                    .padding(start = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BrandLogo(22)
+                Spacer(Modifier.width(9.dp))
+                Text("ReelIsle", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+            WindowButton("最小化", hoverBg = Panel3, onClick = controls.onMinimize) {
+                Icon(Icons.Filled.Remove, "最小化", tint = Muted, modifier = Modifier.size(18.dp))
+            }
+            WindowButton(
+                if (controls.isMaximized) "还原" else "最大化",
+                hoverBg = Panel3, onClick = controls.onToggleMaximize,
+            ) {
+                if (controls.isMaximized) {
+                    Icon(Icons.Filled.ContentCopy, "还原", tint = Muted, modifier = Modifier.size(14.dp))
+                } else {
+                    Icon(Icons.Filled.CropSquare, "最大化", tint = Muted, modifier = Modifier.size(15.dp))
+                }
+            }
+            WindowButton("关闭", hoverBg = Color(0xFFE81123), onClick = controls.onClose) { hovered ->
+                Icon(
+                    Icons.Filled.Close, "关闭",
+                    tint = if (hovered) Color.White else Muted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Line))
+    }
+}
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun WindowButton(
+    label: String,
+    hoverBg: Color,
+    onClick: () -> Unit,
+    content: @Composable (hovered: Boolean) -> Unit,
+) {
+    var hovered by remember { mutableStateOf(false) }
+    Box(
+        Modifier.width(46.dp).fillMaxHeight()
+            .background(if (hovered) hoverBg else Color.Transparent)
+            .onPointerEvent(PointerEventType.Enter) { hovered = true }
+            .onPointerEvent(PointerEventType.Exit) { hovered = false }
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) { content(hovered) }
+}
+
+/** Invisible edge/corner strips so the undecorated window stays resizable. */
+@Composable
+private fun ResizeHandles(controls: WindowControls) {
+    Box(Modifier.fillMaxSize()) {
+        val edge = 6.dp
+        val corner = 14.dp
+        @Composable
+        fun handle(
+            modifier: Modifier,
+            resizeEdge: ResizeEdge,
+            cursor: Int,
+        ) {
+            Box(
+                modifier.pointerHoverIcon(PointerIcon(java.awt.Cursor.getPredefinedCursor(cursor)))
+                    .pointerInput(controls, resizeEdge) {
+                        detectDragGestures { change, drag ->
+                            change.consume()
+                            controls.onResize(resizeEdge, drag.x.toInt(), drag.y.toInt())
+                        }
+                    }
+            )
+        }
+        handle(Modifier.align(Alignment.CenterStart).width(edge).fillMaxHeight(),
+            ResizeEdge.Left, java.awt.Cursor.W_RESIZE_CURSOR)
+        handle(Modifier.align(Alignment.CenterEnd).width(edge).fillMaxHeight(),
+            ResizeEdge.Right, java.awt.Cursor.E_RESIZE_CURSOR)
+        handle(Modifier.align(Alignment.TopCenter).height(edge).fillMaxWidth(),
+            ResizeEdge.Top, java.awt.Cursor.N_RESIZE_CURSOR)
+        handle(Modifier.align(Alignment.BottomCenter).height(edge).fillMaxWidth(),
+            ResizeEdge.Bottom, java.awt.Cursor.S_RESIZE_CURSOR)
+        handle(Modifier.align(Alignment.TopStart).size(corner),
+            ResizeEdge.TopLeft, java.awt.Cursor.NW_RESIZE_CURSOR)
+        handle(Modifier.align(Alignment.TopEnd).size(corner),
+            ResizeEdge.TopRight, java.awt.Cursor.NE_RESIZE_CURSOR)
+        handle(Modifier.align(Alignment.BottomStart).size(corner),
+            ResizeEdge.BottomLeft, java.awt.Cursor.SW_RESIZE_CURSOR)
+        handle(Modifier.align(Alignment.BottomEnd).size(corner),
+            ResizeEdge.BottomRight, java.awt.Cursor.SE_RESIZE_CURSOR)
+    }
 }
 
 // ---------------------------------------------------------------- sidebar

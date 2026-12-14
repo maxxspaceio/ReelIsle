@@ -24,6 +24,9 @@ import androidx.compose.ui.window.rememberWindowState
 import dev.reelisle.data.createRepository
 import dev.reelisle.lan.createLanController
 import dev.reelisle.ui.ReelIsleApp
+import dev.reelisle.ui.ResizeEdge
+import dev.reelisle.ui.WindowControls
+import androidx.compose.ui.window.WindowPlacement
 import dev.reelisle.ui.UiPrefs
 import java.io.File
 import java.nio.file.Files
@@ -121,19 +124,25 @@ fun main(args: Array<String>) {
             },
         )
 
-        Window(
-            onCloseRequest = {
-                if (UiPrefs.effectiveCloseToTray) {
-                    trayNotice = if (lan.running) {
-                        "已最小化到托盘，局域网服务继续运行"
-                    } else {
-                        "已最小化到托盘（局域网服务未启动，未自动开启）"
-                    }
-                    windowVisible = false
+        fun closeWindow() {
+            if (UiPrefs.effectiveCloseToTray) {
+                trayNotice = if (lan.running) {
+                    "已最小化到托盘，局域网服务继续运行"
                 } else {
-                    exitApp()
+                    "已最小化到托盘（局域网服务未启动，未自动开启）"
                 }
-            },
+                windowVisible = false
+            } else {
+                exitApp()
+            }
+        }
+
+        Window(
+            onCloseRequest = { closeWindow() },
+            // No OS title bar: the app draws its own (logo + ReelIsle +
+            // minimise / maximise / close at the top-right).
+            undecorated = true,
+            resizable = true,
             title = "ReelIsle",
             icon = remember { loadBrandIcon("icons/icon-256.png")?.let { BitmapPainter(it) } },
             state = windowState,
@@ -157,6 +166,44 @@ fun main(args: Array<String>) {
                 windowVisible = windowVisible,
                 trayNotice = trayNotice,
                 focusClearNonce = focusClearNonce,
+                windowControls = WindowControls(
+                    isMaximized = windowState.placement == WindowPlacement.Maximized,
+                    onMinimize = { windowState.isMinimized = true },
+                    onToggleMaximize = {
+                        windowState.placement =
+                            if (windowState.placement == WindowPlacement.Maximized) {
+                                WindowPlacement.Floating
+                            } else {
+                                WindowPlacement.Maximized
+                            }
+                    },
+                    onClose = { closeWindow() },
+                    onMove = { dx, dy ->
+                        if (windowState.placement != WindowPlacement.Maximized) {
+                            window.setLocation(window.x + dx, window.y + dy)
+                        }
+                    },
+                    onResize = { edge, dx, dy ->
+                        if (windowState.placement != WindowPlacement.Maximized) {
+                            val b = window.bounds
+                            var x = b.x; var y = b.y; var w = b.width; var h = b.height
+                            when (edge) {
+                                ResizeEdge.Left -> { x += dx; w -= dx }
+                                ResizeEdge.Right -> w += dx
+                                ResizeEdge.Top -> { y += dy; h -= dy }
+                                ResizeEdge.Bottom -> h += dy
+                                ResizeEdge.TopLeft -> { x += dx; w -= dx; y += dy; h -= dy }
+                                ResizeEdge.TopRight -> { w += dx; y += dy; h -= dy }
+                                ResizeEdge.BottomLeft -> { x += dx; w -= dx; h += dy }
+                                ResizeEdge.BottomRight -> { w += dx; h += dy }
+                            }
+                            val minW = 960; val minH = 620
+                            if (w < minW) { if (edge.name.contains("Left")) x -= (minW - w); w = minW }
+                            if (h < minH) { if (edge.name.contains("Top")) y -= (minH - h); h = minH }
+                            window.setBounds(x, y, w, h)
+                        }
+                    },
+                ),
             )
         }
     }
