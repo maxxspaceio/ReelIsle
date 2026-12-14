@@ -564,11 +564,10 @@ class AppState(
     fun dropOnSmartFolder(ids: Collection<Long>, folder: SmartFolder) {
         if (ids.isEmpty()) return
         val idList = ids.distinct()
-        val rule = try {
-            kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                .decodeFromString(SmartRule.serializer(), folder.ruleJson)
-        } catch (e: Exception) { SmartRule() }
         io {
+            // Rule JSON is a v2 envelope; decode through the repository
+            // (decoding it as a bare SmartRule silently yields defaults).
+            val rule = repo.smartRule(folder.id) ?: SmartRule()
             val assetsById = idList.mapNotNull { repo.asset(it) }.associateBy { it.id }
             val targets = idList.mapNotNull { assetsById[it] }
             if (targets.isEmpty()) {

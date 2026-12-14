@@ -556,6 +556,18 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         if (Trash.isWindows) a.toString().equals(b.toString(), ignoreCase = true)
         else a == b
 
+    /** Reject paths inside ReelIsle's own cache/trash/tool/backup dirs:
+     *  originals must never land where cache cleanup can delete them. */
+    private fun guardInternalDir(path: Path, what: String) {
+        val real = realPathOf(path.toAbsolutePath().normalize())
+        val dataReal = realPathOf(dataDir)
+        for (cache in listOf("thumbs", "previews", "frames", "trash", "tools", "backups", "transcode-cache", "ai-models")) {
+            if (pathStartsWith(real, dataReal.resolve(cache))) {
+                throw IllegalArgumentException("$what 不能位于 ReelIsle 内部目录内：$path")
+            }
+        }
+    }
+
     /**
      * Adds a root after alias/overlap validation (audit #4): the same
      * real directory returns the existing root; a root that is an
@@ -575,11 +587,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 "根目录不能包含 ReelIsle 数据目录：$normalized",
             )
         }
-        for (cache in listOf("thumbs", "previews", "frames", "trash")) {
-            if (pathStartsWith(real, dataReal.resolve(cache))) {
-                throw IllegalArgumentException("根目录不能位于缓存目录内：$normalized")
-            }
-        }
+        guardInternalDir(normalized, "根目录")
         val root = lock.withLock {
             val existingRoots = query(
                 "SELECT id, abs_path FROM roots WHERE library_id=1",
@@ -2151,6 +2159,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         assetIds: Collection<Long>, targetDir: Path, actor: String,
     ): OperationRecord {
         val target = targetDir.toAbsolutePath().normalize()
+        guardInternalDir(target, "移动目标")
         try {
             Files.createDirectories(target)
         } catch (e: Exception) {
@@ -4156,8 +4165,13 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         lock.withLock {
             val keeper = assetsByIdsLocked(listOf(keeperId)).firstOrNull()
                 ?: throw IllegalArgumentException("保留项不存在")
+            require(keeper.status == "active") { "保留项已不在库中（回收站/失效），不能合并到它" }
             val loserAssets = assetsByIdsLocked(losers)
+            require(loserAssets.size == losers.size) { "有副本已不存在，请刷新重复列表" }
             require(loserAssets.all { it.status == "active" }) { "副本状态已变化，请刷新重复列表" }
+            require(loserAssets.all { java.nio.file.Files.isRegularFile(java.nio.file.Path.of(it.absolutePath)) }) {
+                "有副本文件已消失，请先重新扫描再合并"
+            }
             val mergedTags = (keeper.tags + loserAssets.flatMap { it.tags }).distinctBy { it.lowercase() }
             val mergedRating = maxOf(keeper.rating, loserAssets.maxOfOrNull { it.rating } ?: 0)
             val mergedFavorite = keeper.favorite || loserAssets.any { it.favorite }
@@ -4165,6 +4179,8 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                 ?: loserAssets.firstNotNullOfOrNull { it.colorLabel }
             val mergedCaption = keeper.caption
                 ?: loserAssets.firstNotNullOfOrNull { it.caption }
+            val mergedTakenOverride = keeper.takenAtOverrideMs
+                ?: loserAssets.firstNotNullOfOrNull { it.takenAtOverrideMs }
             val before = buildJsonObject {
                 put("tags", tagsJson(keeper.tags)); put("rating", keeper.rating)
                 put("favorite", keeper.favorite); put("colorLabel", keeper.colorLabel)
@@ -4177,13 +4193,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     mergedRating, mergedFavorite, mergedColor,
                     System.currentTimeMillis(), keeper.id,
                 )
-                if (mergedCaption != keeper.caption) {
+                if (mergedCaption != keeper.caption || mergedTakenOverride != keeper.takenAtOverrideMs) {
                     exec(
                         """INSERT INTO asset_user_meta(asset_id, caption, taken_at_override_ms, updated_at)
                            VALUES(?, ?, ?, ?)
                            ON CONFLICT(asset_id) DO UPDATE SET caption=excluded.caption,
+                             taken_at_override_ms=excluded.taken_at_override_ms,
                              updated_at=excluded.updated_at""",
-                        keeper.id, mergedCaption, keeper.takenAtOverrideMs,
+                        keeper.id, mergedCaption, mergedTakenOverride,
                         System.currentTimeMillis(),
                     )
                     refreshFts(keeper.id)
@@ -4347,6 +4364,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         require(!samePath(real, dataReal) && !pathStartsWith(dataReal, real)) {
             "根目录不能包含 ReelIsle 数据目录"
         }
+        guardInternalDir(normalized, "根目录")
         val root = lock.withLock {
             val others = query(
                 "SELECT id, abs_path FROM roots WHERE library_id=1 AND id<>?",
