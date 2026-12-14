@@ -35,19 +35,102 @@ jobs:
             }
             exit 1
           }
-      - name: Package MSI and EXE
+      - name: Package MSI and app image
         shell: pwsh
         run: |
-          .\gradlew.bat packageMsi packageExe --console=plain 2>&1 | Tee-Object -FilePath package.log
+          .\gradlew.bat packageMsi createDistributable --console=plain 2>&1 | Tee-Object -FilePath package.log
           if ($LASTEXITCODE -ne 0) {
             $tail = (Get-Content package.log -Tail 60) -join "%0A"
             Write-Host "::error title=Gradle package failed::$tail"
             exit 1
           }
+          $appExe = "build/compose/binaries/main/app/ReelIsle/ReelIsle.exe"
+          if (-not (Test-Path $appExe)) {
+            Write-Host "::error title=App image missing::$appExe not found"
+            Get-ChildItem -Recurse build/compose/binaries -Depth 4 | ForEach-Object { Write-Host $_.FullName }
+            exit 1
+          }
+      # EXE installer is Inno Setup over the app image: fixed AppId +
+      # ignoreversion file overwrite, so the same version (or a downgrade)
+      # reinstalls directly over an existing copy, unlike WiX/MSI.
+      - name: Package EXE with Inno Setup
+        shell: pwsh
+        run: |
+          $versionLine = .\gradlew.bat -q verifyPackagingConfig --console=plain |
+            Where-Object { $_ -match '^REELISLE_VERSION=' } | Select-Object -First 1
+          if (-not $versionLine) { Write-Host "::error title=Version not found::verifyPackagingConfig printed no REELISLE_VERSION"; exit 1 }
+          $version = ($versionLine -split '=', 2)[1].Trim()
+          Write-Host "PACKAGE_VERSION $version"
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            foreach ($candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 7\ISCC.exe")) {
+              if (Test-Path $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Host
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          Write-Host "ISCC $iscc"
+          & $iscc "/DAppVersion=$version" packaging\reelisle.iss
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Inno Setup failed::iscc exit $LASTEXITCODE"; exit 1 }
+          $exe = Get-ChildItem build/installer/*.exe | Select-Object -First 1
+          if (-not $exe -or $exe.Name -ne "ReelIsle-$version.exe") {
+            Write-Host "::error title=EXE name mismatch::expected ReelIsle-$version.exe, got $($exe.Name)"
+            exit 1
+          }
+      # Real install smoke test on the runner: MSI install -> EXE install
+      # must migrate (remove the MSI entry, single uninstall entry) ->
+      # same-version EXE reinstall must overwrite in place (still single
+      # entry) -> uninstall removes everything. User data dir is outside
+      # the install dir and is not touched.
+      - name: Installer smoke test (migration + same-version overwrite)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-ReelIsleEntries {
+            @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+                             'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+              ForEach-Object { Get-ItemProperty $_.PSPath } |
+              Where-Object { $_.DisplayName -eq 'ReelIsle' })
+          }
+          function Assert-Entries($expected, $stage) {
+            $entries = Get-ReelIsleEntries
+            Write-Host "SMOKE $stage entries=$($entries.Count) expected=$expected"
+            $entries | ForEach-Object { Write-Host "SMOKE entry $($_.DisplayVersion) $($_.UninstallString)" }
+            if ($entries.Count -ne $expected) { throw "SMOKE FAIL $stage : $($entries.Count) uninstall entries, expected $expected" }
+          }
+          $msi = (Get-ChildItem build/compose/binaries/main/msi/*.msi | Select-Object -First 1).FullName
+          $exe = (Get-ChildItem build/installer/*.exe | Select-Object -First 1).FullName
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\ReelIsle'
+          Write-Host "SMOKE installing MSI $msi"
+          $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "SMOKE FAIL MSI install exit $($p.ExitCode)" }
+          Assert-Entries 1 'after MSI install'
+          Write-Host "SMOKE installing EXE over MSI (migration) $exe"
+          $p = Start-Process $exe -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "SMOKE FAIL EXE migration install exit $($p.ExitCode)" }
+          Assert-Entries 1 'after EXE migration'
+          if (-not (Test-Path (Join-Path $installDir 'ReelIsle.exe'))) { throw 'SMOKE FAIL ReelIsle.exe missing after migration' }
+          Write-Host 'SMOKE reinstalling same EXE version (overwrite)'
+          $p = Start-Process $exe -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "SMOKE FAIL same-version reinstall exit $($p.ExitCode)" }
+          Assert-Entries 1 'after same-version reinstall'
+          Write-Host 'SMOKE uninstalling'
+          $unins = Join-Path $installDir 'unins000.exe'
+          Start-Process $unins -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait
+          for ($i = 0; $i -lt 60 -and (Test-Path (Join-Path $installDir 'ReelIsle.exe')); $i++) { Start-Sleep 1 }
+          Assert-Entries 0 'after uninstall'
+          if (Test-Path (Join-Path $installDir 'ReelIsle.exe')) { throw 'SMOKE FAIL ReelIsle.exe still present after uninstall' }
+          Write-Host 'SMOKE OK'
       - name: Package size report
         shell: pwsh
         run: |
-          Get-ChildItem build/compose/binaries/main/msi/*.msi, build/compose/binaries/main/exe/*.exe |
+          Get-ChildItem build/compose/binaries/main/msi/*.msi, build/installer/*.exe |
             ForEach-Object { Write-Host ("PACKAGE {0} {1} bytes ({2:N2} MiB)" -f $_.Name, $_.Length, ($_.Length/1MB)) }
           Get-ChildItem build/stripped/*.jar -ErrorAction SilentlyContinue |
             ForEach-Object { Write-Host ("STRIPPED {0} {1} bytes" -f $_.Name, $_.Length) }
@@ -58,4 +141,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: reelisle-windows-exe
-          path: build/compose/binaries/main/exe/*.exe
+          path: build/installer/*.exe

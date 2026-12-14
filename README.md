@@ -38,22 +38,32 @@ ffmpeg/ffprobe 与许可文件到数据目录）。
 
 ## Windows 打包
 
-jpackage 只能在宿主系统打包，Windows MSI / EXE 必须在 Windows 上构建：
+jpackage 只能在宿主系统打包，Windows 安装包必须在 Windows 上构建：
 
 ```powershell
-.\gradlew.bat packageMsi packageExe
+.\gradlew.bat packageMsi createDistributable
+iscc /DAppVersion=0.1.68 packaging\reelisle.iss
 ```
 
 或使用仓库内 GitHub Actions workflow（`.github/workflows/windows-package.yml`，
-windows-latest）。产物在 `build/compose/binaries/main/`。
+windows-latest）。MSI 产物在 `build/compose/binaries/main/msi/`，
+EXE 产物在 `build/installer/`。
 
 版本为 `0.1.<git commit 数>`（可用 `-PreelisleVersion=x.y.z` 覆盖），
-安装包文件名与应用内「设置 → 关于」显示一致。Windows 升级 UUID 已固定，
-新版 EXE/MSI 可直接覆盖安装升级，无需先卸载，数据目录不受影响；
-降级安装（装比已装更旧的版本）会被 Windows Installer 阻止并提示。
-注意：2026-12-14 之前的旧包未固定升级 UUID（每构建随机），
-无法被新包识别升级，装新版前需在「设置 → 应用」里手动卸载旧版一次，
-之后永久可覆盖升级。
+安装包文件名与应用内「设置 → 关于」显示一致。
+
+- **EXE（主推）**：Inno Setup 打包，固定 AppId + 直接覆盖文件，
+  同版本重装、新版升级、降级覆盖都可以直接装，无需先卸载，
+  只保留一份卸载项。安装到 `%LOCALAPPDATA%\Programs\ReelIsle`（免管理员），
+  数据目录 `%USERPROFILE%\.reelisle` 不受安装/卸载影响。
+- **MSI**：jpackage/WiX，升级 UUID 已固定、版本随 commit 递增，
+  新版可覆盖升级；但同版本重装/降级仍受 Windows Installer 规则限制
+  （降级会被阻止并提示），这是 MSI 机制本身决定的。
+- 两种包不要混装：装 EXE 时若检测到 MSI 版 ReelIsle，会先提示
+  （静默安装时自动）卸载旧 MSI 程序再继续，避免双份安装；
+  反之 MSI 不会移除 EXE 版。2026-12-14 之前的旧 0.1.0 包
+  （随机升级 UUID）同样会被 EXE 安装程序检测并迁移卸载，
+  无需手动卸载；库与设置始终保留。
 
 ## 局域网与手机端
 

@@ -169,7 +169,11 @@ compose.desktop {
     application {
         mainClass = "dev.reelisle.MainKt"
         nativeDistributions {
-            targetFormats(TargetFormat.Msi, TargetFormat.Exe)
+            // MSI via jpackage; the EXE installer is Inno Setup
+            // (packaging/reelisle.iss over the createDistributable app
+            // image) because WiX/MSI cannot reinstall the same version,
+            // while Inno overwrites files under a fixed AppId.
+            targetFormats(TargetFormat.Msi)
             packageName = "ReelIsle"
             packageVersion = appVersion
             description = "ReelIsle local image and video manager"
@@ -183,7 +187,6 @@ compose.desktop {
                 // Never change this value (see windowsUpgradeUuid above).
                 upgradeUuid = windowsUpgradeUuid
                 msiPackageVersion = appVersion
-                exePackageVersion = appVersion
                 iconFile.set(project.file("packaging/reelisle.ico"))
             }
             macOS {
