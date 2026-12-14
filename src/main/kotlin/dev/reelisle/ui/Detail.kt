@@ -95,6 +95,7 @@ import java.io.File
 fun DetailPanel(state: AppState, asset: Asset) {
     var preview by remember(asset.id, asset.mtimeMs) { mutableStateOf<File?>(null) }
     var meta by remember(asset.id) { mutableStateOf<AssetMeta?>(null) }
+    var metaLoaded by remember(asset.id) { mutableStateOf(false) }
     var newTag by remember(asset.id) { mutableStateOf("") }
     var caption by remember(asset.id, asset.caption) { mutableStateOf(asset.caption ?: "") }
     var albumIds by remember(asset.id, state.albums) { mutableStateOf<Set<Long>>(emptySet()) }
@@ -111,14 +112,23 @@ fun DetailPanel(state: AppState, asset: Asset) {
             val metaValue = try { state.repo.assetMeta(asset.id) } catch (e: Exception) { null }
             previewFile to metaValue
         }
-        preview = p; meta = m
+        preview = p; meta = m; metaLoaded = true
     }
     val imageFile = preview ?: if (asset.mediaType != "video") File(asset.absolutePath) else null
 
     Column(
         Modifier.width(320.dp).fillMaxHeight().background(Panel)
-            .verticalScroll(rememberScrollState()).padding(16.dp)
+            .verticalScroll(androidx.compose.runtime.key(asset.id) { rememberScrollState() }, reverseScrolling = false).padding(16.dp)
     ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("详情", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = Muted, modifier = Modifier.weight(1f))
+            IconButton(onClick = { state.detailDismissedId = asset.id },
+                modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Filled.Close, "关闭详情面板", tint = Muted, modifier = Modifier.size(18.dp))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
         Box(
             Modifier.fillMaxWidth().aspectRatio(asset.aspect().coerceIn(0.7f, 1.8f))
                 .clip(RoundedCornerShape(12.dp)).background(Panel3)
@@ -157,7 +167,7 @@ fun DetailPanel(state: AppState, asset: Asset) {
             Icon(
                 if (asset.favorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                 "收藏",
-                tint = if (asset.favorite) Color(0xFFFF6B81) else Muted,
+                tint = if (asset.favorite) Color(0xFFE5484D) else Muted,
                 modifier = Modifier.size(24.dp).clickable { state.setFavorite(listOf(asset.id), !asset.favorite) },
             )
         }
@@ -171,7 +181,7 @@ fun DetailPanel(state: AppState, asset: Asset) {
                     Modifier.size(22.dp).clip(CircleShape).background(color)
                         .border(
                             if (asset.colorLabel == name) 2.dp else 1.dp,
-                            if (asset.colorLabel == name) Color.White else Line,
+                            if (asset.colorLabel == name) MaterialTheme.colorScheme.onSurface else Line,
                             CircleShape,
                         )
                         .clickable { state.setColor(listOf(asset.id), if (asset.colorLabel == name) null else name) }
@@ -214,7 +224,7 @@ fun DetailPanel(state: AppState, asset: Asset) {
                 modifier = Modifier.weight(1f).trackTextFocus(state),
             )
             Spacer(Modifier.width(8.dp))
-            Button(onClick = { state.addTag(listOf(asset.id), newTag); newTag = "" }, shape = RoundedCornerShape(9.dp)) {
+            Button(onClick = { state.addTag(listOf(asset.id), newTag); newTag = "" }, enabled = newTag.isNotBlank(), shape = RoundedCornerShape(9.dp)) {
                 Text("添加")
             }
         }
@@ -229,11 +239,13 @@ fun DetailPanel(state: AppState, asset: Asset) {
             modifier = Modifier.fillMaxWidth().trackTextFocus(state),
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("只保存在索引里，不改原文件；可撤销。", color = Faint, fontSize = 11.sp,
+            Text(if (caption != (asset.caption ?: "")) "说明已修改，未保存" else "只保存在索引里，不改原文件；可撤销。",
+                color = if (caption != (asset.caption ?: "")) Warning else Faint, fontSize = 11.sp,
                 modifier = Modifier.weight(1f))
-            TextButton(onClick = {
-                state.setCaption(listOf(asset.id), caption.trim().ifEmpty { null })
-            }) { Text("保存说明", fontSize = 12.sp) }
+            TextButton(
+                onClick = { state.setCaption(listOf(asset.id), caption.trim().ifEmpty { null }) },
+                enabled = caption != (asset.caption ?: ""),
+            ) { Text("保存说明", fontSize = 12.sp) }
         }
         Spacer(Modifier.height(12.dp))
         Text("相册", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -242,7 +254,13 @@ fun DetailPanel(state: AppState, asset: Asset) {
             Text("暂无相册，在侧栏「相册」新建后可加入。", color = Faint, fontSize = 12.sp)
         } else {
             state.albums.forEach { album ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable {
+                        if (album.id in albumIds) state.removeFromAlbum(album.id, listOf(asset.id))
+                        else state.addToAlbum(album.id, listOf(asset.id))
+                    }.padding(horizontal = 4.dp),
+                ) {
                     androidx.compose.material3.Checkbox(
                         checked = album.id in albumIds,
                         onCheckedChange = { checked ->
@@ -366,7 +384,6 @@ fun DetailPanel(state: AppState, asset: Asset) {
         MetaRow("添加日期", fmtDate(asset.addedAt))
         val m = meta
         if (m != null) {
-            m.takenAtMs?.let { MetaRow("拍摄时间", fmtDate(it)) }
             val camera = listOfNotNull(m.cameraMake, m.cameraModel).joinToString(" ").trim()
             if (camera.isNotBlank()) MetaRow("相机", camera)
             m.lens?.let { MetaRow("镜头", it) }
@@ -378,7 +395,8 @@ fun DetailPanel(state: AppState, asset: Asset) {
             m.fps?.let { MetaRow("帧率", "%.1f fps".format(it)) }
             m.bitrate?.let { MetaRow("码率", fmtBytes(it) + "/s") }
         } else {
-            Text("无可用 EXIF / 媒体元数据", color = Faint, fontSize = 12.sp)
+            Text(if (metaLoaded) "无可用 EXIF / 媒体元数据" else "元数据加载中…",
+                color = Faint, fontSize = 12.sp)
         }
         Spacer(Modifier.height(18.dp))
 

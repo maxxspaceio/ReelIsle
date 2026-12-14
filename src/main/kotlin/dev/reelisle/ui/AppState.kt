@@ -216,6 +216,8 @@ class AppState(
     var progressFraction by mutableStateOf<Float?>(null)
 
     var confirm by mutableStateOf<ConfirmReq?>(null)
+    /** Asset whose detail panel the user closed; reopened on selection change. */
+    var detailDismissedId by mutableStateOf<Long?>(null)
     var prompt by mutableStateOf<PromptReq?>(null)
     var showCommandPalette by mutableStateOf(false)
     var viewerAsset by mutableStateOf<Asset?>(null)
@@ -512,6 +514,7 @@ class AppState(
         val next = if (idx < 0) 0 else (idx + delta).coerceIn(0, assets.size - 1)
         val asset = assets[next]
         tab.focusedId = asset.id
+        if (detailDismissedId != asset.id) detailDismissedId = null
         if (!extendSelection) {
             tab.anchorId = asset.id
             tab.selection = setOf(asset.id)
@@ -1452,6 +1455,7 @@ class AppState(
 
     fun openAsset(asset: Asset, startMs: Long = 0L) {
         tab.focusedId = asset.id
+        if (detailDismissedId != asset.id) detailDismissedId = null
         if (asset.mediaType == "video") {
             viewerAsset = null
             playerStartMs = startMs

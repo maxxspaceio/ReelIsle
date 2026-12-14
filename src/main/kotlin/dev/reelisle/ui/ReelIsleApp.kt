@@ -12,6 +12,10 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Column
@@ -248,8 +252,13 @@ fun ReelIsleApp(
                     .onKeyEvent { event -> handleKey(state, event) }
             ) {
                 if (windowControls != null) TitleBar(windowControls)
-                Row(Modifier.weight(1f).fillMaxWidth()) {
-                    Sidebar(state)
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val narrow = maxWidth < 1100.dp
+                Row(Modifier.fillMaxSize()) {
+                    // Narrow windows force the icon rail (preference untouched)
+                    // and the detail panel becomes an overlay drawer, so the
+                    // main area never gets squeezed below usability.
+                    Sidebar(state, forceCollapsed = narrow)
                     Box(Modifier.width(1.dp).fillMaxHeight().background(Line))
                     // External file drop only on the main area, never the sidebar.
                     Column(Modifier.weight(1f).fillMaxHeight().externalFileDropTarget(state)) {
@@ -265,13 +274,28 @@ fun ReelIsleApp(
                             Page.Space -> SpacePage(state, Modifier.weight(1f))
                         }
                     }
-                    if (tab.page == Page.Library) {
+                    if (tab.page == Page.Library && !narrow) {
                         val focused = state.focusedAsset()
-                        if (focused != null && tab.selection.size <= 1) {
+                        if (focused != null && tab.selection.size <= 1 &&
+                            state.detailDismissedId != focused.id
+                        ) {
                             Box(Modifier.width(1.dp).fillMaxHeight().background(Line))
                             DetailPanel(state, focused)
                         }
                     }
+                }
+                if (narrow && tab.page == Page.Library) {
+                    val focused = state.focusedAsset()
+                    if (focused != null && tab.selection.size <= 1 &&
+                        state.detailDismissedId != focused.id
+                    ) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
+                            Surface(shadowElevation = 16.dp, color = Panel) {
+                                DetailPanel(state, focused)
+                            }
+                        }
+                    }
+                }
                 }
                 StatusBar(state)
             }
@@ -329,6 +353,9 @@ private fun handleKey(state: AppState, event: androidx.compose.ui.input.key.KeyE
     val ratingKeys = listOf(Key.One, Key.Two, Key.Three, Key.Four, Key.Five)
     val extend = event.isShiftPressed
     return when {
+        event.key == Key.Escape && focused != null && state.detailDismissedId != focused.id -> {
+            state.detailDismissedId = focused.id; true
+        }
         event.key == Key.DirectionLeft -> { state.moveFocus(-1, extend); true }
         event.key == Key.DirectionRight -> { state.moveFocus(1, extend); true }
         event.key == Key.DirectionUp -> { state.moveFocus(-state.gridColumns, extend); true }
@@ -568,8 +595,8 @@ private fun RowOverflowMenu(items: List<Triple<String, Boolean, () -> Unit>>) {
 }
 
 @Composable
-private fun Sidebar(state: AppState) {
-    if (state.sidebarCollapsed) {
+private fun Sidebar(state: AppState, forceCollapsed: Boolean = false) {
+    if (state.sidebarCollapsed || forceCollapsed) {
         CollapsedSidebar(state)
         return
     }
@@ -1059,11 +1086,11 @@ private fun TabBar(state: AppState) {
                     .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(t.title, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Text(t.title, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp),
                     color = if (active) MaterialTheme.colorScheme.onSurface else Muted,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
                 Text(
-                    if (t.pinned) "📌" else "📍",
+                    if (t.pinned) "📌" else "◇",
                     fontSize = 10.sp,
                     color = if (t.pinned) BrandBright else Faint,
                     modifier = Modifier.clip(RoundedCornerShape(4.dp))
@@ -1096,11 +1123,11 @@ private fun TabBar(state: AppState) {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SearchField(state: AppState, query: String, onQueryChange: (String) -> Unit) {
+private fun SearchField(state: AppState, query: String, modifier: Modifier = Modifier, onQueryChange: (String) -> Unit) {
     var focused by remember { mutableStateOf(false) }
     RailTooltip("搜索语法：tag:旅行 -tag:旧 rating:>=4 type:video album:名 date:2026") {
         Row(
-            Modifier.width(300.dp).height(40.dp)
+            modifier.widthIn(min = 180.dp, max = 320.dp).height(40.dp)
                 .clip(RoundedCornerShape(50))
                 .background(Panel2)
                 .border(1.dp, if (focused) BrandBright else Line, RoundedCornerShape(50))
@@ -1205,7 +1232,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
                     color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
-            SearchField(state, tab.query) { tab.query = it }
+            SearchField(state, tab.query, Modifier.weight(1f)) { tab.query = it }
             Spacer(Modifier.width(10.dp))
             Pill("瀑布流", tab.masonry) { tab.masonry = true }
             Spacer(Modifier.width(6.dp))
@@ -1320,7 +1347,7 @@ private fun HoverPreview(state: AppState) {
     Box(Modifier.fillMaxSize().padding(18.dp), contentAlignment = Alignment.BottomEnd) {
         Surface(
             shape = RoundedCornerShape(14.dp), color = Panel2, shadowElevation = 14.dp,
-            modifier = Modifier.width(440.dp).border(1.dp, Line, RoundedCornerShape(14.dp)),
+            modifier = Modifier.width(340.dp).border(1.dp, Line, RoundedCornerShape(14.dp)),
         ) {
             Column {
                 val file = preview ?: File(asset.absolutePath)
@@ -1450,16 +1477,17 @@ private fun EmptyLibrary(state: AppState, modifier: Modifier) {
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun BatchBar(state: AppState) {
     val tab = state.tab
     val ids = tab.selection.toList()
-    Row(
+    FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)
             .clip(RoundedCornerShape(12.dp)).background(Panel2)
             .border(1.dp, Line, RoundedCornerShape(12.dp))
             .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.Center,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("已选 ${ids.size} 个（当前视图「${tab.title}」共 ${state.assets.size} 个）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
@@ -1486,7 +1514,6 @@ private fun BatchBar(state: AppState) {
         TextButton(onClick = { state.batchMove(ids) }) { Text("移动") }
         TextButton(onClick = { state.showBatchRename = true }) { Text("重命名") }
         TextButton(onClick = { state.askDelete(ids) }) { Text("删除", color = MaterialTheme.colorScheme.error) }
-        Spacer(Modifier.weight(1f))
         TextButton(onClick = { tab.selection = emptySet() }) { Text("取消选择") }
     }
 }
