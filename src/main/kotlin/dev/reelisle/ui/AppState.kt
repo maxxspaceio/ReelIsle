@@ -198,7 +198,12 @@ class AppState(
     var pendingRestorePath by mutableStateOf<String?>(null)
     var toolStatuses by mutableStateOf<List<dev.reelisle.core.ToolStatus>>(emptyList())
     var showShortcutHelp by mutableStateOf(false)
-    var sidebarCollapsed by mutableStateOf(false)
+    var sidebarCollapsed by mutableStateOf(UiPrefs.sidebarCollapsed)
+
+    fun toggleSidebar() {
+        sidebarCollapsed = !sidebarCollapsed
+        UiPrefs.updateSidebarCollapsed(sidebarCollapsed)
+    }
     var longTaskLabel by mutableStateOf<String?>(null)
     @Volatile var toolDownloadCancelled = false
     var devices by mutableStateOf<List<DeviceInfo>>(emptyList())

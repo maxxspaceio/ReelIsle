@@ -29,6 +29,7 @@ object UiPrefs {
     var themeMode by mutableStateOf(ThemeMode.Light)
     var densityDp by mutableFloatStateOf(210f)
     var closeToTray by mutableStateOf(true)
+    var sidebarCollapsed by mutableStateOf(false)
 
     /**
      * Whether the system tray actually works here (set by Main after
@@ -55,6 +56,7 @@ object UiPrefs {
             } catch (e: Exception) { /* defaults */ }
             densityDp = props.getProperty("densityDp")?.toFloatOrNull()?.coerceIn(120f, 360f) ?: 210f
             closeToTray = props.getProperty("closeToTray")?.toBooleanStrictOrNull() ?: true
+            sidebarCollapsed = props.getProperty("sidebarCollapsed")?.toBooleanStrictOrNull() ?: false
             themeMode = props.getProperty("themeMode")?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.Light
         }
     }
@@ -74,6 +76,11 @@ object UiPrefs {
     fun updateThemeMode(value: ThemeMode) {
         themeMode = value
         put("themeMode", value.name)
+    }
+
+    fun updateSidebarCollapsed(value: Boolean) {
+        sidebarCollapsed = value
+        put("sidebarCollapsed", value.toString())
     }
 
     fun updateCloseToTray(value: Boolean) {

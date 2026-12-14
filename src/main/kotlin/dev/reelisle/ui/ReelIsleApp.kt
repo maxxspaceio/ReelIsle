@@ -1,6 +1,7 @@
 package dev.reelisle.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -48,6 +49,8 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.KeyboardDoubleArrowLeft
+import androidx.compose.material.icons.filled.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -372,22 +375,21 @@ private fun Modifier.externalFileDropTarget(state: AppState): Modifier {
 
 @Composable
 private fun Sidebar(state: AppState) {
+    if (state.sidebarCollapsed) {
+        CollapsedSidebar(state)
+        return
+    }
     val tab = state.tab
-    Column(Modifier.width(if (state.sidebarCollapsed) 64.dp else 232.dp).fillMaxHeight().background(Panel)) {
-        Row(Modifier.padding(start = 16.dp, top = 18.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.width(232.dp).fillMaxHeight().background(Panel)) {
+        Row(Modifier.padding(start = 16.dp, end = 6.dp, top = 14.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             BrandLogo(34)
-            if (!state.sidebarCollapsed) {
-                Spacer(Modifier.width(10.dp))
-                Text("ReelIsle", fontSize = 17.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(10.dp))
+            Text("ReelIsle", fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f))
+            IconButton(onClick = { state.toggleSidebar() }, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Filled.KeyboardDoubleArrowLeft, "收起侧边栏", tint = Muted,
+                    modifier = Modifier.size(22.dp))
             }
-            Text(
-                if (state.sidebarCollapsed) "»" else "«",
-                color = Muted, fontSize = 15.sp,
-                modifier = Modifier.clip(RoundedCornerShape(6.dp))
-                    .clickable { state.sidebarCollapsed = !state.sidebarCollapsed }
-                    .padding(horizontal = 7.dp, vertical = 4.dp),
-            )
         }
 
         LazyColumn(Modifier.weight(1f)) {
@@ -660,6 +662,172 @@ private fun Sidebar(state: AppState) {
             Icon(Icons.Filled.Add, null, Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
             Text("添加文件夹")
+        }
+    }
+}
+
+
+/**
+ * Collapsed sidebar: a pure icon rail (60dp). No text labels at all —
+ * names live in tooltips; albums / saved views show a first-letter
+ * badge. (Previously the full text sidebar was squeezed into 64dp,
+ * wrapping every label vertically.)
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RailTooltip(text: String, content: @Composable () -> Unit) {
+    TooltipArea(
+        tooltip = {
+            Surface(shape = RoundedCornerShape(6.dp), color = Panel3, shadowElevation = 4.dp) {
+                Text(text, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+            }
+        },
+        delayMillis = 350,
+        content = content,
+    )
+}
+
+@Composable
+private fun RailIcon(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
+    RailTooltip(label) {
+        Box(
+            Modifier.size(44.dp).clip(RoundedCornerShape(10.dp))
+                .background(if (selected) BrandSoft else Color.Transparent)
+                .clickable { onClick() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, label, tint = if (selected) BrandBright else Muted,
+                modifier = Modifier.size(21.dp))
+        }
+    }
+}
+
+@Composable
+private fun RailBadge(text: String, label: String, selected: Boolean, onClick: () -> Unit) {
+    RailTooltip(label) {
+        Box(
+            Modifier.size(44.dp).clip(RoundedCornerShape(10.dp))
+                .background(if (selected) BrandSoft else Color.Transparent)
+                .clickable { onClick() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier.size(28.dp).clip(CircleShape).background(Panel2),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text.take(1), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    color = if (selected) BrandBright else Muted, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsedSidebar(state: AppState) {
+    val tab = state.tab
+    Column(
+        Modifier.width(60.dp).fillMaxHeight().background(Panel),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Spacer(Modifier.height(12.dp))
+        BrandLogo(32)
+        Spacer(Modifier.height(6.dp))
+        RailTooltip("展开侧边栏") {
+            IconButton(onClick = { state.toggleSidebar() }, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Filled.KeyboardDoubleArrowRight, "展开侧边栏", tint = Muted,
+                    modifier = Modifier.size(22.dp))
+            }
+        }
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            item {
+                RailIcon(Icons.Filled.PhotoLibrary, "全部素材",
+                    tab.page == Page.Library && tab.tag == null && tab.rootId == null && tab.smartId == null && tab.chip == "all") {
+                    state.openLibrary("全部素材")
+                }
+                RailIcon(Icons.Filled.PhotoLibrary, "图片", tab.page == Page.Library && tab.chip == "image") {
+                    state.openLibrary("图片", chip = "image")
+                }
+                RailIcon(Icons.Filled.Movie, "视频", tab.page == Page.Library && tab.chip == "video") {
+                    state.openLibrary("视频", chip = "video")
+                }
+                RailIcon(Icons.Filled.Favorite, "收藏", tab.page == Page.Library && tab.chip == "favorite") {
+                    state.openLibrary("收藏", chip = "favorite")
+                }
+                RailIcon(Icons.Filled.ContentCopy, "重复", tab.page == Page.Duplicates) {
+                    state.openPage(Page.Duplicates, "重复")
+                }
+                RailIcon(Icons.Filled.Devices, "局域网", tab.page == Page.Lan) {
+                    state.openPage(Page.Lan, "局域网")
+                }
+                RailIcon(Icons.Filled.AutoAwesome, "AI 分类建议", tab.page == Page.AiReview) {
+                    if (!state.aiEnabled || state.modelInstalled.values.none { it }) {
+                        state.openPage(Page.Settings, "设置")
+                    } else {
+                        state.openPage(Page.AiReview, "AI 分类建议")
+                        state.refreshAiState()
+                    }
+                }
+                RailIcon(Icons.Filled.People, "人物", tab.page == Page.People) {
+                    state.openPage(Page.People, "人物")
+                    state.refreshAiState()
+                }
+            }
+            items(state.albums, key = { "rail-album-${it.id}" }) { album ->
+                Box(Modifier.assetDropTarget { ids -> state.dropOnAlbum(ids, album) }) {
+                    RailBadge(album.name, "相册 · ${album.name}（${album.count}）",
+                        tab.albumId == album.id && tab.page == Page.Library) {
+                        state.openLibrary("相册 · ${album.name}", albumId = album.id)
+                    }
+                }
+            }
+            items(state.smartFolders, key = { "rail-smart-${it.id}" }) { folder ->
+                Box(Modifier.assetDropTarget { ids -> state.dropOnSmartFolder(ids, folder) }) {
+                    RailBadge(folder.name, "保存视图 · ${folder.name}",
+                        tab.smartId == folder.id && tab.page == Page.Library) {
+                        state.openLibrary(folder.name, smartId = folder.id, sort = folder.sort, layout = folder.layout)
+                    }
+                }
+            }
+            items(state.tags, key = { "rail-tag-${it.id}" }) { tag ->
+                Box(Modifier.assetDropTarget { ids -> state.dropOnTag(ids, tag.name) }) {
+                    RailBadge(tag.name, "标签 · ${tag.name}（${tag.count}）",
+                        tab.page == Page.Library && tab.tag == tag.name) {
+                        state.openLibrary("标签 · ${tag.name}", tag = tag.name)
+                    }
+                }
+            }
+            items(state.roots, key = { "rail-root-${it.id}" }) { root ->
+                RailIcon(Icons.Filled.Folder, root.displayName,
+                    tab.rootId == root.id && tab.page == Page.Library) {
+                    state.openLibrary(root.displayName, rootId = root.id)
+                }
+            }
+            item {
+                RailIcon(Icons.Filled.Folder, "空间分布", tab.page == Page.Space) {
+                    state.openPage(Page.Space, "空间分布")
+                    state.loadStorage()
+                }
+                RailIcon(Icons.Filled.History, "操作记录", tab.page == Page.Operations) {
+                    state.openPage(Page.Operations, "操作记录")
+                }
+                RailIcon(Icons.Filled.Settings, "设置", tab.page == Page.Settings) {
+                    state.openPage(Page.Settings, "设置")
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+        RailTooltip("添加文件夹") {
+            Box(
+                Modifier.padding(bottom = 12.dp).size(44.dp).clip(RoundedCornerShape(10.dp))
+                    .background(BrandSoft).clickable { state.addFolder() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Add, "添加文件夹", tint = BrandBright, modifier = Modifier.size(21.dp))
+            }
         }
     }
 }
