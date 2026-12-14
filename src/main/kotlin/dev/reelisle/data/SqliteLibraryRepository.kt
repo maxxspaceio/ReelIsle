@@ -429,6 +429,12 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         query(sql, args, mapper).firstOrNull()
 
     private fun insert(sql: String, vararg args: Any?): Long {
+        // INSERT ... ON CONFLICT DO UPDATE ... RETURNING id: the returned
+        // id is authoritative. last_insert_rowid() is stale (previous
+        // insert's rowid) when the conflict path updates instead.
+        if (sql.contains("RETURNING", ignoreCase = true)) {
+            return queryOne(sql, args.toList()) { it.getLong(0) } ?: -1L
+        }
         exec(sql, *args)
         return queryOne("SELECT last_insert_rowid()") { it.getLong(0) } ?: -1L
     }
