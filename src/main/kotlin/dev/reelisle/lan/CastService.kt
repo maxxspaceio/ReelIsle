@@ -62,7 +62,6 @@ internal data class SsdpHit(val location: String, val sourceIp: String?)
  * source. Responses are capped at 256 KiB and redirects are never followed.
  */
 class CastService {
-    companion object { const val MAX_LINKS = 256 }
     private val links = ConcurrentHashMap<String, CastLink>()
     private val random = SecureRandom()
     private val discoverLock = Any()
@@ -341,6 +340,7 @@ class CastService {
     companion object {
         /** Description / SOAP responses larger than this are rejected unread. */
         const val MAX_RESPONSE_BYTES = 256 * 1024
+        const val MAX_LINKS = 256
         const val MIN_SEARCH_INTERVAL_MS = 5_000L
         const val MAX_DESCRIPTION_FETCHES = 32
 
