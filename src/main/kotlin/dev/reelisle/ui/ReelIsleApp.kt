@@ -10,6 +10,7 @@ import androidx.compose.foundation.draganddrop.dragAndDropSource
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -92,6 +93,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.DragAndDropTransferAction
@@ -120,6 +122,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1065,6 +1068,56 @@ private fun TabBar(state: AppState) {
     }
 }
 
+/**
+ * Single-line search box, 40dp tall. The Material OutlinedTextField
+ * wrapped the long placeholder onto two lines and grew to ~64dp;
+ * this fixed-height field keeps placeholder and input on one line
+ * (ellipsis-truncated) and moves the syntax hint into a tooltip.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SearchField(state: AppState, query: String, onQueryChange: (String) -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    RailTooltip("搜索语法：tag:旅行 -tag:旧 rating:>=4 type:video album:名 date:2026") {
+        Row(
+            Modifier.width(300.dp).height(40.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Panel2)
+                .border(1.dp, if (focused) BrandBright else Line, RoundedCornerShape(50))
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.Search, null, tint = Muted, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.weight(1f)) {
+                if (query.isEmpty()) {
+                    Text(
+                        "搜索文件名 / 说明 / 标签",
+                        color = Faint, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { onQueryChange(it.replace("\n", "").replace("\r", "")) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Ink, fontSize = 13.sp),
+                    cursorBrush = SolidColor(BrandBright),
+                    modifier = Modifier.fillMaxWidth()
+                        .onFocusChanged { focused = it.isFocused }
+                        .trackTextFocus(state),
+                )
+            }
+            if (query.isNotEmpty()) {
+                Icon(
+                    Icons.Filled.Close, "清除搜索", tint = Muted,
+                    modifier = Modifier.size(16.dp).clickable { onQueryChange("") },
+                )
+            }
+        }
+    }
+}
+
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun LibraryPage(state: AppState, modifier: Modifier) {
@@ -1132,15 +1185,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
                     color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
-            OutlinedTextField(
-                value = tab.query,
-                onValueChange = { tab.query = it },
-                placeholder = { Text("搜索文件名/说明/标签；语法 tag:旅行 rating:>=4", fontSize = 13.sp) },
-                leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(17.dp)) },
-                singleLine = true,
-                shape = RoundedCornerShape(50),
-                modifier = Modifier.width(300.dp).trackTextFocus(state),
-            )
+            SearchField(state, tab.query) { tab.query = it }
             Spacer(Modifier.width(10.dp))
             Pill("瀑布流", tab.masonry) { tab.masonry = true }
             Spacer(Modifier.width(6.dp))
