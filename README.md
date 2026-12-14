@@ -46,24 +46,22 @@ iscc /DAppVersion=0.1.68 packaging\reelisle.iss
 ```
 
 或使用仓库内 GitHub Actions workflow（`.github/workflows/windows-package.yml`，
-windows-latest）。MSI 产物在 `build/compose/binaries/main/msi/`，
-EXE 产物在 `build/installer/`。
+windows-latest）。只发布 EXE，产物在 `build/installer/`；
+MSI 不再发布（CI 里仅构建作旧版迁移冒烟的测试夹具，不上传）。
 
 版本为 `0.1.<git commit 数>`（可用 `-PreelisleVersion=x.y.z` 覆盖），
 安装包文件名与应用内「设置 → 关于」显示一致。
 
-- **EXE（主推）**：Inno Setup 打包，固定 AppId + 直接覆盖文件，
+- **EXE（唯一发布包）**：Inno Setup 打包，固定 AppId + 直接覆盖文件，
   同版本重装、新版升级、降级覆盖都可以直接装，无需先卸载，
   只保留一份卸载项。安装到 `%LOCALAPPDATA%\Programs\ReelIsle`（免管理员），
   数据目录 `%USERPROFILE%\.reelisle` 不受安装/卸载影响。
-- **MSI**：jpackage/WiX，升级 UUID 已固定、版本随 commit 递增，
-  新版可覆盖升级；但同版本重装/降级仍受 Windows Installer 规则限制
-  （降级会被阻止并提示），这是 MSI 机制本身决定的。
-- 两种包不要混装：装 EXE 时若检测到 MSI 版 ReelIsle，会先提示
-  （静默安装时自动）卸载旧 MSI 程序再继续，避免双份安装；
-  反之 MSI 不会移除 EXE 版。2026-12-14 之前的旧 0.1.0 包
-  （随机升级 UUID）同样会被 EXE 安装程序检测并迁移卸载，
-  无需手动卸载；库与设置始终保留。
+- **MSI 已停发**：消费级应用迭代频繁，MSI 的企业部署/事务回滚优势用不上，
+  且同版本重装/降级受 Windows Installer 规则限制、与 EXE 混装还会双份安装。
+  代码里保留的固定升级 UUID 仅供 CI 构建迁移测试夹具。
+- 装 EXE 时若检测到旧 MSI 版 ReelIsle（包括 2026-12-14 之前的
+  0.1.0 随机 UUID 包），会先提示（静默安装时自动）卸载旧 MSI 程序
+  再继续，避免双份安装，无需手动卸载；库与设置始终保留。
 
 ## 局域网与手机端
 

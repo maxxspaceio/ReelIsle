@@ -35,7 +35,12 @@ jobs:
             }
             exit 1
           }
-      - name: Package MSI and app image
+      # Only the EXE is shipped. The MSI is built solely as a fixture for
+      # the old-MSI migration smoke test below and is never uploaded:
+      # shipping both would invite double installs (MSI cannot remove an
+      # Inno install), and MSI's enterprise/rollback strengths do not
+      # matter for this consumer app.
+      - name: Package app image (MSI fixture for migration test only)
         shell: pwsh
         run: |
           .\gradlew.bat packageMsi createDistributable --console=plain 2>&1 | Tee-Object -FilePath package.log
@@ -130,14 +135,10 @@ jobs:
       - name: Package size report
         shell: pwsh
         run: |
-          Get-ChildItem build/compose/binaries/main/msi/*.msi, build/installer/*.exe |
+          Get-ChildItem build/installer/*.exe |
             ForEach-Object { Write-Host ("PACKAGE {0} {1} bytes ({2:N2} MiB)" -f $_.Name, $_.Length, ($_.Length/1MB)) }
           Get-ChildItem build/stripped/*.jar -ErrorAction SilentlyContinue |
             ForEach-Object { Write-Host ("STRIPPED {0} {1} bytes" -f $_.Name, $_.Length) }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: reelisle-windows-msi
-          path: build/compose/binaries/main/msi/*.msi
       - uses: actions/upload-artifact@v4
         with:
           name: reelisle-windows-exe
