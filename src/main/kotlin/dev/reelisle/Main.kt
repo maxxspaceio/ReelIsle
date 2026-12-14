@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path as UiPath
 import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.res.loadImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.isTraySupported
@@ -134,6 +135,7 @@ fun main(args: Array<String>) {
                 }
             },
             title = "映屿 ReelIsle",
+            icon = remember { loadBrandIcon("icons/icon-256.png")?.let { BitmapPainter(it) } },
             state = windowState,
             visible = windowVisible,
         ) {
@@ -221,12 +223,21 @@ private fun parseArgs(args: Array<String>): Options {
 }
 
 
-/** Simple generated tray icon: brand rounded square with a white island peak. */
+/** Brand icon from bundled resources (双帧映屿 logo); null if missing. */
+private fun loadBrandIcon(resource: String): ImageBitmap? = try {
+    Thread.currentThread().contextClassLoader.getResourceAsStream(resource)
+        ?.buffered()?.use { loadImageBitmap(it) }
+} catch (e: Throwable) {
+    null
+}
+
 private fun makeTrayIconBitmap(): ImageBitmap {
+    loadBrandIcon("icons/tray-64.png")?.let { return it }
+    // Fallback: coral rounded square with a white island peak.
     val size = 64
     val bitmap = ImageBitmap(size, size)
     val canvas = Canvas(bitmap)
-    val bg = Paint().apply { color = Color(0xFF0E7C86); isAntiAlias = true }
+    val bg = Paint().apply { color = Color(0xFFF4513C); isAntiAlias = true }
     canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), 14f, 14f, bg)
     val fg = Paint().apply { color = Color.White; isAntiAlias = true }
     val peak = UiPath().apply {

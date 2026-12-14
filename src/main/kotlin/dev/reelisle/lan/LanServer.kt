@@ -1642,10 +1642,10 @@ private fun contentTypeFor(ext: String): ContentType =
 
 private val PLACEHOLDER_SVG = """
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <rect width="256" height="256" fill="#12262b"/>
-  <circle cx="176" cy="72" r="26" fill="#0E7C86"/>
-  <path d="M28 196 L104 116 L150 162 L182 132 L230 196 Z" fill="#1d454d"/>
-  <path d="M28 216 q28-14 57 0 t57 0 t57 0" fill="none" stroke="#0E7C86" stroke-width="7" stroke-linecap="round"/>
+  <rect width="256" height="256" fill="#2A1A17"/>
+  <circle cx="176" cy="72" r="26" fill="#F4513C"/>
+  <path d="M28 196 L104 116 L150 162 L182 132 L230 196 Z" fill="#5C2A20"/>
+  <path d="M28 216 q28-14 57 0 t57 0 t57 0" fill="none" stroke="#F4513C" stroke-width="7" stroke-linecap="round"/>
 </svg>
 """.trimIndent().toByteArray(Charsets.UTF_8)
 

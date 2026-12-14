@@ -82,6 +82,13 @@ compose.desktop {
             windows {
                 menuGroup = "ReelIsle"
                 perUserInstall = true
+                iconFile.set(project.file("packaging/reelisle.ico"))
+            }
+            macOS {
+                iconFile.set(project.file("packaging/reelisle.icns"))
+            }
+            linux {
+                iconFile.set(project.file("src/main/resources/icons/icon-256.png"))
             }
         }
     }

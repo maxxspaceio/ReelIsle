@@ -1,14 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#0E7C86"/>
-      <stop offset="1" stop-color="#0a4d55"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="112" fill="url(#sea)"/>
-  <circle cx="348" cy="142" r="52" fill="#f4e3b2"/>
-  <path d="M64 344 L208 200 L292 284 L352 224 L448 344 Z" fill="#e8f0f1"/>
-  <path d="M64 344 L208 200 L256 248 L176 344 Z" fill="#b9d4d8"/>
-  <path d="M56 392 q50-26 100 0 t100 0 t100 0 t100 0" fill="none" stroke="#ffffff" stroke-width="17" stroke-linecap="round" opacity="0.92"/>
-  <path d="M96 440 q50-26 100 0 t100 0 t100 0" fill="none" stroke="#9fd3d9" stroke-width="15" stroke-linecap="round" opacity="0.75"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect x="0" y="0" width="1024" height="1024" rx="224" fill="#F4513C"/>
+  <rect x="322" y="218" width="500" height="500" rx="64" fill="#FFD6CC"/>
+  <rect x="202" y="302" width="500" height="500" rx="64" fill="#FFFFFF"/>
+  <circle cx="560" cy="470" r="42" fill="#FFC53D"/>
+  <polygon points="452,452 622,712 282,712" fill="#F4513C"/>
+  <polygon points="428,568 428,656 512,612" fill="#FFFFFF"/>
 </svg>

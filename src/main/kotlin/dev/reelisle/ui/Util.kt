@@ -1,13 +1,17 @@
 package dev.reelisle.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.loadImageBitmap
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -53,6 +57,26 @@ fun Asset.aspect(): Float {
     val w = width ?: 0
     val h = height ?: 0
     return if (w > 0 && h > 0) (w.toFloat() / h.toFloat()).coerceIn(0.45f, 2.4f) else 1.25f
+}
+
+/** 双帧映屿 brand logo from bundled resources. */
+@Composable
+fun BrandLogo(sizeDp: Int, modifier: Modifier = Modifier) {
+    val bitmap = remember {
+        try {
+            Thread.currentThread().contextClassLoader.getResourceAsStream("icons/icon-256.png")
+                ?.buffered()?.use { loadImageBitmap(it) }
+        } catch (e: Throwable) { null }
+    }
+    if (bitmap != null) {
+        Image(bitmap, contentDescription = "映屿 ReelIsle",
+            modifier = modifier.size(sizeDp.dp).clip(RoundedCornerShape((sizeDp * 0.24f).dp)))
+    } else {
+        Box(modifier.size(sizeDp.dp).clip(RoundedCornerShape((sizeDp * 0.24f).dp)).background(Brand),
+            contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Text("屿", color = Color.White, fontSize = (sizeDp * 0.5f).sp, fontWeight = FontWeight.Bold)
+        }
+    }
 }
 
 @Composable

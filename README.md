@@ -10,7 +10,7 @@ Clean-room 原创实现：只参考 Piko 的交互模式与技术选型，不含
 
 ## 技术栈
 
-Kotlin 2.5 · Compose Multiplatform Desktop 1.13 · Material 3（主色 `#0E7C86`）·
+Kotlin 2.5 · Compose Multiplatform Desktop 1.13 · Material 3（主色珊瑚红 `#F4513C`（双帧映屿 logo））·
 MediaMP 0.6 / libmpv · Coil 3.7 · AndroidX SQLite bundled 2.7.1（WAL / FTS5）·
 Ktor Server 3.6.2（Netty + SSE）· 手机 PWA · ONNX Runtime 1.23.2（本地 AI）· Gradle 9.3.1 / jpackage
 
