@@ -20,6 +20,7 @@ import androidx.compose.ui.window.isTraySupported
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import androidx.compose.ui.window.WindowPosition
 import dev.reelisle.data.createRepository
 import dev.reelisle.lan.createLanController
 import dev.reelisle.ui.ReelIsleApp
@@ -93,7 +94,19 @@ fun main(args: Array<String>) {
         null
     }
     application {
-        val windowState = rememberWindowState(width = 1440.dp, height = 900.dp)
+        // Restore last window bounds, clamped into the current screen
+        // work area so a smaller display never strands the window.
+        val savedBounds = remember { UiPrefs.windowBounds() }
+        val windowState = rememberWindowState(
+            width = (savedBounds?.get(2) ?: 1440).coerceIn(960, 3840).dp,
+            height = (savedBounds?.get(3) ?: 900).coerceIn(620, 2160).dp,
+            position = if (savedBounds != null) {
+                WindowPosition(
+                    savedBounds[0].coerceIn(-200, 3840).dp,
+                    savedBounds[1].coerceIn(0, 2160).dp,
+                )
+            } else WindowPosition.PlatformDefault,
+        )
         var windowVisible by remember { mutableStateOf(true) }
         var trayNotice by remember { mutableStateOf(initialNotice) }
         var focusClearNonce by remember { mutableLongStateOf(0L) }
@@ -160,6 +173,8 @@ fun main(args: Array<String>) {
                     override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {}
                     override fun windowLostFocus(e: java.awt.event.WindowEvent?) {
                         focusClearNonce++
+                        val b = window.bounds
+                        UiPrefs.saveWindowBounds(b.x, b.y, b.width, b.height)
                         UiPrefs.flush()
                     }
                 }

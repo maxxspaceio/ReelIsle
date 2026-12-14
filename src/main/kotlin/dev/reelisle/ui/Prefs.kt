@@ -88,6 +88,15 @@ object UiPrefs {
         put("closeToTray", value.toString())
     }
 
+    /** Saved window bounds "x,y,w,h" or null on first run. */
+    fun windowBounds(): IntArray? =
+        get("windowBounds")?.split(",")?.mapNotNull { it.trim().toIntOrNull() }
+            ?.takeIf { it.size == 4 }?.toIntArray()
+
+    fun saveWindowBounds(x: Int, y: Int, w: Int, h: Int) {
+        if (w >= 960 && h >= 620) put("windowBounds", "$x,$y,$w,$h")
+    }
+
     /** Effective behaviour: close-to-tray only when a tray really exists. */
     val effectiveCloseToTray: Boolean get() = closeToTray && trayAvailable
 
