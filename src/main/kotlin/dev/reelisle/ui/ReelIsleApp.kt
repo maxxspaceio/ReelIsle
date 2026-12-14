@@ -524,11 +524,13 @@ private fun Sidebar(state: AppState) {
     }
     val tab = state.tab
     Column(Modifier.width(232.dp).fillMaxHeight().background(Panel)) {
-        Row(Modifier.padding(start = 16.dp, end = 6.dp, top = 14.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            BrandLogo(34)
-            Spacer(Modifier.width(10.dp))
-            Text("ReelIsle", fontSize = 17.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f))
+        // Brand lives in the title bar only; the sidebar top row just
+        // carries the collapse toggle at its right edge.
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(Modifier.weight(1f))
             IconButton(onClick = { state.toggleSidebar() }, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.Filled.KeyboardDoubleArrowLeft, "收起侧边栏", tint = Muted,
                     modifier = Modifier.size(22.dp))
@@ -872,8 +874,6 @@ private fun CollapsedSidebar(state: AppState) {
         Modifier.width(60.dp).fillMaxHeight().background(Panel),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.height(12.dp))
-        BrandLogo(32)
         Spacer(Modifier.height(6.dp))
         RailTooltip("展开侧边栏") {
             IconButton(onClick = { state.toggleSidebar() }, modifier = Modifier.size(40.dp)) {
@@ -1351,7 +1351,7 @@ private fun EmptyLibrary(state: AppState, modifier: Modifier) {
             Text("把素材收进你的岛", fontSize = 22.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
             Text(
-                "添加一个或多个文件夹，映屿只建立索引、不复制原文件。之后就能浏览、打标、查重，手机也能在局域网里看。",
+                "添加一个或多个文件夹，ReelIsle 只建立索引、不复制原文件。之后就能浏览、打标、查重，手机也能在局域网里看。",
                 color = Muted, fontSize = 13.sp,
             )
             Spacer(Modifier.height(20.dp))
@@ -1699,7 +1699,7 @@ private fun Dialogs(state: AppState) {
         )
     }
     if (state.showBatchRename) {
-        var template by remember { mutableStateOf("映屿-{n}") }
+        var template by remember { mutableStateOf("ReelIsle-{n}") }
         AlertDialog(
             onDismissRequest = { state.showBatchRename = false },
             title = { Text("批量重命名 ${state.tab.selection.size} 个素材") },

@@ -339,7 +339,7 @@ fun DetailPanel(state: AppState, asset: Asset) {
                 state.prompt = PromptReq(
                     "修改拍摄日期", "日期时间（yyyy-MM-dd HH:mm）",
                     current.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")),
-                    hint = "只改映屿索引并标注，rescan 不丢；不改原文件 EXIF。可撤销。",
+                    hint = "只改 ReelIsle 索引并标注，rescan 不丢；不改原文件 EXIF。可撤销。",
                 ) { value ->
                     val parsed = runCatching {
                         java.time.LocalDateTime.parse(

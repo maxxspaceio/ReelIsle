@@ -658,7 +658,7 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
         state.loadHealthAndCaches()
     }
     Column(modifier) {
-        PageHeader("设置", "库与备份 · 工具 · 本地 AI · 外观与行为。原文件不会被映屿复制或上传。")
+        PageHeader("设置", "库与备份 · 工具 · 本地 AI · 外观与行为。原文件不会被 ReelIsle 复制或上传。")
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),

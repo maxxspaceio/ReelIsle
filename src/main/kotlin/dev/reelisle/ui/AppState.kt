@@ -1069,7 +1069,7 @@ class AppState(
     fun removeRoot(root: RootFolder) {
         confirm = ConfirmReq(
             "移除根目录",
-            "将「${root.displayName}」移出映屿？只删除索引，不删除原文件；其标签等整理数据会一并移除。",
+            "将「${root.displayName}」移出 ReelIsle？只删除索引，不删除原文件；其标签等整理数据会一并移除。",
             "移除",
         ) { io { repo.removeRoot(root.id); withContext(Dispatchers.Main) { message = "已移除根目录「${root.displayName}」" }; refresh() } }
     }
@@ -2122,7 +2122,7 @@ class AppState(
         ) {
             io {
                 repo.stageRestore(java.nio.file.Path.of(backup.path))
-                withContext(Dispatchers.Main) { message = "已安排恢复，重启映屿后生效" }
+                withContext(Dispatchers.Main) { message = "已安排恢复，重启 ReelIsle 后生效" }
                 loadHealthAndCaches()
             }
         }
@@ -2144,7 +2144,7 @@ class AppState(
         confirm = ConfirmReq(
             "下载 FFmpeg",
             "下载 FFmpeg ${spec.version}（约 ${spec.bytes / 1024 / 1024} MB，${spec.license}）" +
-                "到映屿数据目录 tools/？支持断点续传与 SHA-256 校验；" +
+                "到 ReelIsle 数据目录 tools/？支持断点续传与 SHA-256 校验；" +
                 "只安装 ffmpeg/ffprobe 与许可文件。缺失时视频封面、转码与部分格式预览不可用。",
             "开始下载",
         ) {
