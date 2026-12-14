@@ -1,4 +1,5 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import java.util.UUID
 import java.util.zip.ZipFile
 
 plugins {
@@ -56,7 +57,7 @@ run {
     require(major <= 255 && minor <= 255 && patch <= 65535) {
         "ReelIsle version exceeds MSI field limits (255/255/65535): $appVersion"
     }
-    require(runCatching { java.util.UUID.fromString(windowsUpgradeUuid) }.isSuccess) {
+    require(runCatching { UUID.fromString(windowsUpgradeUuid) }.isSuccess) {
         "windowsUpgradeUuid is not a valid UUID: $windowsUpgradeUuid"
     }
 }
