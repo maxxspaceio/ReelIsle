@@ -220,6 +220,7 @@ class AppState(
     var confirm by mutableStateOf<ConfirmReq?>(null)
     /** Asset whose detail panel the user closed; reopened on selection change. */
     var detailDismissedId by mutableStateOf<Long?>(null)
+    var searchFocusNonce by mutableStateOf(0L)
     var prompt by mutableStateOf<PromptReq?>(null)
     var showCommandPalette by mutableStateOf(false)
     var viewerAsset by mutableStateOf<Asset?>(null)

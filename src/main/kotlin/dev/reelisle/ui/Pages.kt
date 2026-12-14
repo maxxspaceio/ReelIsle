@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -661,62 +662,10 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
     Column(modifier) {
         PageHeader("设置", "库与备份 · 工具 · 本地 AI · 外观与行为。原文件不会被 ReelIsle 复制或上传。")
         LazyColumn(
-            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
+            Modifier.weight(1f).widthIn(max = 920.dp).fillMaxWidth()
+                .align(Alignment.CenterHorizontally).padding(horizontal = 22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            item { SettingsGroupLabel("库与备份") }
-            item {
-                Card(Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Settings, null, tint = BrandBright, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Text("库统计", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    StatRow("素材总数", "${state.totalCount}")
-                    StatRow("根目录", "${state.roots.size} 个（在线 ${state.roots.count { it.status != "offline" }}）")
-                    StatRow("标签", "${state.tags.size} 个")
-                    StatRow("智能文件夹 / 保存视图", "${state.smartFolders.size} 个")
-                    StatRow("相册", "${state.albums.size} 个")
-                    StatRow("标签分组", "${state.tagGroups.size} 个")
-                    StatRow("数据目录", state.repo.dataDir.toString())
-                    StatRow("索引与缓存占用", stats?.let { "${fmtBytes(it.first)} · ${it.second} 个文件" } ?: "计算中…")
-                    Spacer(Modifier.height(14.dp))
-                    OutlinedButton(onClick = { state.rescanAll() }, shape = RoundedCornerShape(10.dp)) {
-                        Icon(Icons.Filled.Refresh, null, Modifier.size(15.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("重新扫描全部根目录")
-                    }
-                }
-            }
-            item {
-                Card(Modifier.fillMaxWidth()) {
-                    Text("元数据备份", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "导出标签、评分、收藏与智能文件夹为 JSON；换电脑或重建库时可按路径导入恢复。原文件备份仍需你自己完成。",
-                        color = Muted, fontSize = 13.sp,
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = { state.exportMetadata() }, shape = RoundedCornerShape(10.dp)) {
-                            Icon(Icons.Filled.Download, null, Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("导出元数据 JSON")
-                        }
-                        OutlinedButton(onClick = { state.importMetadata() }, shape = RoundedCornerShape(10.dp)) {
-                            Icon(Icons.Filled.Upload, null, Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("导入元数据 JSON")
-                        }
-                    }
-                }
-            }
-            item { HealthCacheBackupCard(state) }
-            item { SettingsGroupLabel("工具") }
-            item { FfmpegCard(state) }
-            item { SettingsGroupLabel("本地 AI") }
-            item { AiSettingsCard(state) }
             item { SettingsGroupLabel("外观与行为") }
             item {
                 Card(Modifier.fillMaxWidth()) {
@@ -757,21 +706,106 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                         )
                     }
                     Spacer(Modifier.height(16.dp))
-                    Text("网格密度（列宽 ${UiPrefs.densityDp.toInt()}dp，也可 Ctrl+滚轮调节）", fontSize = 14.sp)
-                    androidx.compose.material3.Slider(
-                        value = UiPrefs.densityDp,
-                        onValueChange = { UiPrefs.updateDensity(it) },
-                        valueRange = 120f..360f,
-                        modifier = Modifier.fillMaxWidth(),
+                    Text(
+                        "网格密度（瀑布流列宽 ${UiPrefs.densityDp.toInt()}dp · 网格约 ${(UiPrefs.densityDp * 0.9f).toInt()}dp，也可 Ctrl+滚轮调节）",
+                        fontSize = 14.sp,
                     )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("小", color = Faint, fontSize = 12.sp)
+                        androidx.compose.material3.Slider(
+                            value = UiPrefs.densityDp,
+                            onValueChange = { UiPrefs.updateDensity(it) },
+                            valueRange = 120f..360f,
+                            steps = 23,
+                            colors = androidx.compose.material3.SliderDefaults.colors(
+                                thumbColor = BrandBright,
+                                activeTrackColor = BrandSoft,
+                                inactiveTrackColor = Panel3,
+                            ),
+                            modifier = Modifier.width(420.dp).padding(horizontal = 10.dp),
+                        )
+                        Text("大", color = Faint, fontSize = 12.sp)
+                        Spacer(Modifier.width(12.dp))
+                        TextButton(onClick = { UiPrefs.updateDensity(210f) }) {
+                            Text("恢复默认 210", fontSize = 12.sp)
+                        }
+                    }
                 }
             }
 
+            item { SettingsGroupLabel("库与备份") }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Settings, null, tint = BrandBright, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("库统计", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    StatRow("素材总数", "${state.totalCount}")
+                    StatRow("根目录", "${state.roots.size} 个（在线 ${state.roots.count { it.status != "offline" }}）")
+                    StatRow("标签", "${state.tags.size} 个")
+                    StatRow("智能文件夹 / 保存视图", "${state.smartFolders.size} 个")
+                    StatRow("相册", "${state.albums.size} 个")
+                    StatRow("标签分组", "${state.tagGroups.size} 个")
+                    StatRow("数据目录", state.repo.dataDir.toString())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                        TextButton(onClick = {
+                            clipboard.setText(androidx.compose.ui.text.AnnotatedString(state.repo.dataDir.toString()))
+                            state.message = "数据目录路径已复制"
+                        }) { Text("复制路径", fontSize = 12.sp) }
+                        TextButton(onClick = {
+                            runCatching {
+                                java.awt.Desktop.getDesktop().open(state.repo.dataDir.toFile())
+                            }.onFailure { state.message = "无法打开数据目录：${it.message ?: "不支持"}" }
+                        }) { Text("打开数据目录", fontSize = 12.sp) }
+                    }
+                    StatRow("索引与缓存占用", stats?.let { "${fmtBytes(it.first)} · ${it.second} 个文件" } ?: "计算中…")
+                    Spacer(Modifier.height(14.dp))
+                    OutlinedButton(onClick = { state.rescanAll() }, shape = RoundedCornerShape(10.dp)) {
+                        Icon(Icons.Filled.Refresh, null, Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("重新扫描全部根目录")
+                    }
+                }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Text("元数据备份", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "导出标签、评分、收藏与智能文件夹为 JSON；换电脑或重建库时可按路径导入恢复。原文件备份仍需你自己完成。",
+                        color = Muted, fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = { state.exportMetadata() }, shape = RoundedCornerShape(10.dp)) {
+                            Icon(Icons.Filled.Download, null, Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("导出元数据 JSON")
+                        }
+                        OutlinedButton(onClick = { state.importMetadata() }, shape = RoundedCornerShape(10.dp)) {
+                            Icon(Icons.Filled.Upload, null, Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("导入元数据 JSON")
+                        }
+                    }
+                }
+            }
+            item { HealthCacheBackupCard(state) }
+            item { SettingsGroupLabel("工具") }
+            item { FfmpegCard(state) }
+            item { SettingsGroupLabel("本地 AI") }
+            item { AiSettingsCard(state) }
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Text("快捷键", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     Spacer(Modifier.height(10.dp))
                     StatRow("Ctrl+K", "命令面板")
+                    StatRow("Ctrl+F", "聚焦搜索框")
+                    StatRow("? / F1", "快捷键帮助")
+                    StatRow("Esc", "关闭详情面板 / 查看器")
                     StatRow("Ctrl+T / Ctrl+W", "新建 / 关闭标签页")
                     StatRow("F", "收藏当前素材")
                     StatRow("1–5 / 0", "评分 / 清除评分")
@@ -1164,7 +1198,8 @@ fun PeoplePage(state: AppState, modifier: Modifier) {
             return@Column
         }
         LazyColumn(
-            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
+            Modifier.weight(1f).widthIn(max = 920.dp).fillMaxWidth()
+                .align(Alignment.CenterHorizontally).padding(horizontal = 22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
@@ -1544,7 +1579,8 @@ fun SpacePage(state: AppState, modifier: Modifier) {
             return@Column
         }
         LazyColumn(
-            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
+            Modifier.weight(1f).widthIn(max = 920.dp).fillMaxWidth()
+                .align(Alignment.CenterHorizontally).padding(horizontal = 22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {

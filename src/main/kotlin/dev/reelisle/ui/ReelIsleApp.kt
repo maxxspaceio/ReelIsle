@@ -326,8 +326,10 @@ private fun handleCtrlKey(state: AppState, event: androidx.compose.ui.input.key.
     state.ctrlDown = event.isCtrlPressed
     state.shiftDown = event.isShiftPressed
     if (event.type != KeyEventType.KeyDown || !event.isCtrlPressed) return false
-    if (state.textInputFocused || state.modalOpen) return false
+    if (state.modalOpen) return false
+    if (state.textInputFocused && event.key != Key.F) return false
     return when (event.key) {
+        Key.F -> { state.searchFocusNonce++; true }
         Key.K -> { state.showCommandPalette = true; true }
         Key.T -> { if (event.isShiftPressed) state.restoreClosedTab() else state.newTab(); true }
         Key.W -> { state.closeTab(state.tab.id); true }
@@ -1130,6 +1132,10 @@ private fun TabBar(state: AppState) {
 @Composable
 private fun SearchField(state: AppState, query: String, modifier: Modifier = Modifier, onQueryChange: (String) -> Unit) {
     var focused by remember { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
+    LaunchedEffect(state.searchFocusNonce) {
+        if (state.searchFocusNonce > 0) searchFocus.requestFocus()
+    }
     RailTooltip("搜索语法：tag:旅行 -tag:旧 rating:>=4 type:video album:名 date:2026") {
         Row(
             modifier.widthIn(min = 180.dp, max = 320.dp).height(40.dp)
@@ -1156,6 +1162,7 @@ private fun SearchField(state: AppState, query: String, modifier: Modifier = Mod
                     textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp),
                     cursorBrush = SolidColor(BrandBright),
                     modifier = Modifier.fillMaxWidth()
+                        .focusRequester(searchFocus)
                         .onFocusChanged { focused = it.isFocused }
                         .trackTextFocus(state),
                 )
