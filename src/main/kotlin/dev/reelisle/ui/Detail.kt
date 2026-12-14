@@ -64,6 +64,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -493,13 +494,19 @@ fun ImageViewer(state: AppState, asset: Asset) {
             try { state.repo.previewPath(asset)?.toFile() } catch (e: Exception) { null }
         }
     }
+    fun clampOffset(o: Offset): Offset {
+        // Keep at least a quarter of the image reachable on each axis.
+        val maxX = viewport.width * scale * 0.75f
+        val maxY = viewport.height * scale * 0.75f
+        return Offset(o.x.coerceIn(-maxX, maxX), o.y.coerceIn(-maxY, maxY))
+    }
     fun zoomAt(cursor: Offset, factor: Float) {
         val newScale = (scale * factor).coerceIn(0.5f, 8f)
         val ratio = newScale / scale
         val center = Offset(viewport.width / 2f, viewport.height / 2f)
         offset = (cursor - center) - (cursor - center - offset) * ratio
         scale = newScale
-        if (scale <= 1f) offset = Offset.Zero
+        if (scale <= 1f) offset = Offset.Zero else offset = clampOffset(offset)
     }
     Dialog(
         onDismissRequest = { state.viewerAsset = null },
@@ -525,14 +532,21 @@ fun ImageViewer(state: AppState, asset: Asset) {
                         .background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButtonLight("‹ 上一个") { state.neighborAsset(asset, -1)?.let { state.openAsset(it) } }
-                    Text(asset.fileName, color = Color.White, fontSize = 14.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    TextButtonLight("‹ 上一个", enabled = state.neighborAsset(asset, -1) != null) {
+                        state.neighborAsset(asset, -1)?.let { state.openAsset(it) }
+                    }
+                    Text(
+                        "${asset.fileName}  ·  ${state.assets.indexOfFirst { it.id == asset.id } + 1}/${state.assets.size}",
+                        color = Color.White, fontSize = 14.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                    )
                     TextButtonLight("−") { zoomAt(Offset(viewport.width / 2f, viewport.height / 2f), 1f / 1.25f) }
-                    Text("${(scale * 100).toInt()}%", color = Color.White, fontSize = 12.sp)
+                    Text(if (scale == 1f) "适配窗口" else "适配 ${(scale * 100).toInt()}%", color = Color.White, fontSize = 12.sp)
                     TextButtonLight("+") { zoomAt(Offset(viewport.width / 2f, viewport.height / 2f), 1.25f) }
                     TextButtonLight("重置") { scale = 1f; offset = Offset.Zero }
-                    TextButtonLight("下一个 ›") { state.neighborAsset(asset, 1)?.let { state.openAsset(it) } }
+                    TextButtonLight("下一个 ›", enabled = state.neighborAsset(asset, 1) != null) {
+                        state.neighborAsset(asset, 1)?.let { state.openAsset(it) }
+                    }
                     IconButton(onClick = { state.viewerAsset = null }) {
                         Icon(Icons.Filled.Close, "关闭", tint = Color.White)
                     }
@@ -557,7 +571,7 @@ fun ImageViewer(state: AppState, asset: Asset) {
                             if (scale > 1f) {
                                 detectDragGestures { change, drag ->
                                     change.consume()
-                                    offset += drag
+                                    offset = clampOffset(offset + drag)
                                 }
                             }
                         }
@@ -580,10 +594,15 @@ fun ImageViewer(state: AppState, asset: Asset) {
 }
 
 @Composable
-private fun TextButtonLight(text: String, onClick: () -> Unit) {
-    Text(text, color = Color.White, fontSize = 14.sp,
-        modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 6.dp))
+private fun TextButtonLight(text: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Text(
+        text,
+        color = if (enabled) Color.White else Color.White.copy(alpha = 0.35f),
+        fontSize = 14.sp,
+        modifier = Modifier.clip(RoundedCornerShape(6.dp))
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
 }
 
 // ---------------------------------------------------------------- video player
@@ -679,8 +698,28 @@ fun VideoPlayer(state: AppState, asset: Asset) {
                         when (event.key) {
                             Key.Escape -> { state.playerAsset = null; true }
                             Key.Spacebar -> { player.togglePlayWhenReady(); true }
-                            Key.DirectionLeft -> { state.neighborAsset(asset, -1)?.let { state.openAsset(it) }; true }
-                            Key.DirectionRight -> { state.neighborAsset(asset, 1)?.let { state.openAsset(it) }; true }
+                            Key.DirectionLeft -> {
+                                if (event.isShiftPressed) {
+                                    state.neighborAsset(asset, -1)?.let { state.openAsset(it) }
+                                } else {
+                                    scope.launch {
+                                        try { player.seekTo((positionMs - 10_000).coerceAtLeast(0)) }
+                                        catch (e: Exception) { /* seek unsupported */ }
+                                    }
+                                }
+                                true
+                            }
+                            Key.DirectionRight -> {
+                                if (event.isShiftPressed) {
+                                    state.neighborAsset(asset, 1)?.let { state.openAsset(it) }
+                                } else {
+                                    scope.launch {
+                                        try { player.seekTo((positionMs + 10_000).coerceAtMost(durationMs)) }
+                                        catch (e: Exception) { /* seek unsupported */ }
+                                    }
+                                }
+                                true
+                            }
                             else -> false
                         }
                     }
@@ -738,14 +777,21 @@ fun VideoPlayer(state: AppState, asset: Asset) {
                                 scrubbing = null
                                 scope.launch { try { player.seekTo(target) } catch (e: Exception) { /* seek unsupported */ } }
                             },
+                            enabled = asset.durationMs != null,
+                            colors = androidx.compose.material3.SliderDefaults.colors(
+                                thumbColor = Color(0xFFFF8A75),
+                                activeTrackColor = Color(0xFFFF8A75),
+                                inactiveTrackColor = Color(0xFF453636),
+                            ),
                             modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                         )
-                        Text(fmtDuration(asset.durationMs), color = Muted, fontSize = 12.sp)
+                        Text(if (asset.durationMs != null) fmtDuration(asset.durationMs) else "--:--",
+                            color = Color(0xFFC9B8B4), fontSize = 12.sp)
                         Spacer(Modifier.width(14.dp))
                         listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
                             Text(
                                 "${s}×",
-                                color = if (speed == s) BrandBright else Muted,
+                                color = if (speed == s) Color(0xFFFF8A75) else Color(0xFFC9B8B4),
                                 fontSize = 12.sp,
                                 fontWeight = if (speed == s) FontWeight.Bold else FontWeight.Normal,
                                 modifier = Modifier.clip(RoundedCornerShape(6.dp))
@@ -758,7 +804,7 @@ fun VideoPlayer(state: AppState, asset: Asset) {
                         }
                     }
                     if (playerState.isBuffering) {
-                        Text("缓冲中…", color = Muted, fontSize = 11.sp)
+                        Text("缓冲中…", color = Color(0xFFC9B8B4), fontSize = 11.sp)
                     }
                 }
                 FilmStrip(state, asset)
@@ -770,7 +816,15 @@ fun VideoPlayer(state: AppState, asset: Asset) {
 /** In-app picture-in-picture: small always-on-top-of-content player in the main window corner. */
 @Composable
 fun MiniPlayer(state: AppState, asset: Asset, modifier: Modifier = Modifier) {
-    val player = rememberSafeMediampPlayer() ?: return
+    val player = rememberSafeMediampPlayer()
+    if (player == null) {
+        // Clear the dead state (it also blocks Ctrl+A) and tell the user.
+        LaunchedEffect(asset.id) {
+            state.miniPlayerAsset = null
+            state.message = "小窗播放不可用（缺少 mpv 原生库）"
+        }
+        return
+    }
     val playerState by player.state.collectAsState()
     val positionMs by player.currentPositionMillis.collectAsState()
     LaunchedEffect(asset.id) {
