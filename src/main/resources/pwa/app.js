@@ -66,7 +66,7 @@ function fmtDuration(ms) {
 }
 function fmtSize(bytes) {
   if (!bytes && bytes !== 0) return '';
-  var units = ['B', 'KB', 'MB', 'GB'];
+  var units = ['B', 'KB', 'MB', 'GB', 'TB'];
   var v = bytes, i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
@@ -85,11 +85,18 @@ function api(path, options) {
   var headers = { 'Accept': 'application/json' };
   if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
   var init = { method: options.method || 'GET', headers: headers, credentials: 'same-origin' };
+  var controller = ('AbortController' in window) ? new AbortController() : null;
+  var timer = null;
+  if (controller) {
+    init.signal = controller.signal;
+    timer = setTimeout(function () { controller.abort(); }, options.timeoutMs || 20000);
+  }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(options.body);
   }
   return fetch(path, init).then(function (resp) {
+    if (timer) clearTimeout(timer);
     return resp.json().catch(function () { return null; }).then(function (json) {
       if (resp.status === 401 && path !== '/api/v1/pair') {
         onUnauthorized();
@@ -104,7 +111,13 @@ function api(path, options) {
       return json ? json.data : null;
     });
   }, function (networkErr) {
+    if (timer) clearTimeout(timer);
     setConnected(false);
+    if (networkErr && networkErr.name === 'AbortError') {
+      var err = new Error('连接超时，请确认同一 Wi-Fi 后重试');
+      err.status = 0;
+      throw err;
+    }
     throw networkErr;
   });
 }
@@ -175,6 +188,7 @@ function doPair(code) {
       enterApp();
     })
     .catch(function (err) {
+      if (location.search) history.replaceState(null, '', location.pathname);
       showPair(err && err.status === 401 ? '配对码无效或已过期，请在电脑上重新生成。'
         : '无法连接电脑，请确认在同一局域网内。');
     })
@@ -333,8 +347,15 @@ function loadMore() {
       mergeFavoritesSnapshot(state.assets);
     }
     renderGrid();
-  }).catch(function () {
+  }).catch(function (err) {
     if (generation !== state.listGeneration) return;
+    if (err && err.status === 403) {
+      state.hasMore = false;
+      $('gridEmpty').hidden = true;
+      $('gridErrorText').textContent = '这台设备的浏览权限已被电脑关闭。在电脑 ReelIsle 的局域网设置里重新开启后点重试。';
+      $('gridError').hidden = false;
+      return;
+    }
     // Offline: favorites fall back to the local snapshot + SW image cache.
     if (state.filter.favorite && !state.assets.length) {
       var snapshot = loadFavoritesSnapshot();
@@ -968,7 +989,7 @@ function swAvailable() {
 function favoriteImageUrls(asset) {
   return [
     '/api/v1/assets/' + asset.id + '/thumb?size=256&v=' + (asset.mtimeMs || 0),
-    '/api/v1/assets/' + asset.id + '/preview?v=' + (asset.mtimeMs || 0)
+    '/api/v1/assets/' + asset.id + '/preview?max=1024&v=' + (asset.mtimeMs || 0)
   ];
 }
 
@@ -1001,8 +1022,22 @@ function mergeFavoritesSnapshot(items) {
 
 function removeFromFavoritesSnapshot(assetId) {
   var existing = loadFavoritesSnapshot();
-  if (!existing) return;
-  saveFavoritesSnapshot(existing.items.filter(function (a) { return a.id !== assetId; }));
+  if (existing) {
+    saveFavoritesSnapshot(existing.items.filter(function (a) { return a.id !== assetId; }));
+  }
+  // Also drop cached images so an unfavourited/deleted item does not
+  // keep showing from the offline cache.
+  if ('caches' in window) {
+    caches.open(FAVORITES_CACHE).then(function (cache) {
+      return cache.keys().then(function (keys) {
+        keys.forEach(function (req) {
+          if (new URL(req.url).pathname.indexOf('/assets/' + assetId + '/') >= 0) {
+            cache.delete(req);
+          }
+        });
+      });
+    }).catch(function () { /* ignore */ });
+  }
 }
 
 function loadFavoritesSnapshot() {
@@ -1031,7 +1066,7 @@ function cacheFavorites() {
       urls.forEach(function (url) {
         chain = chain.then(function () {
           return fetch(url, { credentials: 'same-origin' }).then(function (resp) {
-            if (resp.ok) { ok++; return cache.put(url, resp); }
+            if (resp.ok) return cache.put(url, resp).then(function () { ok++; });
           }).catch(function () { /* skip */ });
         });
       });

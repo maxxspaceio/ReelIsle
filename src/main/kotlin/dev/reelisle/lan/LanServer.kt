@@ -899,6 +899,13 @@ fun Application.reelisleModule(
 
         get("/api/v1/assets/{id}/preview") {
             val asset = call.assetOr404(repo) ?: return@get
+            // Bounded preview (offline favourites cache): never serve the
+            // multi-MB original into a cache that promises previews only.
+            if (call.request.queryParameters["max"] != null) {
+                val bounded = runCatching { io { repo.thumbnailPath(asset, 512) } }.getOrNull()
+                call.respondImageFileOrPlaceholder(bounded, cacheSeconds = 3600)
+                return@get
+            }
             val preview = runCatching { io { repo.previewPath(asset) } }.getOrNull()
             if (preview != null && Files.isRegularFile(preview)) {
                 call.respondImageFileOrPlaceholder(preview, cacheSeconds = 3600)
