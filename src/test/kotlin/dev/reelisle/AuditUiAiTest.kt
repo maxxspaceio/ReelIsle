@@ -256,8 +256,10 @@ class AuditUiAiTest {
         assertEquals(1, stats.queued)
         assertEquals(0, stats.done)
         assertEquals(0, stats.failed)
-        // Attempt not counted, and enqueue does not treat it as processed.
-        val again = store.nextJob()!!
+        // Deferred into the future so other kinds are not head-of-line
+        // blocked; attempt not counted once it becomes due again.
+        assertNull(store.nextJob(), "deferred job must not be due immediately")
+        val again = store.nextJob(nowMs = System.currentTimeMillis() + 61_000)!!
         assertEquals(1, again.attempts)
         store.close()
     }
