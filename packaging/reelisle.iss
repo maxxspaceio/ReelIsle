@@ -161,8 +161,7 @@ begin
   if not WizardSilent() then
   begin
     if MsgBox('检测到旧版 ReelIsle（MSI 安装）。继续安装前需要先卸载旧版程序，' +
-              '否则会出现两份安装。你的素材库与设置保存在用户目录 .reelisle 中，不会被删除。' +
-              #13#10#13#10 + '是否卸载旧版并继续？',
+              '否则会出现两份安装。你的素材库与设置保存在用户目录 .reelisle 中，不会被删除。' + #13#10#13#10 + '是否卸载旧版并继续？',
               mbConfirmation, MB_YESNO) = IDNO then
     begin
       Result := '已取消：请先在「设置 → 应用」中卸载旧版 ReelIsle，再运行本安装程序。';
