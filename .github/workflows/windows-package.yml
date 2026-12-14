@@ -23,7 +23,8 @@ jobs:
         run: |
           .\gradlew.bat build --console=plain 2>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) {
-            $lines = Get-Content build.log -Tail 60
+            $lines = Get-Content build.log | Where-Object { $_ -match 'FAILED|error:|Exception|AssertionError|What went wrong' } | Select-Object -First 40
+            if (-not $lines) { $lines = Get-Content build.log -Tail 60 }
             $xml = Get-ChildItem -Recurse build/test-results -Filter *.xml -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName } | Where-Object { $_ -match 'failure message' } | Select-Object -First 5
             if ($xml) { $lines = @($lines) + @($xml) }
             $tail = ($lines -join "%0A")
