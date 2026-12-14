@@ -113,40 +113,40 @@ begin
   Codes[GetArrayLength(Codes) - 1] := Code;
 end;
 
-function FindOldMsiProductCodes(var Codes: TArrayOfString): Integer;
+procedure ScanUninstallRoot(Root: Integer; var Codes: TArrayOfString);
 var
-  Roots: array[0..3] of Integer;
-  R, I: Integer;
+  I: Integer;
   Names: TArrayOfString;
   Key, DisplayName, UninstallString, Code: String;
 begin
-  Roots[0] := HKCU64;
-  Roots[1] := HKLM64;
-  Roots[2] := HKCU32;
-  Roots[3] := HKLM32;
-  SetArrayLength(Codes, 0);
-  for R := 0 to 3 do
+  if RegGetSubkeyNames(Root,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall', Names) then
   begin
-    if RegGetSubkeyNames(Roots[R],
-        'Software\Microsoft\Windows\CurrentVersion\Uninstall', Names) then
+    for I := 0 to GetArrayLength(Names) - 1 do
     begin
-      for I := 0 to GetArrayLength(Names) - 1 do
+      Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + Names[I];
+      if RegQueryStringValue(Root, Key, 'DisplayName', DisplayName) and
+         (CompareText(DisplayName, 'ReelIsle') = 0) and
+         RegQueryStringValue(Root, Key, 'UninstallString', UninstallString) and
+         (Pos('msiexec', Lowercase(UninstallString)) > 0) then
       begin
-        Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + Names[I];
-        if RegQueryStringValue(Roots[R], Key, 'DisplayName', DisplayName) and
-           (CompareText(DisplayName, 'ReelIsle') = 0) and
-           RegQueryStringValue(Roots[R], Key, 'UninstallString', UninstallString) and
-           (Pos('msiexec', Lowercase(UninstallString)) > 0) then
-        begin
-          if IsGuidString(Names[I]) then
-            Code := Names[I]
-          else
-            Code := ExtractGuid(UninstallString);
-          AddCode(Codes, Code);
-        end;
+        if IsGuidString(Names[I]) then
+          Code := Names[I]
+        else
+          Code := ExtractGuid(UninstallString);
+        AddCode(Codes, Code);
       end;
     end;
   end;
+end;
+
+function FindOldMsiProductCodes(var Codes: TArrayOfString): Integer;
+begin
+  SetArrayLength(Codes, 0);
+  ScanUninstallRoot(HKCU64, Codes);
+  ScanUninstallRoot(HKLM64, Codes);
+  ScanUninstallRoot(HKCU32, Codes);
+  ScanUninstallRoot(HKLM32, Codes);
   Result := GetArrayLength(Codes);
 end;
 

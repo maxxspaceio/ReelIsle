@@ -81,8 +81,12 @@ jobs:
             $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           }
           Write-Host "ISCC $iscc"
-          & $iscc "/DAppVersion=$version" packaging\reelisle.iss
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Inno Setup failed::iscc exit $LASTEXITCODE"; exit 1 }
+          & $iscc "/DAppVersion=$version" packaging\reelisle.iss 2>&1 | Tee-Object -FilePath inno.log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content inno.log -Tail 40) -join "%0A"
+            Write-Host "::error title=Inno Setup failed (iscc exit $LASTEXITCODE)::$tail"
+            exit 1
+          }
           $exe = Get-ChildItem build/installer/*.exe | Select-Object -First 1
           if (-not $exe -or $exe.Name -ne "ReelIsle-$version.exe") {
             Write-Host "::error title=EXE name mismatch::expected ReelIsle-$version.exe, got $($exe.Name)"
