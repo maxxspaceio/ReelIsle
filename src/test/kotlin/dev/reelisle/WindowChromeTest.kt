@@ -31,3 +31,22 @@ class WindowChromeTest {
         assertEquals(-1, pickScreenIndex(Rectangle(9000, 9000, 800, 600), screens))
     }
 }
+
+/** Tray menu font must pick a CJK family when one is installed. */
+class TrayMenuFontTest {
+    @org.junit.jupiter.api.Test
+    fun `prefers yahei ui then yahei then sans serif`() {
+        org.junit.jupiter.api.Assertions.assertEquals(
+            "Microsoft YaHei UI",
+            trayMenuFontFamily(setOf("Microsoft YaHei", "Microsoft YaHei UI")),
+        )
+        org.junit.jupiter.api.Assertions.assertEquals(
+            "Microsoft YaHei",
+            trayMenuFontFamily(setOf("Microsoft YaHei", "Arial")),
+        )
+        org.junit.jupiter.api.Assertions.assertEquals(
+            java.awt.Font.SANS_SERIF,
+            trayMenuFontFamily(setOf("Arial")),
+        )
+    }
+}

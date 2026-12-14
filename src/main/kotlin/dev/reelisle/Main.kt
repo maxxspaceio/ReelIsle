@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Canvas
@@ -15,11 +16,9 @@ import androidx.compose.ui.graphics.Path as UiPath
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.res.loadImageBitmap
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.isTraySupported
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
-import androidx.compose.ui.window.rememberTrayState
 import androidx.compose.ui.window.rememberWindowState
 import dev.reelisle.data.createRepository
 import dev.reelisle.lan.createLanController
@@ -98,10 +97,6 @@ fun main(args: Array<String>) {
         var windowVisible by remember { mutableStateOf(true) }
         var trayNotice by remember { mutableStateOf(initialNotice) }
         var focusClearNonce by remember { mutableLongStateOf(0L) }
-        val trayState = rememberTrayState()
-        val trayIcon = remember {
-            trayProbe.iconBitmap?.let { BitmapPainter(it) }
-        }
 
         fun exitApp() {
             try { UiPrefs.flush() } catch (e: Exception) { /* shutting down */ }
@@ -114,14 +109,21 @@ fun main(args: Array<String>) {
         // System tray: closing the window only hides it. The LAN service
         // keeps whatever state the user left it in — closing to tray
         // never starts it implicitly.
-        if (trayProbe.available && trayIcon != null) Tray(
-            state = trayState,
-            icon = trayIcon,
-            tooltip = "ReelIsle",
-            onAction = { windowVisible = true },
-            menu = {
-                Item("打开主窗口", onClick = { windowVisible = true })
-                Item("退出", onClick = { exitApp() })
+        //
+        // Hand-rolled AWT TrayIcon instead of the Compose Tray DSL:
+        // the DSL gives no font control and its PopupMenu inherited a
+        // default AWT font without CJK glyphs on Windows, rendering
+        // the Chinese menu items as tofu boxes (real-device report).
+        // Here the PopupMenu and every MenuItem get an explicit
+        // Chinese font (Microsoft YaHei UI / YaHei, SansSerif last).
+        if (trayProbe.available) AwtTray(
+            onOpen = { windowVisible = true },
+            onExit = { exitApp() },
+            onFailure = { reason ->
+                UiPrefs.trayAvailable = false
+                UiPrefs.trayUnavailableReason = reason
+                trayNotice = "系统托盘不可用（$reason），关闭窗口将直接退出应用"
+                windowVisible = true
             },
         )
 
@@ -404,4 +406,77 @@ private fun workAreaForWindow(window: java.awt.Window): java.awt.Rectangle {
         java.awt.Insets(0, 0, 0, 0)
     }
     return workArea(config.bounds, insets)
+}
+
+/**
+ * Chinese-capable font for the AWT tray menu. The default AWT menu
+ * font on Windows can lack CJK glyphs in a packaged JRE (no font
+ * fallback configured), which turned 打开主窗口/退出 into tofu boxes.
+ * Prefer the Windows UI CJK fonts by name when installed.
+ */
+internal fun trayMenuFontFamily(availableFamilies: Set<String>): String =
+    listOf("Microsoft YaHei UI", "Microsoft YaHei", "SimSun")
+        .firstOrNull { it in availableFamilies }
+        ?: java.awt.Font.SANS_SERIF
+
+internal fun trayMenuFont(availableFamilies: Set<String>): java.awt.Font =
+    java.awt.Font(trayMenuFontFamily(availableFamilies), java.awt.Font.PLAIN, 12)
+
+@androidx.compose.runtime.Composable
+private fun AwtTray(onOpen: () -> Unit, onExit: () -> Unit, onFailure: (String) -> Unit) {
+    val open by rememberUpdatedState(onOpen)
+    val exit by rememberUpdatedState(onExit)
+    val failure by rememberUpdatedState(onFailure)
+    DisposableEffect(Unit) {
+        var trayIcon: java.awt.TrayIcon? = null
+        try {
+            val families = java.awt.GraphicsEnvironment
+                .getLocalGraphicsEnvironment()
+                .availableFontFamilyNames.toSet()
+            val font = trayMenuFont(families)
+            val popup = java.awt.PopupMenu().apply { this.font = font }
+            popup.add(java.awt.MenuItem("打开主窗口").apply {
+                this.font = font
+                addActionListener { open() }
+            })
+            popup.add(java.awt.MenuItem("退出").apply {
+                this.font = font
+                addActionListener { exit() }
+            })
+            // Tooltip stays plain ASCII "ReelIsle" — no glyph risk.
+            trayIcon = java.awt.TrayIcon(loadTrayAwtImage(), "ReelIsle", popup).apply {
+                isImageAutoSize = true
+                addActionListener { open() }
+            }
+            java.awt.SystemTray.getSystemTray().add(trayIcon)
+        } catch (e: Throwable) {
+            trayIcon?.let {
+                try { java.awt.SystemTray.getSystemTray().remove(it) } catch (_: Throwable) {}
+            }
+            failure(e.message ?: e.javaClass.simpleName)
+        }
+        onDispose {
+            trayIcon?.let {
+                try { java.awt.SystemTray.getSystemTray().remove(it) } catch (_: Throwable) {}
+            }
+        }
+    }
+}
+
+/** Tray image from bundled resources; generated coral square fallback. */
+private fun loadTrayAwtImage(): java.awt.Image {
+    try {
+        Thread.currentThread().contextClassLoader
+            .getResourceAsStream("icons/tray-64.png")?.use { stream ->
+                javax.imageio.ImageIO.read(stream)?.let { return it }
+            }
+    } catch (e: Throwable) { /* fall through to generated icon */ }
+    val image = java.awt.image.BufferedImage(64, 64, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+    val g = image.createGraphics()
+    g.color = java.awt.Color(0xF4, 0x51, 0x3C)
+    g.fillRoundRect(0, 0, 64, 64, 14, 14)
+    g.color = java.awt.Color.WHITE
+    g.fillPolygon(intArrayOf(14, 28, 38, 44, 52), intArrayOf(46, 22, 36, 28, 46), 5)
+    g.dispose()
+    return image
 }
