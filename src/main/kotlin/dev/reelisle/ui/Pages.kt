@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import dev.reelisle.ai.ModelCatalog
+import dev.reelisle.core.AppVersion
 import dev.reelisle.model.Asset
 import dev.reelisle.model.DupGroup
 import kotlinx.coroutines.Dispatchers
@@ -784,6 +785,20 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                     StatRow("Ctrl+滚轮", "调节网格密度")
                     StatRow("拖拽素材到侧栏", "打标签 / 归入智能文件夹")
                     StatRow("拖文件夹进窗口", "导入为根目录")
+                }
+            }
+            item { SettingsGroupLabel("关于") }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Text("ReelIsle", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(10.dp))
+                    // Same version string as the installer file name
+                    // (ReelIsle-<version>.exe/.msi) of this build.
+                    StatRow("版本", AppVersion.VERSION)
+                    Text(
+                        "新版安装包可直接覆盖安装升级，无需先卸载；数据目录与库不受影响。",
+                        color = Muted, fontSize = 12.sp,
+                    )
                 }
             }
             item { Spacer(Modifier.height(16.dp)) }

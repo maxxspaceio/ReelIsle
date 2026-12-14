@@ -47,6 +47,14 @@ jpackage 只能在宿主系统打包，Windows MSI / EXE 必须在 Windows 上�
 或使用仓库内 GitHub Actions workflow（`.github/workflows/windows-package.yml`，
 windows-latest）。产物在 `build/compose/binaries/main/`。
 
+版本为 `0.1.<git commit 数>`（可用 `-PreelisleVersion=x.y.z` 覆盖），
+安装包文件名与应用内「设置 → 关于」显示一致。Windows 升级 UUID 已固定，
+新版 EXE/MSI 可直接覆盖安装升级，无需先卸载，数据目录不受影响；
+降级安装（装比已装更旧的版本）会被 Windows Installer 阻止并提示。
+注意：2026-12-14 之前的旧包未固定升级 UUID（每构建随机），
+无法被新包识别升级，装新版前需在「设置 → 应用」里手动卸载旧版一次，
+之后永久可覆盖升级。
+
 ## 局域网与手机端
 
 - HTTPS 主入口（47822，自签证书，配对二维码指向它）+ HTTP 兼容入口（47821）：
