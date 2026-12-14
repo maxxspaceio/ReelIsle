@@ -160,3 +160,9 @@ val ColorLabels: List<Pair<String, Color>> = listOf(
 )
 
 fun colorLabelColor(name: String?): Color? = ColorLabels.firstOrNull { it.first == name }?.second
+
+
+fun colorLabelName(name: String): String = when (name) {
+    "red" -> "红"; "orange" -> "橙"; "yellow" -> "黄"; "green" -> "绿"
+    "blue" -> "蓝"; "purple" -> "紫"; "gray" -> "灰"; else -> name
+}

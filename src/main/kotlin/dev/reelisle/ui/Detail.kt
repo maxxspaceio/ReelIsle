@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -174,7 +175,10 @@ fun DetailPanel(state: AppState, asset: Asset) {
         }
         Spacer(Modifier.height(12.dp))
 
-        Text("颜色标记", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            "颜色标记" + (asset.colorLabel?.let { " · 当前：${colorLabelName(it)}（再点取消）" } ?: ""),
+            color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+        )
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ColorLabels.forEach { (name, color) ->
@@ -194,9 +198,12 @@ fun DetailPanel(state: AppState, asset: Asset) {
         Text("标签", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
         if (asset.tags.isEmpty()) Text("暂无标签", color = Faint, fontSize = 12.sp)
-        asset.tags.chunked(3).forEach { rowTags ->
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
-                rowTags.forEach { tag ->
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(bottom = 6.dp),
+        ) {
+            asset.tags.forEach { tag ->
                     Row(
                         Modifier.clip(RoundedCornerShape(50)).background(Panel3)
                             .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
@@ -210,11 +217,12 @@ fun DetailPanel(state: AppState, asset: Asset) {
                                 ) { name -> if (name.isNotBlank()) state.renameTag(tag, name) }
                             })
                         Icon(Icons.Filled.Close, "移除标签", tint = Faint,
-                            modifier = Modifier.size(13.dp).clickable { state.removeTag(listOf(asset.id), tag) })
+                            modifier = Modifier.size(16.dp).clickable { state.removeTag(listOf(asset.id), tag) })
                     }
-                }
             }
         }
+        Text("点标签名可重命名（同名自动合并）", color = Faint, fontSize = 11.sp)
+        Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = newTag,

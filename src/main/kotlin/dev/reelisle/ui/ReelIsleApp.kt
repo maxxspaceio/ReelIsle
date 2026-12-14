@@ -1274,10 +1274,10 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
         }
         val parsedSearch = dev.reelisle.model.SearchSyntax.parse(tab.query)
         if (parsedSearch.conditions.isNotEmpty() || parsedSearch.errors.isNotEmpty()) {
-            Row(
+            FlowRow(
                 Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 parsedSearch.conditions.forEach { condition ->
                     Text(condition, color = BrandBright, fontSize = 11.sp,
@@ -2131,7 +2131,14 @@ private fun SortMenu(state: AppState) {
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEach { (value, label) ->
                 DropdownMenuItem(
-                    text = { Text((if (state.tab.sort == value) "✓ " else "") + label) },
+                    text = { Text(label) },
+                    leadingIcon = {
+                        if (state.tab.sort == value) {
+                            Icon(Icons.Filled.Check, "当前排序", modifier = Modifier.size(18.dp))
+                        } else {
+                            Spacer(Modifier.size(18.dp))
+                        }
+                    },
                     onClick = {
                         expanded = false
                         state.tab.sort = value
