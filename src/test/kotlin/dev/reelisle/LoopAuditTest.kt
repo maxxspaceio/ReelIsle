@@ -26,6 +26,8 @@ class LoopAuditTest {
         repo.createAlbum("第三个")
         val groupAgain = repo.createTagGroup("风景组")
         assertEquals(group.id, groupAgain.id)
+        // Windows: an open SQLite file blocks @TempDir cleanup.
+        repo.close()
     }
 
     @Test fun searchSyntaxNegationFavAndBounds() {
