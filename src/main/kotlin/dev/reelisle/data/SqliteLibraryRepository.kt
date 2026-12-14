@@ -1972,6 +1972,14 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
 
     private fun ruleToFilter(rule: SmartRule, limit: Int, offset: Int): AssetFilter {
         val normalized = normalizeRule(rule)
+        val resolvedRootId = normalized.rootId ?: normalized.rootName?.let { name ->
+            lock.withLock {
+                queryOne(
+                    "SELECT id FROM roots WHERE library_id=1 AND display_name=? COLLATE NOCASE",
+                    listOf(name),
+                ) { it.getLong(0) }
+            }
+        }
         return AssetFilter(
             query = normalized.query,
             mediaType = normalized.mediaType,
@@ -1982,8 +1990,9 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             tagsAll = normalized.tagsAll,
             tagsAny = normalized.tagsAny,
             tagsNone = normalized.tagsNone,
-            rootId = normalized.rootId,
+            rootId = resolvedRootId,
             albumId = normalized.albumId,
+            albumName = normalized.albumName,
             colorLabel = normalized.colorLabel,
             ext = normalized.ext,
             minSizeBytes = normalized.minSizeBytes,
@@ -3426,6 +3435,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         ) { it.getText(0) to it.getLong(1) }
         val membersByAlbum = albumMembers.groupBy({ it.first }, { it.second })
         val assetPathById = assets.associate { it.id to it.absolutePath }
+        val assetById = assets.associateBy { it.id }
         val groupRows = tagGroups()
         val export = ExportFile(
             version = EXPORT_VERSION,
@@ -3441,12 +3451,31 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                     takenAtOverrideMs = asset.takenAtOverrideMs,
                 )
             },
-            smartFolders = folders.map { (name, ruleJson) -> ExportSmartFolder(name, ruleJson) },
+            smartFolders = folders.map { (name, ruleJson) ->
+                // Make album/root references portable: ids are local.
+                val rule = decodeSmartRule(ruleJson)
+                val portable = rule?.copy(
+                    albumName = rule.albumId?.let { id ->
+                        albumRows.firstOrNull { it.id == id }?.name
+                    } ?: rule.albumName,
+                    rootName = rule.rootId?.let { rootNames[it] } ?: rule.rootName,
+                    albumId = null, rootId = null,
+                )
+                ExportSmartFolder(name, portable?.let { encodeSmartRule(it) } ?: ruleJson)
+            },
             albums = albumRows.map { album ->
                 ExportAlbum(
                     name = album.name, description = album.description,
                     memberPaths = membersByAlbum[album.name].orEmpty()
                         .mapNotNull { assetPathById[it] },
+                    members = membersByAlbum[album.name].orEmpty()
+                        .mapNotNull { assetById[it] }
+                        .map {
+                            ExportMemberRef(
+                                path = it.absolutePath, sha256 = it.sha256,
+                                relPath = it.relPath, rootName = rootNames[it.rootId],
+                            )
+                        },
                 )
             },
             tagGroups = groupRows.map { ExportTagGroup(it.name, it.color, it.tags) },
@@ -3542,8 +3571,13 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                             put("rating", entry.rating.coerceIn(0, 5))
                             put("favorite", entry.favorite)
                             put("colorLabel", cleanColor)
-                            put("caption", entry.caption)
-                            put("takenAtOverrideMs", entry.takenAtOverrideMs)
+                            // Null in the export means "not provided"
+                            // (older formats), never "clear existing".
+                            put("caption", entry.caption ?: asset.caption)
+                            put(
+                                "takenAtOverrideMs",
+                                entry.takenAtOverrideMs ?: asset.takenAtOverrideMs,
+                            )
                         },
                     ),
                 )
@@ -3562,7 +3596,8 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                              caption=excluded.caption,
                              taken_at_override_ms=excluded.taken_at_override_ms,
                              updated_at=excluded.updated_at""",
-                        asset.id, entry.caption, entry.takenAtOverrideMs,
+                        asset.id, entry.caption ?: asset.caption,
+                        entry.takenAtOverrideMs ?: asset.takenAtOverrideMs,
                         System.currentTimeMillis(),
                     )
                     refreshFts(asset.id)
@@ -3572,7 +3607,21 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             val now = System.currentTimeMillis()
             for (folder in parsed.smartFolders) {
                 // Validate/normalise imported rules; skip broken ones.
-                val rule = decodeSmartRule(folder.ruleJson)
+                val decoded = decodeSmartRule(folder.ruleJson)
+                val rule = decoded?.let { r ->
+                    // Numeric ids from another library point at wrong
+                    // rows; names are the portable reference.
+                    val albumOk = r.albumId?.let { id ->
+                        queryOne("SELECT id FROM albums WHERE id=?", listOf(id)) { it.getLong(0) }
+                    }
+                    val rootOk = r.rootId?.let { id ->
+                        queryOne("SELECT id FROM roots WHERE id=?", listOf(id)) { it.getLong(0) }
+                    }
+                    r.copy(
+                        albumId = if (r.albumName != null) null else albumOk,
+                        rootId = if (r.rootName != null) null else rootOk,
+                    )
+                }
                 val cleanName = folder.name.trim()
                 if (rule != null && cleanName.isNotEmpty()) {
                 val ruleJson = encodeSmartRule(rule)
@@ -3605,8 +3654,16 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
                        RETURNING id""",
                     cleanName, album.description, now, now,
                 )
-                album.memberPaths.forEachIndexed { index, path ->
-                    val asset = byPath[pathKey(path)] ?: return@forEachIndexed
+                val memberRefs = album.members.ifEmpty {
+                    album.memberPaths.map { ExportMemberRef(path = it) }
+                }
+                memberRefs.forEachIndexed { index, ref ->
+                    val asset = match(
+                        ExportAsset(
+                            path = ref.path, sha256 = ref.sha256,
+                            relPath = ref.relPath, rootName = ref.rootName,
+                        ),
+                    ) ?: return@forEachIndexed
                     exec(
                         """INSERT OR IGNORE INTO album_assets(album_id, asset_id, position, added_at)
                            VALUES(?, ?, ?, ?)""",
@@ -4572,6 +4629,16 @@ private data class ExportAlbum(
     val name: String,
     val description: String? = null,
     val memberPaths: List<String> = emptyList(),
+    /** Secondary match keys per member (additive; old files lack it). */
+    val members: List<ExportMemberRef> = emptyList(),
+)
+
+@Serializable
+private data class ExportMemberRef(
+    val path: String,
+    val sha256: String? = null,
+    val relPath: String? = null,
+    val rootName: String? = null,
 )
 
 @Serializable

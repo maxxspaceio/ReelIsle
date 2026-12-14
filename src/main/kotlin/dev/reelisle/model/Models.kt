@@ -72,6 +72,9 @@ data class SmartRule(
     val takenFromMs: Long? = null, val takenToMs: Long? = null,
     val folderPrefix: String? = null, val sort: String = "added_desc",
     val layout: String = "masonry",
+    /** Portable references for export/import across libraries: numeric
+     *  albumId/rootId are library-local and meaningless elsewhere. */
+    val albumName: String? = null, val rootName: String? = null,
 )
 
 data class AssetFilter(
