@@ -98,8 +98,22 @@ fun SectionLabel(text: String) {
         modifier = Modifier.padding(start = 14.dp, top = 16.dp, bottom = 6.dp))
 }
 
-/** Blocking Swing chooser; call from IO / a background thread, never composition. */
+/**
+ * Blocking choosers; call from IO / a background thread, never
+ * composition. On Windows the modern IFileOpenDialog/IFileSaveDialog
+ * is used (see WindowsPicker.kt); cancellation returns null without
+ * popping a second dialog, while any failure of the modern route —
+ * and every non-Windows platform — falls back to JFileChooser.
+ */
 fun chooseDirectory(title: String): File? {
+    if (isWindows()) {
+        when (val result = runWindowsPicker(PickerMode.Folder, title)) {
+            is PickerResult.Selected -> if (result.file.isDirectory) return result.file
+            PickerResult.Cancelled -> return null
+            is PickerResult.Failed ->
+                System.err.println("ReelIsle modern folder picker: ${result.reason}")
+        }
+    }
     val chooser = JFileChooser().apply {
         dialogTitle = title
         fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
@@ -109,6 +123,14 @@ fun chooseDirectory(title: String): File? {
 }
 
 fun chooseOpenFile(title: String, ext: String): File? {
+    if (isWindows()) {
+        when (val result = runWindowsPicker(PickerMode.OpenFile, title, ext = ext)) {
+            is PickerResult.Selected -> if (result.file.isFile) return result.file
+            PickerResult.Cancelled -> return null
+            is PickerResult.Failed ->
+                System.err.println("ReelIsle modern file picker: ${result.reason}")
+        }
+    }
     val chooser = JFileChooser().apply {
         dialogTitle = title
         fileFilter = FileNameExtensionFilter(ext.uppercase(), ext)
@@ -117,6 +139,17 @@ fun chooseOpenFile(title: String, ext: String): File? {
 }
 
 fun chooseSaveFile(title: String, suggested: String): File? {
+    if (isWindows()) {
+        val ext = suggested.substringAfterLast('.', "")
+        when (val result = runWindowsPicker(
+            PickerMode.SaveFile, title, ext = ext.ifEmpty { null }, suggested = suggested,
+        )) {
+            is PickerResult.Selected -> return result.file
+            PickerResult.Cancelled -> return null
+            is PickerResult.Failed ->
+                System.err.println("ReelIsle modern save picker: ${result.reason}")
+        }
+    }
     val chooser = JFileChooser().apply {
         dialogTitle = title
         selectedFile = File(suggested)
