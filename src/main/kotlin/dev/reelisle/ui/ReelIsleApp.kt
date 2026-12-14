@@ -179,8 +179,19 @@ class WindowControls(
     val onMinimize: () -> Unit,
     val onToggleMaximize: () -> Unit,
     val onClose: () -> Unit,
-    val onMove: (dxPx: Int, dyPx: Int) -> Unit,
-    val onResize: (edge: ResizeEdge, dxPx: Int, dyPx: Int) -> Unit,
+    /**
+     * Official Compose Desktop WindowDraggableArea supplied by Main
+     * (it needs the WindowScope receiver). Native/OS-anchored window
+     * move: the previous hand-rolled incremental setLocation per drag
+     * event fed back on itself — moving the window changed the
+     * pointer's component-relative position, so the next delta
+     * reversed — which is what made dragging jitter on Windows.
+     */
+    val dragArea: @Composable (content: @Composable () -> Unit) -> Unit,
+    /** Resize is anchored to absolute screen coordinates in Main. */
+    val onResizeStart: (edge: ResizeEdge) -> Unit,
+    val onResizeDrag: (edge: ResizeEdge) -> Unit,
+    val onResizeEnd: (edge: ResizeEdge) -> Unit,
 )
 
 @Composable
@@ -411,23 +422,26 @@ private fun TitleBar(controls: WindowControls) {
             Modifier.fillMaxWidth().height(42.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                Modifier.weight(1f).fillMaxHeight()
-                    .pointerInput(controls) {
-                        detectTapGestures(onDoubleTap = { controls.onToggleMaximize() })
-                    }
-                    .pointerInput(controls) {
-                        detectDragGestures { change, drag ->
-                            change.consume()
-                            controls.onMove(drag.x.toInt(), drag.y.toInt())
+            // Drag-to-move via the official WindowDraggableArea (native
+            // move on Windows); disabled while maximised so the window
+            // cannot be dragged out of the work area. Double-click
+            // toggles maximise/restore either way.
+            val titleContent: @Composable () -> Unit = {
+                Row(
+                    Modifier.fillMaxSize()
+                        .pointerInput(controls) {
+                            detectTapGestures(onDoubleTap = { controls.onToggleMaximize() })
                         }
-                    }
-                    .padding(start = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                BrandLogo(22)
-                Spacer(Modifier.width(9.dp))
-                Text("ReelIsle", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        .padding(start = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BrandLogo(22)
+                    Spacer(Modifier.width(9.dp))
+                    Text("ReelIsle", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                if (controls.isMaximized) titleContent() else controls.dragArea(titleContent)
             }
             WindowButton("最小化", hoverBg = Panel3, onClick = controls.onMinimize) {
                 Icon(Icons.Filled.Remove, "最小化", tint = Muted, modifier = Modifier.size(18.dp))
@@ -488,9 +502,17 @@ private fun ResizeHandles(controls: WindowControls) {
             Box(
                 modifier.pointerHoverIcon(PointerIcon(java.awt.Cursor.getPredefinedCursor(cursor)))
                     .pointerInput(controls, resizeEdge) {
-                        detectDragGestures { change, drag ->
+                        // No per-event deltas: Main anchors the resize to
+                        // the pointer's absolute screen position captured
+                        // at drag start, so window movement cannot feed
+                        // back into the next delta (the jitter root cause).
+                        detectDragGestures(
+                            onDragStart = { controls.onResizeStart(resizeEdge) },
+                            onDragEnd = { controls.onResizeEnd(resizeEdge) },
+                            onDragCancel = { controls.onResizeEnd(resizeEdge) },
+                        ) { change, _ ->
                             change.consume()
-                            controls.onResize(resizeEdge, drag.x.toInt(), drag.y.toInt())
+                            controls.onResizeDrag(resizeEdge)
                         }
                     }
             )
@@ -499,7 +521,8 @@ private fun ResizeHandles(controls: WindowControls) {
             ResizeEdge.Left, java.awt.Cursor.W_RESIZE_CURSOR)
         handle(Modifier.align(Alignment.CenterEnd).width(edge).fillMaxHeight(),
             ResizeEdge.Right, java.awt.Cursor.E_RESIZE_CURSOR)
-        handle(Modifier.align(Alignment.TopCenter).height(edge).fillMaxWidth(),
+        handle(Modifier.align(Alignment.TopStart).height(edge).fillMaxWidth()
+                .padding(end = 140.dp),
             ResizeEdge.Top, java.awt.Cursor.N_RESIZE_CURSOR)
         handle(Modifier.align(Alignment.BottomCenter).height(edge).fillMaxWidth(),
             ResizeEdge.Bottom, java.awt.Cursor.S_RESIZE_CURSOR)

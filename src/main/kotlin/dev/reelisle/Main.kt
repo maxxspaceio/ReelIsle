@@ -26,6 +26,7 @@ import dev.reelisle.lan.createLanController
 import dev.reelisle.ui.ReelIsleApp
 import dev.reelisle.ui.ResizeEdge
 import dev.reelisle.ui.WindowControls
+import androidx.compose.foundation.window.WindowDraggableArea
 import androidx.compose.ui.window.WindowPlacement
 import dev.reelisle.ui.UiPrefs
 import java.io.File
@@ -137,6 +138,8 @@ fun main(args: Array<String>) {
             }
         }
 
+        val resizeAnchor = remember { ResizeAnchor() }
+
         Window(
             onCloseRequest = { closeWindow() },
             // No OS title bar: the app draws its own (logo + ReelIsle +
@@ -178,31 +181,12 @@ fun main(args: Array<String>) {
                             }
                     },
                     onClose = { closeWindow() },
-                    onMove = { dx, dy ->
-                        if (windowState.placement != WindowPlacement.Maximized) {
-                            window.setLocation(window.x + dx, window.y + dy)
-                        }
-                    },
-                    onResize = { edge, dx, dy ->
-                        if (windowState.placement != WindowPlacement.Maximized) {
-                            val b = window.bounds
-                            var x = b.x; var y = b.y; var w = b.width; var h = b.height
-                            when (edge) {
-                                ResizeEdge.Left -> { x += dx; w -= dx }
-                                ResizeEdge.Right -> w += dx
-                                ResizeEdge.Top -> { y += dy; h -= dy }
-                                ResizeEdge.Bottom -> h += dy
-                                ResizeEdge.TopLeft -> { x += dx; w -= dx; y += dy; h -= dy }
-                                ResizeEdge.TopRight -> { w += dx; y += dy; h -= dy }
-                                ResizeEdge.BottomLeft -> { x += dx; w -= dx; h += dy }
-                                ResizeEdge.BottomRight -> { w += dx; h += dy }
-                            }
-                            val minW = 960; val minH = 620
-                            if (w < minW) { if (edge.name.contains("Left")) x -= (minW - w); w = minW }
-                            if (h < minH) { if (edge.name.contains("Top")) y -= (minH - h); h = minH }
-                            window.setBounds(x, y, w, h)
-                        }
-                    },
+                    // Official native window move (JBR/standard handler),
+                    // anchored by the OS — no incremental setLocation.
+                    dragArea = { content -> WindowDraggableArea { content() } },
+                    onResizeStart = { resizeAnchor.start(window) },
+                    onResizeDrag = { edge -> resizeAnchor.apply(window, edge) },
+                    onResizeEnd = { edge -> resizeAnchor.finish(window, edge) },
                 ),
             )
         }
@@ -298,4 +282,64 @@ private fun makeTrayIconBitmap(): ImageBitmap {
     canvas.drawPath(peak, fg)
     canvas.drawCircle(Offset(45f, 18f), 5f, fg)
     return bitmap
+}
+
+/**
+ * Edge-resize anchored to absolute screen coordinates.
+ *
+ * The old implementation applied each Compose drag event's
+ * component-relative delta incrementally via setBounds. Moving or
+ * resizing the window changes the pointer's component-relative
+ * position, so the next delta partly reversed the previous one —
+ * a feedback loop that made the window jitter while dragging
+ * (worse under Windows DPI scaling, where Compose pointer px and
+ * AWT user-space units also differ). Anchoring to the pointer's
+ * screen position and the bounds captured at drag start makes the
+ * result a pure function of where the pointer is now.
+ */
+private class ResizeAnchor {
+    private var startBounds: java.awt.Rectangle? = null
+    private var startMouse: java.awt.Point? = null
+
+    fun start(window: java.awt.Window) {
+        startBounds = window.bounds
+        startMouse = mouseLocation()
+    }
+
+    fun apply(window: java.awt.Window, edge: ResizeEdge) {
+        val b = startBounds ?: return
+        val from = startMouse ?: return
+        val now = mouseLocation() ?: return
+        val dx = now.x - from.x
+        val dy = now.y - from.y
+        var x = b.x; var y = b.y; var w = b.width; var h = b.height
+        when (edge) {
+            ResizeEdge.Left -> { x += dx; w -= dx }
+            ResizeEdge.Right -> w += dx
+            ResizeEdge.Top -> { y += dy; h -= dy }
+            ResizeEdge.Bottom -> h += dy
+            ResizeEdge.TopLeft -> { x += dx; w -= dx; y += dy; h -= dy }
+            ResizeEdge.TopRight -> { w += dx; y += dy; h -= dy }
+            ResizeEdge.BottomLeft -> { x += dx; w -= dx; h += dy }
+            ResizeEdge.BottomRight -> { w += dx; h += dy }
+        }
+        val minW = 960; val minH = 620
+        if (w < minW) { if (edge.name.contains("Left")) x -= (minW - w); w = minW }
+        if (h < minH) { if (edge.name.contains("Top")) y -= (minH - h); h = minH }
+        if (window.bounds != java.awt.Rectangle(x, y, w, h)) {
+            window.setBounds(x, y, w, h)
+        }
+    }
+
+    fun finish(window: java.awt.Window, edge: ResizeEdge) {
+        apply(window, edge)
+        startBounds = null
+        startMouse = null
+    }
+
+    private fun mouseLocation(): java.awt.Point? = try {
+        java.awt.MouseInfo.getPointerInfo()?.location
+    } catch (e: Throwable) {
+        null
+    }
 }
