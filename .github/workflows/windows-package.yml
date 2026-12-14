@@ -8,7 +8,12 @@ jobs:
   package:
     runs-on: windows-latest
     steps:
+      # fetch-depth 0: package version is 0.1.<commit count>, which needs
+      # full history; a shallow checkout would reset the version to 0.1.1
+      # and break in-place MSI/EXE upgrades.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
