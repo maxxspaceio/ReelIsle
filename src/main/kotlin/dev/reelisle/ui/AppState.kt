@@ -67,6 +67,7 @@ data class ConfirmReq(val title: String, val body: String, val confirmLabel: Str
 data class PromptReq(
     val title: String, val label: String, val initial: String = "",
     val hint: String = "", val confirmLabel: String = "保存",
+    val allowEmpty: Boolean = false,
     val action: (String) -> Unit,
 )
 

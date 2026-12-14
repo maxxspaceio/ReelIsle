@@ -160,6 +160,7 @@ fun AutoFocusTextField(
     label: String? = null,
     placeholder: String? = null,
     modifier: Modifier = Modifier,
+    onSubmit: (() -> Unit)? = null,
 ) {
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -177,6 +178,12 @@ fun AutoFocusTextField(
         label = labelContent,
         placeholder = placeholderContent,
         singleLine = true,
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+            imeAction = androidx.compose.ui.text.input.ImeAction.Done,
+        ),
+        keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+            onDone = { onSubmit?.invoke() },
+        ),
         modifier = modifier.focusRequester(focusRequester).trackTextFocus(state),
     )
 }
@@ -790,7 +797,7 @@ private fun Sidebar(state: AppState, forceCollapsed: Boolean = false) {
                                 state.prompt = PromptReq(
                                     "编辑分组「${group.name}」成员", "标签（逗号分隔）",
                                     group.tags.joinToString(","),
-                                    hint = "不存在的标签会自动创建；清空则分组无成员。",
+                                    hint = "不存在的标签会自动创建；清空则分组无成员。", allowEmpty = true,
                                 ) { value ->
                                     state.setTagGroupMembers(
                                         group,
@@ -1868,13 +1875,22 @@ private fun Dialogs(state: AppState) {
             title = { Text("为 ${state.tab.selection.size} 个素材加标签") },
             text = {
                 AutoFocusTextField(state, tag, { tag = it }, label = "标签名",
-                    modifier = Modifier.fillMaxWidth())
+                    modifier = Modifier.fillMaxWidth(),
+                    onSubmit = {
+                        if (tag.isNotBlank()) {
+                            state.addTag(state.tab.selection.toList(), tag)
+                            state.showBatchTag = false
+                        }
+                    })
             },
             confirmButton = {
-                Button(onClick = {
-                    state.addTag(state.tab.selection.toList(), tag)
-                    state.showBatchTag = false
-                }) { Text("添加") }
+                Button(
+                    onClick = {
+                        state.addTag(state.tab.selection.toList(), tag)
+                        state.showBatchTag = false
+                    },
+                    enabled = tag.isNotBlank(),
+                ) { Text("添加") }
             },
             dismissButton = { TextButton(onClick = { state.showBatchTag = false }) { Text("取消") } },
         )
@@ -1903,10 +1919,13 @@ private fun Dialogs(state: AppState) {
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    state.batchRename(state.selectedAssets(), template)
-                    state.showBatchRename = false
-                }) { Text("重命名") }
+                Button(
+                    onClick = {
+                        state.batchRename(state.selectedAssets(), template)
+                        state.showBatchRename = false
+                    },
+                    enabled = template.isNotBlank(),
+                ) { Text("重命名") }
             },
             dismissButton = { TextButton(onClick = { state.showBatchRename = false }) { Text("取消") } },
         )
@@ -1925,11 +1944,12 @@ private fun Dialogs(state: AppState) {
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    // Unsupported scope: keep the dialog open with the reason
-                    // in the status bar instead of silently dropping scope.
-                    if (state.saveSmartFolder(name)) state.showSaveSmart = false
-                }) { Text("保存") }
+                Button(
+                    onClick = {
+                        if (state.saveSmartFolder(name)) state.showSaveSmart = false
+                    },
+                    enabled = name.isNotBlank(),
+                ) { Text("保存") }
             },
             dismissButton = { TextButton(onClick = { state.showSaveSmart = false }) { Text("取消") } },
         )
@@ -1942,7 +1962,12 @@ private fun Dialogs(state: AppState) {
             text = {
                 Column {
                     AutoFocusTextField(state, value, { value = it }, label = req.label,
-                        modifier = Modifier.fillMaxWidth())
+                        modifier = Modifier.fillMaxWidth(),
+                        onSubmit = {
+                            if (req.allowEmpty || value.isNotBlank()) {
+                                state.prompt = null; req.action(value.trim())
+                            }
+                        })
                     if (req.hint.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text(req.hint, color = Muted, fontSize = 12.sp)
@@ -1950,9 +1975,10 @@ private fun Dialogs(state: AppState) {
                 }
             },
             confirmButton = {
-                Button(onClick = { state.prompt = null; req.action(value.trim()) }) {
-                    Text(req.confirmLabel)
-                }
+                Button(
+                    onClick = { state.prompt = null; req.action(value.trim()) },
+                    enabled = req.allowEmpty || value.isNotBlank(),
+                ) { Text(req.confirmLabel) }
             },
             dismissButton = { TextButton(onClick = { state.prompt = null }) { Text("取消") } },
         )
