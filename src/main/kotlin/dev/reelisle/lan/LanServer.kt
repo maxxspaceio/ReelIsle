@@ -1104,6 +1104,10 @@ fun Application.reelisleModule(
         }
 
         get("/api/v1/uploads/{id}") {
+            if (!device.canUpload) {
+                call.respondError(HttpStatusCode.Forbidden, "upload_not_allowed", "该设备未开启上传权限")
+                return@get
+            }
             val session = io { uploads.session(call.parameters["id"].orEmpty(), device.id) }
             if (session == null) {
                 call.respondError(HttpStatusCode.NotFound, "not_found", "上传会话不存在或已过期")

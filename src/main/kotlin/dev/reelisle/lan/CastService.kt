@@ -62,6 +62,7 @@ internal data class SsdpHit(val location: String, val sourceIp: String?)
  * source. Responses are capped at 256 KiB and redirects are never followed.
  */
 class CastService {
+    companion object { const val MAX_LINKS = 256 }
     private val links = ConcurrentHashMap<String, CastLink>()
     private val random = SecureRandom()
     private val discoverLock = Any()
@@ -74,9 +75,15 @@ class CastService {
         val token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         val link = CastLink(token, assetId, preset, System.currentTimeMillis() + ttlMs)
         links[token] = link
-        // Opportunistic cleanup of expired links.
+        // Opportunistic cleanup of expired links + hard cap so a paired
+        // device cannot grow this map without bound.
         val now = System.currentTimeMillis()
         links.entries.removeIf { it.value.expiresAtMs < now }
+        if (links.size > MAX_LINKS) {
+            links.entries.sortedBy { it.value.expiresAtMs }
+                .take(links.size - MAX_LINKS)
+                .forEach { links.remove(it.key) }
+        }
         return link
     }
 
@@ -120,13 +127,29 @@ class CastService {
                 .filter { validateDlnaUrl(it.location, it.sourceIp) }
                 .distinctBy { it.location }
                 .take(MAX_DESCRIPTION_FETCHES)
-            val devices = hits.mapNotNull { hit ->
-                runCatching {
-                    val xml = httpGet(hit.location, hit.sourceIp, timeoutMs = 2500)
-                        ?: return@runCatching null
-                    parseDescription(xml, hit.location, hit.sourceIp)
-                }.getOrNull()
-            }.distinctBy { it.controlUrl }
+            // Parallel description fetches: serial 32 x 2.5s could block
+            // discovery for over a minute on a LAN full of slow devices.
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(8) { r ->
+                Thread(r, "reelisle-cast-discover").apply { isDaemon = true }
+            }
+            val devices = try {
+                val futures = hits.map { hit ->
+                    pool.submit<CastDevice?> {
+                        runCatching {
+                            val xml = httpGet(hit.location, hit.sourceIp, timeoutMs = 2500)
+                                ?: return@runCatching null
+                            parseDescription(xml, hit.location, hit.sourceIp)
+                        }.getOrNull()
+                    }
+                }
+                futures.mapNotNull {
+                    runCatching {
+                        it.get(6, java.util.concurrent.TimeUnit.SECONDS)
+                    }.getOrNull()
+                }.distinctBy { it.controlUrl }
+            } finally {
+                pool.shutdownNow()
+            }
             cachedDevices = devices
             cachedAt = System.currentTimeMillis()
             return devices

@@ -94,6 +94,16 @@ class UploadService(
             throw UploadException("文件哈希格式无效")
         }
         cleanupExpiredThrottled()
+        // Quota check + session registration must be atomic, otherwise
+        // concurrent creates can all pass the quota gate.
+        return synchronized(createLock) { createLocked(deviceId, fileName, sizeBytes, normalizedSha) }
+    }
+
+    private val createLock = Any()
+
+    private fun createLocked(
+        deviceId: Long, fileName: String, sizeBytes: Long, normalizedSha: String?,
+    ): UploadSession {
         val mine = sessions.values.filter { it.deviceId == deviceId && !isExpired(it) }
         if (mine.size >= maxSessionsPerDevice) {
             throw UploadException("同时进行的上传过多（最多 $maxSessionsPerDevice 个），请先完成或取消已有上传")
@@ -400,7 +410,14 @@ class UploadService(
             if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return null
             val ext = MediaTypes.extensionOf(cleaned)
             if (ext.isEmpty()) return null
-            val stem = cleaned.dropLast(ext.length + 1).trim().ifEmpty { "upload" }
+            var stem = cleaned.dropLast(ext.length + 1).trim().ifEmpty { "upload" }
+            // Windows reserved device names can never be created.
+            if (stem.uppercase() in setOf(
+                    "CON", "PRN", "AUX", "NUL",
+                    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+                )
+            ) stem = "_$stem"
             val limitedStem = if (stem.length > 120) stem.take(120) else stem
             return "$limitedStem.$ext"
         }
