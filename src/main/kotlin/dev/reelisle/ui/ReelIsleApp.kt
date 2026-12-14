@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
@@ -1101,7 +1102,7 @@ private fun SearchField(state: AppState, query: String, onQueryChange: (String) 
                     value = query,
                     onValueChange = { onQueryChange(it.replace("\n", "").replace("\r", "")) },
                     singleLine = true,
-                    textStyle = TextStyle(color = Ink, fontSize = 13.sp),
+                    textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp),
                     cursorBrush = SolidColor(BrandBright),
                     modifier = Modifier.fillMaxWidth()
                         .onFocusChanged { focused = it.isFocused }
@@ -1738,12 +1739,25 @@ private fun StatusBar(state: AppState) {
 @Composable
 private fun Dialogs(state: AppState) {
     state.confirm?.let { req ->
+        val danger = listOf("删除", "移除", "撤销", "清空", "恢复备份", "合并重复", "重新生成证书", "关闭并删除")
+            .any { req.title.contains(it) }
         AlertDialog(
             onDismissRequest = { state.confirm = null },
+            icon = if (danger) {
+                { Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error) }
+            } else null,
             title = { Text(req.title) },
             text = { Text(req.body) },
             confirmButton = {
-                Button(onClick = { state.confirm = null; req.action() }) { Text(req.confirmLabel) }
+                Button(
+                    onClick = { state.confirm = null; req.action() },
+                    colors = if (danger) {
+                        androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        )
+                    } else androidx.compose.material3.ButtonDefaults.buttonColors(),
+                ) { Text(req.confirmLabel) }
             },
             dismissButton = { TextButton(onClick = { state.confirm = null }) { Text("取消") } },
         )

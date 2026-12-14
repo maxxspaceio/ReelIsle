@@ -66,7 +66,7 @@ val LightPalette = Palette(
     panel3 = Color(0xFFECE8E6),
     line = Color(0xFFE3DDDA),
     muted = Color(0xFF5C5350),
-    faint = Color(0xFF7D716C),
+    faint = Color(0xFF6E625D),
     warning = Color(0xFF9A6B00),
 )
 
@@ -87,9 +87,13 @@ val Muted: Color get() = ThemeState.palette.muted
 val Faint: Color get() = ThemeState.palette.faint
 val Warning: Color get() = ThemeState.palette.warning
 
+// Semantic colour: primary is neutral ink (filled buttons / switches /
+    // sliders / progress), coral is reserved for brand + selection accents,
+    // error alone signals danger. Previously primary == coral == error-ish,
+    // so every action looked dangerous and danger looked ordinary.
 private val DarkScheme = darkColorScheme(
-    primary = Color(0xFFFF8A75),
-    onPrimary = Color(0xFF3D0F08),
+    primary = Color(0xFFF3E9E6),
+    onPrimary = Color(0xFF241B19),
     primaryContainer = Color(0xFF4A1F18),
     onPrimaryContainer = Color(0xFFFFD9D2),
     secondary = Color(0xFFC9A79E),
@@ -105,7 +109,7 @@ private val DarkScheme = darkColorScheme(
 )
 
 private val LightScheme = lightColorScheme(
-    primary = Color(0xFFBE3520),
+    primary = Color(0xFF2B1D1A),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFFBE3DE),
     onPrimaryContainer = Color(0xFF5C160C),
