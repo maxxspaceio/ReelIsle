@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit
 enum class ThemeMode { Dark, Light, System }
 
 object UiPrefs {
-    var themeMode by mutableStateOf(ThemeMode.Dark)
+    var themeMode by mutableStateOf(ThemeMode.Light)
     var densityDp by mutableFloatStateOf(210f)
     var closeToTray by mutableStateOf(true)
 
@@ -55,7 +55,7 @@ object UiPrefs {
             } catch (e: Exception) { /* defaults */ }
             densityDp = props.getProperty("densityDp")?.toFloatOrNull()?.coerceIn(120f, 360f) ?: 210f
             closeToTray = props.getProperty("closeToTray")?.toBooleanStrictOrNull() ?: true
-            themeMode = props.getProperty("themeMode")?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.Dark
+            themeMode = props.getProperty("themeMode")?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.Light
         }
     }
 

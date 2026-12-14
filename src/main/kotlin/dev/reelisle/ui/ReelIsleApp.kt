@@ -653,6 +653,9 @@ private fun Sidebar(state: AppState) {
             onClick = { state.addFolder() },
             modifier = Modifier.fillMaxWidth().padding(12.dp),
             shape = RoundedCornerShape(10.dp),
+            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                containerColor = BrandSoft, contentColor = BrandBright,
+            ),
         ) {
             Icon(Icons.Filled.Add, null, Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))

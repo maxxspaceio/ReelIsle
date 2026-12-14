@@ -83,11 +83,11 @@ fun BrandLogo(sizeDp: Int, modifier: Modifier = Modifier) {
 fun Pill(text: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier.clip(RoundedCornerShape(50))
-            .background(if (selected) Brand else Panel2)
+            .background(if (selected) BrandSoft else Panel2)
             .clickable { onClick() }
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Text(text, color = if (selected) Color.White else Muted, fontSize = 12.sp,
+        Text(text, color = if (selected) BrandBright else Muted, fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
     }
 }

@@ -1,5 +1,32 @@
-/* Brand: coral #F4513C. Dark default, light via system or manual toggle. */
+/* Brand: coral #F4513C as accent only. Light (white-dominant) is the
+   default; dark applies when chosen, or via system when set to system. */
 :root {
+  --brand: #c93a26;
+  --brand-bright: #be3520;
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f5f4f3;
+  --text: #2b1d1a;
+  --muted: #5f4f4b;
+  --border: #e3ddda;
+  --danger: #b3261e;
+  --topbar: rgba(255, 255, 255, .92);
+  --toast: #2b1d1a;
+  --banner: #fbe3de;
+  --banner-text: #5c160c;
+  --warn-bg: #fdf0d8;
+  --warn-text: #7a5200;
+  --skeleton-a: #f5f4f3;
+  --skeleton-b: #e9deda;
+  --error-bg: #fdecea;
+  --error-border: #e8b4b0;
+  --error-text: #7a1a14;
+  --star: #9a6b00;
+  --tabbar-h: 56px;
+  color-scheme: light;
+  --brand-soft: #fdece8;
+}
+:root[data-theme="dark"] {
   --brand: #d93a26;
   --brand-bright: #ff8a75;
   --bg: #161111;
@@ -23,56 +50,35 @@
   --star: #f2c94c;
   --tabbar-h: 56px;
   color-scheme: dark;
+  --brand-soft: #4a1f18;
 }
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    --brand: #c93a26;
-    --brand-bright: #be3520;
-    --bg: #faf6f4;
-    --surface: #ffffff;
-    --surface-2: #f3ece9;
-    --text: #2b1d1a;
-    --muted: #5f4f4b;
-    --border: #dccfcb;
-    --danger: #b3261e;
-    --topbar: rgba(250, 246, 244, .92);
-    --toast: #2b1d1a;
-    --banner: #fbe3de;
-    --banner-text: #5c160c;
-    --warn-bg: #fdf0d8;
-    --warn-text: #7a5200;
-    --skeleton-a: #f3ece9;
-    --skeleton-b: #e9deda;
-    --error-bg: #fdecea;
-    --error-border: #e8b4b0;
-    --error-text: #7a1a14;
-    --star: #9a6b00;
-    color-scheme: light;
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+  --brand: #d93a26;
+  --brand-bright: #ff8a75;
+  --bg: #161111;
+  --surface: #1e1818;
+  --surface-2: #282020;
+  --text: #f3e9e6;
+  --muted: #c9b8b4;
+  --border: #453636;
+  --danger: #ff8a7a;
+  --topbar: rgba(22, 17, 17, .92);
+  --toast: #332828;
+  --banner: #3a2019;
+  --banner-text: #ffd9d2;
+  --warn-bg: #4a2b12;
+  --warn-text: #ffd9a8;
+  --skeleton-a: #282020;
+  --skeleton-b: #3a2d2d;
+  --error-bg: #2a1818;
+  --error-border: #5a3436;
+  --error-text: #f0c9cc;
+  --star: #f2c94c;
+  --tabbar-h: 56px;
+  color-scheme: dark;
+  --brand-soft: #4a1f18;
   }
-}
-:root[data-theme="light"] {
-  --brand: #c93a26;
-  --brand-bright: #be3520;
-  --bg: #faf6f4;
-  --surface: #ffffff;
-  --surface-2: #f3ece9;
-  --text: #2b1d1a;
-  --muted: #5f4f4b;
-  --border: #dccfcb;
-  --danger: #b3261e;
-  --topbar: rgba(250, 246, 244, .92);
-  --toast: #2b1d1a;
-  --banner: #fbe3de;
-  --banner-text: #5c160c;
-  --warn-bg: #fdf0d8;
-  --warn-text: #7a5200;
-  --skeleton-a: #f3ece9;
-  --skeleton-b: #e9deda;
-  --error-bg: #fdecea;
-  --error-border: #e8b4b0;
-  --error-text: #7a1a14;
-  --star: #9a6b00;
-  color-scheme: light;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
@@ -137,7 +143,7 @@ input:focus { outline: 2px solid var(--brand); outline-offset: 0; }
   flex: 0 0 auto; padding: 7px 16px; border-radius: 999px;
   background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
 }
-.chip.active { background: var(--brand); border-color: var(--brand); color: #fff; }
+.chip.active { background: var(--brand-soft); border-color: var(--brand-soft); color: var(--brand-bright); font-weight: 600; }
 .filter-banner {
   display: flex; justify-content: space-between; align-items: center; gap: 10px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
@@ -325,4 +331,4 @@ input:focus { outline: 2px solid var(--brand); outline-offset: 0; }
 
 .theme-row { display: flex; gap: 8px; }
 .theme-row button { flex: 1; padding: 9px 0; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
-.theme-row button.active { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 600; }
+.theme-row button.active { background: var(--brand-soft); border-color: var(--brand-soft); color: var(--brand-bright); font-weight: 600; }

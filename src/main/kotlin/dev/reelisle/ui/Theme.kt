@@ -29,6 +29,7 @@ data class Palette(
     val dark: Boolean,
     val brand: Color,
     val brandBright: Color,
+    val brandSoft: Color,
     val ink: Color,
     val panel: Color,
     val panel2: Color,
@@ -43,6 +44,7 @@ val DarkPalette = Palette(
     dark = true,
     brand = Color(0xFFD93A26),
     brandBright = Color(0xFFFF8A75),
+    brandSoft = Color(0xFF4A1F18),
     ink = Color(0xFF161111),
     panel = Color(0xFF1E1818),
     panel2 = Color(0xFF282020),
@@ -57,23 +59,25 @@ val LightPalette = Palette(
     dark = false,
     brand = Color(0xFFC93A26),
     brandBright = Color(0xFFBE3520),
-    ink = Color(0xFFFAF6F4),
+    brandSoft = Color(0xFFFDECE8),
+    ink = Color(0xFFFFFFFF),
     panel = Color(0xFFFFFFFF),
-    panel2 = Color(0xFFF3ECE9),
-    panel3 = Color(0xFFE9DEDA),
-    line = Color(0xFFDCCFCB),
-    muted = Color(0xFF5F4F4B),
-    faint = Color(0xFF7A6863),
+    panel2 = Color(0xFFF5F4F3),
+    panel3 = Color(0xFFECE8E6),
+    line = Color(0xFFE3DDDA),
+    muted = Color(0xFF5C5350),
+    faint = Color(0xFF7D716C),
     warning = Color(0xFF9A6B00),
 )
 
 object ThemeState {
-    var palette by mutableStateOf(DarkPalette)
+    var palette by mutableStateOf(LightPalette)
     val isDark: Boolean get() = palette.dark
 }
 
 val Brand: Color get() = ThemeState.palette.brand
 val BrandBright: Color get() = ThemeState.palette.brandBright
+val BrandSoft: Color get() = ThemeState.palette.brandSoft
 val Ink: Color get() = ThemeState.palette.ink
 val Panel: Color get() = ThemeState.palette.panel
 val Panel2: Color get() = ThemeState.palette.panel2
@@ -107,7 +111,7 @@ private val LightScheme = lightColorScheme(
     onPrimaryContainer = Color(0xFF5C160C),
     secondary = Color(0xFF7A5A52),
     background = LightPalette.ink,
-    onBackground = Color(0xFF2B1D1A),
+    onBackground = Color(0xFF241B19),
     surface = LightPalette.panel,
     onSurface = Color(0xFF2B1D1A),
     surfaceVariant = LightPalette.panel2,
