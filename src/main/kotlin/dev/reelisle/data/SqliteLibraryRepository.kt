@@ -4428,9 +4428,9 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
     override fun clearCache(kinds: Collection<String>): Long {
         // Whitelist only: never trash/, upload-tmp/, tls/, ai-models/, *.db.
         val allowed = setOf("thumbs", "previews", "frames", "transcode-cache")
+        require(kinds.all { it in allowed }) { "不允许清理的目录" }
         var freed = 0L
         for (kind in kinds) {
-            require(kind in allowed) { "不允许清理的目录：$kind" }
             val dir = dataDir.resolve(kind).normalize()
             require(dir.parent == dataDir.normalize()) { "缓存路径异常" }
             if (Files.isDirectory(dir)) {
@@ -4471,13 +4471,9 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         // Also snapshot the AI index when present (same backup set).
         val aiDb = dataDir.resolve("ai.db")
         if (Files.exists(aiDb)) {
-            runCatching {
-                Files.copy(
-                    aiDb,
-                    file.resolveSibling(file.fileName.toString() + ".ai.db"),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
+            // VACUUM INTO, not raw copy: AiStore runs WAL, a raw copy can
+            // miss committed AI rows still in the -wal file.
+            vacuumInto(aiDb, file.resolveSibling(file.fileName.toString() + ".ai.db"))
         }
         pruneBackups(dataDir)
         return readBackupInfo(file)
@@ -4493,7 +4489,10 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         val dir = backupDir(dataDir)
         if (!Files.isDirectory(dir)) return emptyList()
         return Files.list(dir).use { stream ->
-            stream.filter { it.fileName.toString().endsWith(".db") }.toList()
+            stream.filter {
+                val n = it.fileName.toString()
+                n.endsWith(".db") && !n.endsWith(".ai.db")
+            }.toList()
         }.map { readBackupInfo(it) }.sortedByDescending { it.createdAt }
     }
 

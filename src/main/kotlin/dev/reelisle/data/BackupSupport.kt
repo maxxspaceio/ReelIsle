@@ -81,7 +81,12 @@ internal fun validateBackupFile(backupFile: Path): Boolean {
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' " +
                     "AND name IN ('assets','roots','tags','smart_folders')",
             ).use { stmt -> if (stmt.step()) tables = stmt.getInt(0) }
-            ok && tables == 4
+            var userVersion = 0
+            conn.prepare("PRAGMA user_version").use { stmt ->
+                if (stmt.step()) userVersion = stmt.getInt(0)
+            }
+            // Refuse backups from a newer schema than this build knows.
+            ok && tables == 4 && userVersion <= SCHEMA_VERSION
         } finally {
             conn.close()
         }
@@ -95,7 +100,10 @@ internal fun pruneBackups(dataDir: Path, keep: Int = 7) {
     val dir = backupDir(dataDir)
     if (!Files.isDirectory(dir)) return
     val files = Files.list(dir).use { stream ->
-        stream.filter { it.fileName.toString().endsWith(".db") }.toList()
+        stream.filter {
+            val n = it.fileName.toString()
+            n.endsWith(".db") && !n.endsWith(".ai.db")
+        }.toList()
     }.sortedByDescending {
         try { Files.getLastModifiedTime(it).toMillis() } catch (e: Exception) { 0L }
     }
@@ -105,10 +113,39 @@ internal fun pruneBackups(dataDir: Path, keep: Int = 7) {
         if (file == newestValid) continue
         runCatching { Files.deleteIfExists(file) }
         runCatching { Files.deleteIfExists(manifestPath(file)) }
+        runCatching {
+            Files.deleteIfExists(file.resolveSibling(file.fileName.toString() + ".ai.db"))
+        }
     }
 }
 
 internal fun restoreMarker(dataDir: Path): Path = dataDir.resolve("restore-pending.txt")
+
+/** Consistent snapshot via VACUUM INTO (includes WAL content). */
+internal fun vacuumInto(src: Path, dst: Path): Boolean = try {
+    Files.deleteIfExists(dst)
+    val conn = BundledSQLiteDriver().open(src.toString())
+    try {
+        val literal = "'" + dst.toString().replace("'", "''") + "'"
+        conn.prepare("VACUUM INTO $literal").use { it.step() }
+    } finally {
+        conn.close()
+    }
+    Files.isRegularFile(dst) && Files.size(dst) > 0
+} catch (e: Exception) {
+    false
+}
+
+/** Replace [dst] with [src] via temp file + atomic rename. */
+internal fun atomicReplace(src: Path, dst: Path) {
+    val tmp = dst.resolveSibling(dst.fileName.toString() + ".restore-tmp")
+    Files.copy(src, tmp, StandardCopyOption.REPLACE_EXISTING)
+    try {
+        Files.move(tmp, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } catch (e: Exception) {
+        Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING)
+    }
+}
 
 /**
  * Applies a staged restore before the database is opened. The current
@@ -137,12 +174,38 @@ internal fun applyStagedRestoreIfAny(dataDir: Path) {
         if (Files.exists(db)) {
             val safety = backupDir(dataDir)
                 .resolve("reelisle-${backupStamp()}-pre-restore.db")
-            Files.copy(db, safety, StandardCopyOption.REPLACE_EXISTING)
+            // VACUUM INTO captures committed WAL content; raw copy of the
+            // main file alone would silently drop it.
+            if (!vacuumInto(db, safety)) {
+                Files.copy(db, safety, StandardCopyOption.REPLACE_EXISTING)
+                val wal = dataDir.resolve("reelisle.db-wal")
+                if (Files.exists(wal)) {
+                    Files.copy(
+                        wal,
+                        safety.resolveSibling(safety.fileName.toString() + "-wal"),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+            }
             writeBackupManifest(safety, System.currentTimeMillis(), 0, SCHEMA_VERSION)
+            val aiDb = dataDir.resolve("ai.db")
+            if (Files.exists(aiDb)) {
+                vacuumInto(aiDb, safety.resolveSibling(safety.fileName.toString() + ".ai.db"))
+            }
         }
-        Files.copy(backupPath, db, StandardCopyOption.REPLACE_EXISTING)
+        atomicReplace(backupPath, db)
         Files.deleteIfExists(dataDir.resolve("reelisle.db-wal"))
         Files.deleteIfExists(dataDir.resolve("reelisle.db-shm"))
+        // Paired AI index: restore the companion snapshot when present so
+        // asset ids and AI rows stay at the same point in time.
+        val aiCompanion = backupPath.resolveSibling(
+            backupPath.fileName.toString() + ".ai.db",
+        )
+        if (Files.isRegularFile(aiCompanion)) {
+            atomicReplace(aiCompanion, dataDir.resolve("ai.db"))
+            Files.deleteIfExists(dataDir.resolve("ai.db-wal"))
+            Files.deleteIfExists(dataDir.resolve("ai.db-shm"))
+        }
     } catch (e: Exception) {
         runCatching {
             Files.writeString(
