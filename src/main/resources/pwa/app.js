@@ -1432,6 +1432,28 @@ function init() {
       });
   });
 
+  // Appearance: system / light / dark, persisted on this phone.
+  function applyThemeChoice(choice) {
+    try {
+      if (choice === 'light' || choice === 'dark') {
+        document.documentElement.dataset.theme = choice;
+        localStorage.setItem('reelisle-theme', choice);
+      } else {
+        delete document.documentElement.dataset.theme;
+        localStorage.removeItem('reelisle-theme');
+      }
+    } catch (e) { /* private mode */ }
+    document.querySelectorAll('#themeRow button').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.themeChoice === choice);
+    });
+  }
+  var savedTheme = 'system';
+  try { savedTheme = localStorage.getItem('reelisle-theme') || 'system'; } catch (e) {}
+  applyThemeChoice(savedTheme);
+  document.querySelectorAll('#themeRow button').forEach(function (b) {
+    b.addEventListener('click', function () { applyThemeChoice(b.dataset.themeChoice); });
+  });
+
   window.addEventListener('online', function () {
     if (state.token) { loadSummary(); scheduleRefresh('library.changed', {}); }
   });

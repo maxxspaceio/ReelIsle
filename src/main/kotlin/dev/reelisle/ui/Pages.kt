@@ -719,6 +719,17 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
             item { SettingsGroupLabel("外观与行为") }
             item {
                 Card(Modifier.fillMaxWidth()) {
+                    Text("外观", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Text("深色适合看图，浅色适合白天整理；跟随系统会随 Windows 主题切换。选择会保存，重启后恢复。",
+                        color = Muted, fontSize = 12.sp)
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("深色", UiPrefs.themeMode == ThemeMode.Dark) { UiPrefs.updateThemeMode(ThemeMode.Dark) }
+                        Pill("浅色", UiPrefs.themeMode == ThemeMode.Light) { UiPrefs.updateThemeMode(ThemeMode.Light) }
+                        Pill("跟随系统", UiPrefs.themeMode == ThemeMode.System) { UiPrefs.updateThemeMode(ThemeMode.System) }
+                    }
+                    Spacer(Modifier.height(18.dp))
                     Text("窗口与托盘", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     Spacer(Modifier.height(10.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -733,7 +744,7 @@ fun SettingsPage(state: AppState, modifier: Modifier) {
                                         (UiPrefs.trayUnavailableReason?.let { "（$it）" } ?: "") +
                                         "，此项已禁用：点关闭将直接退出应用，避免窗口隐藏后无法找回。"
                                 },
-                                color = if (UiPrefs.trayAvailable) Muted else Color(0xFFF2C94C),
+                                color = if (UiPrefs.trayAvailable) Muted else Warning,
                                 fontSize = 12.sp,
                             )
                         }
@@ -808,7 +819,7 @@ private fun AiSettingsCard(state: AppState) {
         if (!state.aiEnabled) {
             Spacer(Modifier.height(8.dp))
             Text("AI 未启用。开启并下载下方模型后，后台会自动索引新增/变更素材（可暂停）。",
-                color = Color(0xFFF2C94C), fontSize = 12.sp)
+                color = Warning, fontSize = 12.sp)
         }
         Spacer(Modifier.height(12.dp))
         ModelCatalog.packs.forEach { pack ->
@@ -837,7 +848,7 @@ private fun AiSettingsCard(state: AppState) {
                             },
                             color = when {
                                 installed && state.modelVerified[pack.id] == false ->
-                                    Color(0xFFF2C94C)
+                                    Warning
                                 installed -> BrandBright
                                 else -> Faint
                             },
@@ -1387,7 +1398,7 @@ private fun HealthCacheBackupCard(state: AppState) {
             if (health.missingSample.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 Text("失效文件（前 ${health.missingSample.size} 个）：在侧栏根目录点「重新定位」可指向新位置，标签与相册保留。",
-                    color = Color(0xFFF2C94C), fontSize = 12.sp)
+                    color = Warning, fontSize = 12.sp)
                 health.missingSample.take(5).forEach { asset ->
                     Text("· ${asset.absolutePath}", color = Muted, fontSize = 11.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1425,7 +1436,7 @@ private fun HealthCacheBackupCard(state: AppState) {
         if (state.pendingRestorePath != null) {
             Spacer(Modifier.height(8.dp))
             Text("已安排恢复：${state.pendingRestorePath}（重启后生效）",
-                color = Color(0xFFF2C94C), fontSize = 12.sp)
+                color = Warning, fontSize = 12.sp)
             TextButton(onClick = { state.cancelStagedRestore() }) { Text("取消恢复") }
         }
         Spacer(Modifier.height(8.dp))
@@ -1439,7 +1450,7 @@ private fun HealthCacheBackupCard(state: AppState) {
                     Text(
                         "${fmtDate(backup.createdAt)} · ${backup.assetCount} 个素材 · ${fmtBytes(backup.bytes)}" +
                             if (backup.valid) " · 校验正常" else " · 校验异常",
-                        color = if (backup.valid) Muted else Color(0xFFF2C94C), fontSize = 11.sp,
+                        color = if (backup.valid) Muted else Warning, fontSize = 11.sp,
                     )
                 }
                 OutlinedButton(
@@ -1481,7 +1492,7 @@ private fun FfmpegCard(state: AppState) {
                 "未检测到 FFmpeg：视频封面、手机转码与 HEIC/RAW 等预览会受影响；" +
                     "图片浏览与桌面 mpv 播放不受影响。安装包不捆绑 FFmpeg（官方精简构建约 110MB），" +
                     "可在此引导下载到数据目录（断点续传 + SHA-256 校验）。",
-                color = Color(0xFFF2C94C), fontSize = 12.sp,
+                color = Warning, fontSize = 12.sp,
             )
         }
         Spacer(Modifier.height(12.dp))

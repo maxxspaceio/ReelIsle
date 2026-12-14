@@ -147,7 +147,7 @@ fun DetailPanel(state: AppState, asset: Asset) {
                 Icon(
                     if (star <= asset.rating) Icons.Filled.Star else Icons.Filled.StarBorder,
                     "评分 $star",
-                    tint = if (star <= asset.rating) Color(0xFFF2C94C) else Faint,
+                    tint = if (star <= asset.rating) Warning else Faint,
                     modifier = Modifier.size(24.dp).clickable {
                         state.setRating(listOf(asset.id), if (asset.rating == star) 0 else star)
                     },

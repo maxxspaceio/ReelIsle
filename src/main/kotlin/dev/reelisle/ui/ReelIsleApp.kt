@@ -375,10 +375,7 @@ private fun Sidebar(state: AppState) {
     val tab = state.tab
     Column(Modifier.width(if (state.sidebarCollapsed) 64.dp else 232.dp).fillMaxHeight().background(Panel)) {
         Row(Modifier.padding(start = 16.dp, top = 18.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(Brand),
-                contentAlignment = Alignment.Center,
-            ) { Text("屿", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+            BrandLogo(34)
             if (!state.sidebarCollapsed) {
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
@@ -621,7 +618,7 @@ private fun Sidebar(state: AppState) {
                                 "error" -> "异常"
                                 else -> "在线"
                             },
-                            color = if (root.status == "offline") Color(0xFFF2C94C) else Faint, fontSize = 10.sp,
+                            color = if (root.status == "offline") Warning else Faint, fontSize = 10.sp,
                         )
                         Spacer(Modifier.width(10.dp))
                         Text(if (root.pinned) "取消固定" else "固定", color = Muted, fontSize = 10.sp,
@@ -842,7 +839,7 @@ private fun LibraryPage(state: AppState, modifier: Modifier) {
                             .padding(horizontal = 8.dp, vertical = 3.dp))
                 }
                 parsedSearch.errors.forEach { error ->
-                    Text("⚠ ${error.token}：${error.message}", color = Color(0xFFF2C94C), fontSize = 11.sp,
+                    Text("⚠ ${error.token}：${error.message}", color = Warning, fontSize = 11.sp,
                         modifier = Modifier.clip(RoundedCornerShape(50)).background(Panel2)
                             .padding(horizontal = 8.dp, vertical = 3.dp))
                 }
@@ -980,7 +977,7 @@ private fun AssetContextMenu(state: AppState) {
                             Icon(
                                 if (star <= asset.rating) Icons.Filled.Star else Icons.Filled.StarBorder,
                                 "评分 $star",
-                                tint = if (star <= asset.rating) Color(0xFFF2C94C) else Faint,
+                                tint = if (star <= asset.rating) Warning else Faint,
                                 modifier = Modifier.size(20.dp).clickable {
                                     state.contextAsset = null
                                     state.setRating(ids, star)
@@ -1037,10 +1034,7 @@ private fun AssetContextMenu(state: AppState) {
 private fun EmptyLibrary(state: AppState, modifier: Modifier) {
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(430.dp)) {
-            Box(
-                Modifier.size(72.dp).clip(RoundedCornerShape(20.dp)).background(Brand),
-                contentAlignment = Alignment.Center,
-            ) { Text("屿", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold) }
+            BrandLogo(72)
             Spacer(Modifier.height(18.dp))
             Text("把素材收进你的岛", fontSize = 22.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
@@ -1250,7 +1244,7 @@ private fun AssetCard(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (asset.rating > 0) {
-                    Icon(Icons.Filled.Star, null, tint = Color(0xFFF2C94C), modifier = Modifier.size(12.dp))
+                    Icon(Icons.Filled.Star, null, tint = Warning, modifier = Modifier.size(12.dp))
                     Text("${asset.rating}", color = Muted, fontSize = 11.sp)
                     Spacer(Modifier.width(7.dp))
                 }
@@ -1339,7 +1333,7 @@ private fun StatusBar(state: AppState) {
                 modifier = Modifier.weight(1f),
             )
             if (state.longTaskLabel != null || state.progressLabel != null) {
-                Text("取消任务", color = Color(0xFFF2C94C), fontSize = 12.sp,
+                Text("取消任务", color = Warning, fontSize = 12.sp,
                     modifier = Modifier.clip(RoundedCornerShape(6.dp))
                         .clickable { state.cancelLongTask() }
                         .padding(horizontal = 8.dp, vertical = 4.dp))

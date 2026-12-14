@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0E7C86">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#161111">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#faf6f4">
+<script>try{var t=localStorage.getItem('reelisle-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(e){}</script>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -118,6 +120,14 @@
         <div class="kv"><span>连接状态</span><strong id="meConn">—</strong></div>
       </div>
       <p class="hint">权限由电脑端按这台设备单独设置：删除与上传默认关闭，改动即时生效。删除的素材会进入电脑回收站，可在电脑上撤销；评分、颜色、标签与收藏只改电脑上的索引，不动原文件。</p>
+      <h2 class="section-title">外观</h2>
+      <div class="card upload-card">
+        <div class="theme-row" id="themeRow">
+          <button type="button" data-theme-choice="system">跟随系统</button>
+          <button type="button" data-theme-choice="light">浅色</button>
+          <button type="button" data-theme-choice="dark">深色</button>
+        </div>
+      </div>
       <h2 class="section-title">上传到电脑</h2>
       <div class="card upload-card">
         <p id="uploadHint" class="hint"></p>

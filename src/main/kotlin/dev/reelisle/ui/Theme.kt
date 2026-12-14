@@ -1,48 +1,132 @@
 package dev.reelisle.ui
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-val Brand = Color(0xFF0E7C86)
-val BrandBright = Color(0xFF2FB3BE)
-val Ink = Color(0xFF0B1114)
-val Panel = Color(0xFF121A1E)
-val Panel2 = Color(0xFF182227)
-val Panel3 = Color(0xFF1F2C33)
-val Line = Color(0xFF26363E)
-val Muted = Color(0xFFA9BFC7)
-val Faint = Color(0xFF8299A3)
+/**
+ * Brand colour: coral #F4513C (双帧映屿 logo, finalised 2026-12-14,
+ * replacing the old teal #0E7C86). Filled surfaces use a deepened
+ * variant so white text keeps >= 4.5:1 contrast; text/icon accents use
+ * a brightened variant on dark and a deepened one on light.
+ *
+ * The palette is snapshot state: the top-level colour vals below read
+ * it, so composables that touched them recompose on theme switch
+ * without threading a palette object through the whole UI.
+ */
+data class Palette(
+    val dark: Boolean,
+    val brand: Color,
+    val brandBright: Color,
+    val ink: Color,
+    val panel: Color,
+    val panel2: Color,
+    val panel3: Color,
+    val line: Color,
+    val muted: Color,
+    val faint: Color,
+    val warning: Color,
+)
+
+val DarkPalette = Palette(
+    dark = true,
+    brand = Color(0xFFD93A26),
+    brandBright = Color(0xFFFF8A75),
+    ink = Color(0xFF161111),
+    panel = Color(0xFF1E1818),
+    panel2 = Color(0xFF282020),
+    panel3 = Color(0xFF332828),
+    line = Color(0xFF453636),
+    muted = Color(0xFFC9B8B4),
+    faint = Color(0xFFA8948F),
+    warning = Color(0xFFF2C94C),
+)
+
+val LightPalette = Palette(
+    dark = false,
+    brand = Color(0xFFC93A26),
+    brandBright = Color(0xFFBE3520),
+    ink = Color(0xFFFAF6F4),
+    panel = Color(0xFFFFFFFF),
+    panel2 = Color(0xFFF3ECE9),
+    panel3 = Color(0xFFE9DEDA),
+    line = Color(0xFFDCCFCB),
+    muted = Color(0xFF5F4F4B),
+    faint = Color(0xFF7A6863),
+    warning = Color(0xFF9A6B00),
+)
+
+object ThemeState {
+    var palette by mutableStateOf(DarkPalette)
+    val isDark: Boolean get() = palette.dark
+}
+
+val Brand: Color get() = ThemeState.palette.brand
+val BrandBright: Color get() = ThemeState.palette.brandBright
+val Ink: Color get() = ThemeState.palette.ink
+val Panel: Color get() = ThemeState.palette.panel
+val Panel2: Color get() = ThemeState.palette.panel2
+val Panel3: Color get() = ThemeState.palette.panel3
+val Line: Color get() = ThemeState.palette.line
+val Muted: Color get() = ThemeState.palette.muted
+val Faint: Color get() = ThemeState.palette.faint
+val Warning: Color get() = ThemeState.palette.warning
 
 private val DarkScheme = darkColorScheme(
-    primary = BrandBright,
-    onPrimary = Color(0xFF04282C),
-    primaryContainer = Color(0xFF0E3A40),
-    onPrimaryContainer = Color(0xFFBDEEF2),
-    secondary = Color(0xFF8FB8BE),
-    background = Ink,
-    onBackground = Color(0xFFE6EEF0),
-    surface = Panel,
-    onSurface = Color(0xFFE6EEF0),
-    surfaceVariant = Panel2,
-    onSurfaceVariant = Muted,
-    outline = Line,
-    outlineVariant = Line,
+    primary = Color(0xFFFF8A75),
+    onPrimary = Color(0xFF3D0F08),
+    primaryContainer = Color(0xFF4A1F18),
+    onPrimaryContainer = Color(0xFFFFD9D2),
+    secondary = Color(0xFFC9A79E),
+    background = DarkPalette.ink,
+    onBackground = Color(0xFFF3E9E6),
+    surface = DarkPalette.panel,
+    onSurface = Color(0xFFF3E9E6),
+    surfaceVariant = DarkPalette.panel2,
+    onSurfaceVariant = DarkPalette.muted,
+    outline = DarkPalette.line,
+    outlineVariant = DarkPalette.line,
     error = Color(0xFFFF8A7A),
+)
+
+private val LightScheme = lightColorScheme(
+    primary = Color(0xFFBE3520),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFFBE3DE),
+    onPrimaryContainer = Color(0xFF5C160C),
+    secondary = Color(0xFF7A5A52),
+    background = LightPalette.ink,
+    onBackground = Color(0xFF2B1D1A),
+    surface = LightPalette.panel,
+    onSurface = Color(0xFF2B1D1A),
+    surfaceVariant = LightPalette.panel2,
+    onSurfaceVariant = LightPalette.muted,
+    outline = LightPalette.line,
+    outlineVariant = LightPalette.line,
+    error = Color(0xFFB3261E),
 )
 
 @Composable
 fun ReelIsleTheme(content: @Composable () -> Unit) {
-    // Dark-first: the library is a viewing surface, photos read best on near-black.
-    val scheme = DarkScheme
+    val dark = when (UiPrefs.themeMode) {
+        ThemeMode.Dark -> true
+        ThemeMode.Light -> false
+        ThemeMode.System -> isSystemInDarkTheme()
+    }
+    ThemeState.palette = if (dark) DarkPalette else LightPalette
     MaterialTheme(
-        colorScheme = scheme,
+        colorScheme = if (dark) DarkScheme else LightScheme,
         typography = Typography(
             headlineSmall = TextStyle(fontFamily = FontFamily.Default, fontWeight = FontWeight.SemiBold, fontSize = 22.sp),
             titleMedium = TextStyle(fontFamily = FontFamily.Default, fontWeight = FontWeight.SemiBold, fontSize = 15.sp),
@@ -56,6 +140,7 @@ fun ReelIsleTheme(content: @Composable () -> Unit) {
     )
 }
 
+/** User colour labels: data semantics, unchanged by the brand recolour. */
 val ColorLabels: List<Pair<String, Color>> = listOf(
     "red" to Color(0xFFE5484D),
     "orange" to Color(0xFFF08A24),

@@ -23,7 +23,10 @@ import java.util.concurrent.TimeUnit
  * fsynced, then moved over the target, so a crash mid-write can never
  * leave a truncated preferences file.
  */
+enum class ThemeMode { Dark, Light, System }
+
 object UiPrefs {
+    var themeMode by mutableStateOf(ThemeMode.Dark)
     var densityDp by mutableFloatStateOf(210f)
     var closeToTray by mutableStateOf(true)
 
@@ -52,6 +55,7 @@ object UiPrefs {
             } catch (e: Exception) { /* defaults */ }
             densityDp = props.getProperty("densityDp")?.toFloatOrNull()?.coerceIn(120f, 360f) ?: 210f
             closeToTray = props.getProperty("closeToTray")?.toBooleanStrictOrNull() ?: true
+            themeMode = props.getProperty("themeMode")?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.Dark
         }
     }
 
@@ -65,6 +69,11 @@ object UiPrefs {
     fun updateDensity(value: Float) {
         densityDp = value.coerceIn(120f, 360f)
         put("densityDp", densityDp.toString())
+    }
+
+    fun updateThemeMode(value: ThemeMode) {
+        themeMode = value
+        put("themeMode", value.name)
     }
 
     fun updateCloseToTray(value: Boolean) {
