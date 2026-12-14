@@ -113,7 +113,7 @@ fun main(args: Array<String>) {
         if (trayProbe.available && trayIcon != null) Tray(
             state = trayState,
             icon = trayIcon,
-            tooltip = "映屿 ReelIsle",
+            tooltip = "ReelIsle",
             onAction = { windowVisible = true },
             menu = {
                 Item("打开主窗口", onClick = { windowVisible = true })
@@ -134,7 +134,7 @@ fun main(args: Array<String>) {
                     exitApp()
                 }
             },
-            title = "映屿 ReelIsle",
+            title = "ReelIsle",
             icon = remember { loadBrandIcon("icons/icon-256.png")?.let { BitmapPainter(it) } },
             state = windowState,
             visible = windowVisible,

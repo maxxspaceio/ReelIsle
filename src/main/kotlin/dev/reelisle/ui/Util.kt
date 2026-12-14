@@ -69,12 +69,12 @@ fun BrandLogo(sizeDp: Int, modifier: Modifier = Modifier) {
         } catch (e: Throwable) { null }
     }
     if (bitmap != null) {
-        Image(bitmap, contentDescription = "映屿 ReelIsle",
+        Image(bitmap, contentDescription = "ReelIsle",
             modifier = modifier.size(sizeDp.dp).clip(RoundedCornerShape((sizeDp * 0.24f).dp)))
     } else {
         Box(modifier.size(sizeDp.dp).clip(RoundedCornerShape((sizeDp * 0.24f).dp)).background(Brand),
             contentAlignment = androidx.compose.ui.Alignment.Center) {
-            Text("屿", color = Color.White, fontSize = (sizeDp * 0.5f).sp, fontWeight = FontWeight.Bold)
+            Text("R", color = Color.White, fontSize = (sizeDp * 0.5f).sp, fontWeight = FontWeight.Bold)
         }
     }
 }

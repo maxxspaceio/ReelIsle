@@ -81,6 +81,7 @@ compose.desktop {
             vendor = "MaxxSpace"
             windows {
                 menuGroup = "ReelIsle"
+                shortcut = true
                 perUserInstall = true
                 iconFile.set(project.file("packaging/reelisle.ico"))
             }

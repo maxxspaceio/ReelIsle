@@ -204,9 +204,9 @@ object TlsCertStore {
             $certB64
                   </data>
                   <key>PayloadDescription</key>
-                  <string>映屿 ReelIsle 局域网 HTTPS 证书</string>
+                  <string>ReelIsle 局域网 HTTPS 证书</string>
                   <key>PayloadDisplayName</key>
-                  <string>映屿 ReelIsle 局域网证书</string>
+                  <string>ReelIsle 局域网证书</string>
                   <key>PayloadIdentifier</key>
                   <string>dev.reelisle.lan.cert</string>
                   <key>PayloadType</key>
@@ -218,9 +218,9 @@ object TlsCertStore {
                 </dict>
               </array>
               <key>PayloadDescription</key>
-              <string>信任电脑上映屿 ReelIsle 的局域网 HTTPS 证书，安装后还需在「设置 &gt; 通用 &gt; 关于本机 &gt; 证书信任设置」中开启完全信任。</string>
+              <string>信任电脑上ReelIsle 的局域网 HTTPS 证书，安装后还需在「设置 &gt; 通用 &gt; 关于本机 &gt; 证书信任设置」中开启完全信任。</string>
               <key>PayloadDisplayName</key>
-              <string>映屿 ReelIsle 局域网证书</string>
+              <string>ReelIsle 局域网证书</string>
               <key>PayloadIdentifier</key>
               <string>dev.reelisle.lan.profile</string>
               <key>PayloadOrganization</key>

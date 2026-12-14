@@ -1524,7 +1524,7 @@ fun Application.reelisleModule(
                 !isPrivateOrUnparseableSource(call.request.local.remoteAddress)
             ) {
                 call.respondText(
-                    "<!DOCTYPE html><meta charset=utf-8><title>映屿</title>" +
+                    "<!DOCTYPE html><meta charset=utf-8><title>ReelIsle</title>" +
                         "<body style='background:#0b1114;color:#e8f0f1;font-family:sans-serif;" +
                         "display:grid;place-items:center;height:100vh;margin:0'>" +
                         "<p>播放链接不存在或已过期，请在手机上重新生成。</p>",
@@ -1549,7 +1549,7 @@ fun Application.reelisleModule(
             call.respondText(
                 "<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8>" +
                     "<meta name=viewport content='width=device-width,initial-scale=1'>" +
-                    "<title>映屿 · ${CastService.xmlEscape(asset.fileName)}</title></head>" +
+                    "<title>ReelIsle · ${CastService.xmlEscape(asset.fileName)}</title></head>" +
                     "<body style='background:#000;margin:0;display:grid;place-items:center;" +
                     "height:100vh'>$media</body></html>",
                 ContentType.Text.Html, HttpStatusCode.OK,

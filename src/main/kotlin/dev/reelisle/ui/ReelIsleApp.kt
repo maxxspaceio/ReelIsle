@@ -378,10 +378,8 @@ private fun Sidebar(state: AppState) {
             BrandLogo(34)
             if (!state.sidebarCollapsed) {
                 Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("映屿", fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    Text("ReelIsle", color = Faint, fontSize = 11.sp)
-                }
+                Text("ReelIsle", fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f))
             }
             Text(
                 if (state.sidebarCollapsed) "»" else "«",

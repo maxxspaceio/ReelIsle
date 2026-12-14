@@ -1,6 +1,6 @@
 'use strict';
 
-/* 映屿 ReelIsle 手机 PWA：同源访问电脑上的局域网服务。
+/* ReelIsle 手机 PWA：同源访问电脑上的局域网服务。
    令牌存 localStorage 并以 Bearer 头发送；<img>/<video>/EventSource 无法带头，
    依赖配对时服务端下发的 HttpOnly cookie（同源自动携带）。 */
 
@@ -348,7 +348,7 @@ function loadMore() {
     }
     if (!state.assets.length) {
       $('gridEmpty').hidden = true;
-      $('gridErrorText').textContent = '无法连接电脑。请确认同一 Wi-Fi 且电脑上的映屿正在运行，恢复后点重试。';
+      $('gridErrorText').textContent = '无法连接电脑。请确认同一 Wi-Fi 且电脑上的 ReelIsle 正在运行，恢复后点重试。';
       $('gridError').hidden = false;
     }
   }).then(function () {
