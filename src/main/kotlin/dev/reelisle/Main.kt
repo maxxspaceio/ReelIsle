@@ -164,21 +164,41 @@ fun main(args: Array<String>) {
                 window.addWindowFocusListener(listener)
                 onDispose { window.removeWindowFocusListener(listener) }
             }
+            // Manual maximise into the screen work area. An undecorated
+            // AWT frame maximised via WindowPlacement covers the whole
+            // screen including the Windows taskbar; setting bounds to
+            // the work area (screen minus taskbar insets) does not.
+            var maximized by remember { mutableStateOf(false) }
+            var restoreBounds by remember { mutableStateOf<java.awt.Rectangle?>(null) }
+            fun toggleMaximize() {
+                if (maximized) {
+                    restoreBounds?.let { window.bounds = it }
+                    maximized = false
+                } else {
+                    restoreBounds = window.bounds
+                    val work = workAreaForWindow(window)
+                    // Also cap OS-initiated maximisation (Win+Up / snap).
+                    try { window.maximizedBounds = work } catch (e: Throwable) { /* hint only */ }
+                    window.bounds = work
+                    maximized = true
+                }
+            }
             ReelIsleApp(
                 repo, lan,
                 windowVisible = windowVisible,
                 trayNotice = trayNotice,
                 focusClearNonce = focusClearNonce,
                 windowControls = WindowControls(
-                    isMaximized = windowState.placement == WindowPlacement.Maximized,
+                    isMaximized = maximized ||
+                        windowState.placement == WindowPlacement.Maximized,
                     onMinimize = { windowState.isMinimized = true },
                     onToggleMaximize = {
-                        windowState.placement =
-                            if (windowState.placement == WindowPlacement.Maximized) {
-                                WindowPlacement.Floating
-                            } else {
-                                WindowPlacement.Maximized
-                            }
+                        if (windowState.placement == WindowPlacement.Maximized) {
+                            windowState.placement = WindowPlacement.Floating
+                            maximized = false
+                        } else {
+                            toggleMaximize()
+                        }
                     },
                     onClose = { closeWindow() },
                     // Official native window move (JBR/standard handler),
@@ -342,4 +362,46 @@ private class ResizeAnchor {
     } catch (e: Throwable) {
         null
     }
+}
+
+/** Screen rectangle minus OS insets (taskbar/dock) = usable work area. */
+internal fun workArea(screen: java.awt.Rectangle, insets: java.awt.Insets): java.awt.Rectangle =
+    java.awt.Rectangle(
+        screen.x + insets.left,
+        screen.y + insets.top,
+        (screen.width - insets.left - insets.right).coerceAtLeast(1),
+        (screen.height - insets.top - insets.bottom).coerceAtLeast(1),
+    )
+
+/**
+ * Index of the screen the window mostly sits on (largest intersection
+ * area), or -1 when it intersects none (caller falls back to primary).
+ */
+internal fun pickScreenIndex(window: java.awt.Rectangle, screens: List<java.awt.Rectangle>): Int {
+    var best = -1
+    var bestArea = 0L
+    screens.forEachIndexed { index, screen ->
+        val overlap = window.intersection(screen)
+        val area = if (overlap.isEmpty) 0L else overlap.width.toLong() * overlap.height
+        if (area > bestArea) {
+            bestArea = area
+            best = index
+        }
+    }
+    return best
+}
+
+/** Work area of the display the window is on (multi-monitor aware). */
+private fun workAreaForWindow(window: java.awt.Window): java.awt.Rectangle {
+    val env = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
+    val devices = env.screenDevices.toList()
+    val index = pickScreenIndex(window.bounds, devices.map { it.defaultConfiguration.bounds })
+    val device = if (index >= 0) devices[index] else env.defaultScreenDevice
+    val config = device.defaultConfiguration
+    val insets = try {
+        java.awt.Toolkit.getDefaultToolkit().getScreenInsets(config)
+    } catch (e: Throwable) {
+        java.awt.Insets(0, 0, 0, 0)
+    }
+    return workArea(config.bounds, insets)
 }
