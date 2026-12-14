@@ -1349,7 +1349,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
         }
         if (filter.favoriteOnly) where.add("a.favorite=1")
         if (filter.minRating > 0) {
-            where.add("a.rating>=?"); args.add(filter.minRating.coerceAtMost(5))
+            where.add("a.rating>=?"); args.add(filter.minRating)
         }
         if (filter.rootId != null) {
             where.add("a.root_id=?"); args.add(filter.rootId)
@@ -1375,7 +1375,7 @@ class SqliteLibraryRepository(override val dataDir: Path) : LibraryRepository {
             args.add(escapeLike(tag) + "/%")
         }
         if (filter.maxRating != null) {
-            where.add("a.rating<=?"); args.add(filter.maxRating.coerceIn(0, 5))
+            where.add("a.rating<=?"); args.add(filter.maxRating)
         }
         if (filter.albumId != null) {
             where.add(

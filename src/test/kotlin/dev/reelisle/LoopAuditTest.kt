@@ -1,7 +1,8 @@
 package dev.reelisle
 
 import dev.reelisle.data.createRepository
-import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.*
+import dev.reelisle.model.SearchSyntax
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
@@ -25,5 +26,27 @@ class LoopAuditTest {
         repo.createAlbum("第三个")
         val groupAgain = repo.createTagGroup("风景组")
         assertEquals(group.id, groupAgain.id)
+    }
+
+    @Test fun searchSyntaxNegationFavAndBounds() {
+        // Negation only supports -tag:; others degrade with an error,
+        // never silently execute as a positive condition.
+        val neg = SearchSyntax.parse("-type:video")
+        assertEquals(1, neg.errors.size)
+        assertNull(neg.filter.mediaType)
+        assertTrue(SearchSyntax.parse("-tag:截图").errors.isEmpty())
+        // fav: invalid value is an error, not "unlimited".
+        assertEquals(1, SearchSyntax.parse("fav:banana").errors.size)
+        assertTrue(SearchSyntax.parse("fav:false").errors.isEmpty())
+        // rating:>5 / <0 keep impossible bounds (no results), not clamped.
+        assertEquals(6, SearchSyntax.parse("rating:>5").filter.minRating)
+        assertEquals(-1, SearchSyntax.parse("rating:<0").filter.maxRating)
+        // Reversed ranges are errors.
+        assertEquals(1, SearchSyntax.parse("size:100MB..1MB").errors.size)
+        assertEquals(1, SearchSyntax.parse("date:2026-06-01..2026-01-01").errors.size)
+        // Quoted values with spaces stay one condition.
+        val album = SearchSyntax.parse("album:\"我的 假期\"")
+        assertTrue(album.errors.isEmpty())
+        assertEquals("我的 假期", album.filter.albumName)
     }
 }

@@ -59,6 +59,10 @@ object SearchSyntax {
                 errors.add(SearchSyntaxError(token, pos, message))
                 keywords.add(token)
             }
+            if (negated && key != "tag") {
+                fail("否定只支持 -tag:，已按关键词搜索")
+                continue
+            }
             when (key) {
                 "tag" -> {
                     filter = if (negated) {
@@ -95,9 +99,17 @@ object SearchSyntax {
                     }
                 }
                 "fav", "favorite" -> {
-                    val v = value.lowercase() in setOf("true", "1", "yes", "是")
-                    filter = filter.copy(favoriteOnly = v)
-                    conditions.add(if (v) "仅收藏" else "不限收藏")
+                    when (value.lowercase()) {
+                        "true", "1", "yes", "是" -> {
+                            filter = filter.copy(favoriteOnly = true)
+                            conditions.add("仅收藏")
+                        }
+                        "false", "0", "no", "否" -> {
+                            filter = filter.copy(favoriteOnly = false)
+                            conditions.add("不限收藏")
+                        }
+                        else -> fail("收藏应为 fav:true 或 fav:false")
+                    }
                 }
                 "ext" -> {
                     filter = filter.copy(ext = value.lowercase().trimStart('.'))
@@ -148,7 +160,16 @@ object SearchSyntax {
                 if (i < input.length) i++
                 out.add(input.substring(start, i).trim('"') to start)
             } else {
-                while (i < input.length && !input[i].isWhitespace()) i++
+                while (i < input.length && !input[i].isWhitespace()) {
+                    if (input[i] == '"' && i > start && input[i - 1] == ':') {
+                        // key:"带 空格的值" stays one token.
+                        i++
+                        while (i < input.length && input[i] != '"') i++
+                        if (i < input.length) i++
+                        break
+                    }
+                    i++
+                }
                 out.add(input.substring(start, i) to start)
             }
         }
@@ -170,6 +191,8 @@ object SearchSyntax {
             val (a, b) = value.split("..", limit = 2)
             val lo = if (a.isBlank()) null else parseSize(a) ?: return null
             val hi = if (b.isBlank()) null else parseSize(b) ?: return null
+            if (lo != null && hi != null && lo > hi) return null
+            if (lo == null && hi == null) return null
             return lo to hi
         }
         val op = listOf(">=", "<=", ">", "<").firstOrNull { value.startsWith(it) }
@@ -210,6 +233,7 @@ object SearchSyntax {
             val (a, b) = value.split("..", limit = 2)
             val from = if (a.isBlank()) 0L else dayStart(a) ?: return null
             val to = if (b.isBlank()) Long.MAX_VALUE else dayEndExclusive(b) ?: return null
+            if (from >= to) return null
             return from to to
         }
         val from = dayStart(value) ?: return null
