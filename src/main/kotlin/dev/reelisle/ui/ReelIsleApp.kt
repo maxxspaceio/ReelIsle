@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
@@ -543,6 +544,29 @@ private fun ResizeHandles(controls: WindowControls) {
 
 // ---------------------------------------------------------------- sidebar
 
+/** Row overflow menu: keeps sidebar rows single-line with a 32dp target
+ *  instead of several 10sp text actions squeezed beside the name. */
+@Composable
+private fun RowOverflowMenu(items: List<Triple<String, Boolean, () -> Unit>>) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }, modifier = Modifier.size(32.dp)) {
+            Icon(Icons.Filled.MoreVert, "更多操作", tint = Faint, modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            items.forEach { (label, danger, action) ->
+                DropdownMenuItem(
+                    text = {
+                        Text(label, color = if (danger) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurface)
+                    },
+                    onClick = { open = false; action() },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun Sidebar(state: AppState) {
     if (state.sidebarCollapsed) {
@@ -591,7 +615,11 @@ private fun Sidebar(state: AppState) {
                 SectionLabel("本地 AI")
                 val anyModel = state.modelInstalled.values.any { it }
                 if (!state.aiEnabled || !anyModel) {
-                    NavRow(Icons.Filled.AutoAwesome, "AI 未启用 · 去下载模型", null, false) {
+                    NavRow(
+                        Icons.Filled.AutoAwesome,
+                        if (!anyModel) "AI 未启用 · 去下载模型" else "AI 已下载 · 去开启",
+                        null, false,
+                    ) {
                         state.openPage(Page.Settings, "设置")
                     }
                 } else {
@@ -659,15 +687,14 @@ private fun Sidebar(state: AppState) {
                     Text(album.name, fontSize = 13.sp, modifier = Modifier.weight(1f),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${album.count}", color = Faint, fontSize = 11.sp)
-                    Spacer(Modifier.width(6.dp))
-                    Text("改名", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
-                        state.prompt = PromptReq("重命名相册", "相册名", album.name) { name ->
-                            if (name.isNotBlank()) state.renameAlbum(album, name)
-                        }
-                    }.padding(2.dp))
-                    Text("删除", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
-                        state.deleteAlbum(album)
-                    }.padding(2.dp))
+                    RowOverflowMenu(listOf(
+                        Triple("重命名", false) {
+                            state.prompt = PromptReq("重命名相册", "相册名", album.name) { name ->
+                                if (name.isNotBlank()) state.renameAlbum(album, name)
+                            }
+                        },
+                        Triple("删除相册", true) { state.deleteAlbum(album) },
+                    ))
                 }
             }
             if (state.smartFolders.isNotEmpty()) {
@@ -686,16 +713,15 @@ private fun Sidebar(state: AppState) {
                         Spacer(Modifier.width(8.dp))
                         Text(folder.name, fontSize = 13.sp, modifier = Modifier.weight(1f),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("改名", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
-                            state.prompt = PromptReq("重命名保存视图", "名称", folder.name) { name ->
-                                if (name.isNotBlank()) state.renameSmartFolder(folder, name)
-                            }
-                        }.padding(2.dp))
-                        Text("复制", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
-                            state.duplicateSmartFolder(folder)
-                        }.padding(2.dp))
-                        Icon(Icons.Filled.Close, "删除智能文件夹", tint = Faint,
-                            modifier = Modifier.size(14.dp).clickable { state.deleteSmartFolder(folder) })
+                        RowOverflowMenu(listOf(
+                            Triple("重命名", false) {
+                                state.prompt = PromptReq("重命名保存视图", "名称", folder.name) { name ->
+                                    if (name.isNotBlank()) state.renameSmartFolder(folder, name)
+                                }
+                            },
+                            Triple("复制", false) { state.duplicateSmartFolder(folder) },
+                            Triple("删除", true) { state.deleteSmartFolder(folder) },
+                        ))
                     }
                 }
             }
@@ -709,7 +735,7 @@ private fun Sidebar(state: AppState) {
                     Text("＋新建", color = BrandBright, fontSize = 11.sp,
                         modifier = Modifier.clickable {
                             state.prompt = PromptReq(
-                                "新建标签分组", "分组名（标签用逗号分隔写在名称后？请分两步）",
+                                "新建标签分组", "分组名",
                                 hint = "先建分组，再点分组旁「成员」填写标签（逗号分隔）。",
                             ) { name -> if (name.isNotBlank()) state.createTagGroup(name, emptyList()) }
                         }.padding(4.dp))
@@ -725,22 +751,21 @@ private fun Sidebar(state: AppState) {
                         Text("▤ ${group.name}", fontSize = 13.sp, modifier = Modifier.weight(1f),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("${group.count}", color = Faint, fontSize = 11.sp)
-                        Spacer(Modifier.width(6.dp))
-                        Text("成员", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
-                            state.prompt = PromptReq(
-                                "编辑分组「${group.name}」成员", "标签（逗号分隔）",
-                                group.tags.joinToString(","),
-                                hint = "不存在的标签会自动创建；清空则分组无成员。",
-                            ) { value ->
-                                state.setTagGroupMembers(
-                                    group,
-                                    value.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() },
-                                )
-                            }
-                        }.padding(2.dp))
-                        Text("删除", color = Faint, fontSize = 10.sp, modifier = Modifier.clickable {
-                            state.deleteTagGroup(group)
-                        }.padding(2.dp))
+                        RowOverflowMenu(listOf(
+                            Triple("编辑成员", false) {
+                                state.prompt = PromptReq(
+                                    "编辑分组「${group.name}」成员", "标签（逗号分隔）",
+                                    group.tags.joinToString(","),
+                                    hint = "不存在的标签会自动创建；清空则分组无成员。",
+                                ) { value ->
+                                    state.setTagGroupMembers(
+                                        group,
+                                        value.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() },
+                                    )
+                                }
+                            },
+                            Triple("删除分组", true) { state.deleteTagGroup(group) },
+                        ))
                     }
                     group.tags.forEach { tagName ->
                         Box(Modifier.padding(start = 16.dp).assetDropTarget { ids -> state.dropOnTag(ids, tagName) }) {
@@ -781,30 +806,24 @@ private fun Sidebar(state: AppState) {
                             color = if (root.status == "offline") Muted else MaterialTheme.colorScheme.onSurface)
                         if (root.pinned) Text("📌", fontSize = 10.sp)
                         Text("${root.assetCount}", color = Faint, fontSize = 11.sp)
+                        RowOverflowMenu(listOf(
+                            Triple(if (root.pinned) "取消固定" else "固定到顶部", false) { state.togglePinned(root) },
+                            Triple("重新扫描", false) { state.scanRoot(root) },
+                            Triple("重新定位…", false) { state.relocateRoot(root) },
+                            Triple("移除根目录", true) { state.removeRoot(root) },
+                        ))
                     }
-                    Row(Modifier.padding(start = 24.dp, top = 2.dp)) {
-                        Text(
-                            when (root.status) {
-                                "offline" -> "离线"
-                                "scanning" -> "扫描中"
-                                "error" -> "异常"
-                                else -> "在线"
-                            },
-                            color = if (root.status == "offline") Warning else Faint, fontSize = 10.sp,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(if (root.pinned) "取消固定" else "固定", color = Muted, fontSize = 10.sp,
-                            modifier = Modifier.clickable { state.togglePinned(root) })
-                        Spacer(Modifier.width(10.dp))
-                        Text("重扫", color = Muted, fontSize = 10.sp,
-                            modifier = Modifier.clickable { state.scanRoot(root) })
-                        Spacer(Modifier.width(10.dp))
-                        Text("重新定位", color = Muted, fontSize = 10.sp,
-                            modifier = Modifier.clickable { state.relocateRoot(root) })
-                        Spacer(Modifier.width(10.dp))
-                        Text("移除", color = Muted, fontSize = 10.sp,
-                            modifier = Modifier.clickable { state.removeRoot(root) })
-                    }
+                    Text(
+                        when (root.status) {
+                            "offline" -> "离线 · 文件夹不可达，可在 ⋯ 菜单重新定位"
+                            "scanning" -> "扫描中…"
+                            "error" -> "异常"
+                            else -> "在线"
+                        },
+                        color = if (root.status == "offline") Warning else Faint, fontSize = 11.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 24.dp, top = 2.dp),
+                    )
                 }
             }
             item {
