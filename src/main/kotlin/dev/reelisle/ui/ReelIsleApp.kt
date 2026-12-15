@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -117,6 +116,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.isShiftPressed
@@ -453,6 +453,38 @@ private fun Modifier.externalFileDropTarget(state: AppState): Modifier {
 }
 
 
+/**
+ * Double-click decision for the title bar: two downs within
+ * [windowMs] and [slopPx] of each other. Pure logic, unit-tested;
+ * the gesture plumbing only observes (never consumes) pointer downs
+ * so window dragging keeps working.
+ */
+internal class DoubleClickTracker(
+    private val windowMs: Long = 450,
+    private val slopPx: Float = 24f,
+) {
+    private var lastDownMs: Long = Long.MIN_VALUE / 2
+    private var lastX: Float = 0f
+    private var lastY: Float = 0f
+
+    /** Returns true when this down completes a double-click. */
+    fun onDown(nowMs: Long, x: Float, y: Float): Boolean {
+        val isDouble = nowMs - lastDownMs in 1..windowMs &&
+            kotlin.math.abs(x - lastX) <= slopPx &&
+            kotlin.math.abs(y - lastY) <= slopPx
+        // Reset after a double so a third click starts a fresh pair
+        // instead of toggling maximise again immediately.
+        lastDownMs = if (isDouble) Long.MIN_VALUE / 2 else nowMs
+        lastX = x
+        lastY = y
+        return isDouble
+    }
+}
+
+/** Window edge border colour (ARGB) per theme; visible on white and dark. */
+internal fun windowBorderArgb(dark: Boolean): Long =
+    if (dark) 0xFF5A4A4A else 0xFFC9C0BB
+
 // ---------------------------------------------------------------- title bar
 
 /**
@@ -474,11 +506,7 @@ private fun TitleBar(controls: WindowControls) {
             // toggles maximise/restore either way.
             val titleContent: @Composable () -> Unit = {
                 Row(
-                    Modifier.fillMaxSize()
-                        .pointerInput(controls) {
-                            detectTapGestures(onDoubleTap = { controls.onToggleMaximize() })
-                        }
-                        .padding(start = 14.dp),
+                    Modifier.fillMaxSize().padding(start = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     BrandLogo(22)
@@ -486,7 +514,35 @@ private fun TitleBar(controls: WindowControls) {
                     Text("ReelIsle", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            Box(Modifier.weight(1f).fillMaxHeight()) {
+            // Double-click toggles maximise. This MUST be a non-consuming
+            // observer in the Initial pass: the previous detectTapGestures
+            // inside the drag area consumed the down event in the Main
+            // pass (children run before parents there), so
+            // WindowDraggableArea's awaitFirstDown(requireUnconsumed)
+            // never fired and the window could not be moved at all
+            // (real-device report after the jitter fix).
+            val doubleClick = remember { DoubleClickTracker() }
+            Box(
+                Modifier.weight(1f).fillMaxHeight()
+                    .pointerInput(controls) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.type == PointerEventType.Press) {
+                                    val change = event.changes.firstOrNull()
+                                    if (change != null && doubleClick.onDown(
+                                            change.uptimeMillis,
+                                            change.position.x,
+                                            change.position.y,
+                                        )
+                                    ) {
+                                        controls.onToggleMaximize()
+                                    }
+                                }
+                            }
+                        }
+                    },
+            ) {
                 if (controls.isMaximized) titleContent() else controls.dragArea(titleContent)
             }
             WindowButton("最小化", hoverBg = Panel3, onClick = controls.onMinimize) {
