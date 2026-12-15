@@ -136,12 +136,11 @@ fun main(args: Array<String>) {
         // keeps whatever state the user left it in — closing to tray
         // never starts it implicitly.
         //
-        // Hand-rolled AWT TrayIcon instead of the Compose Tray DSL:
-        // the DSL gives no font control and its PopupMenu inherited a
-        // default AWT font without CJK glyphs on Windows, rendering
-        // the Chinese menu items as tofu boxes (real-device report).
-        // Here the PopupMenu and every MenuItem get an explicit
-        // Chinese font (Microsoft YaHei UI / YaHei, SansSerif last).
+        // Hand-rolled AWT TrayIcon with a Swing JPopupMenu: both the
+        // Compose Tray DSL menu and a hand-rolled AWT PopupMenu (even
+        // with an explicit YaHei font) rendered Chinese as tofu boxes
+        // on the real Windows device. Swing paints text itself with
+        // CJK fallback, so the menu is Swing; see createTrayPopupMenu.
         if (trayProbe.available) AwtTray(
             onOpen = {
                 windowVisible = true
@@ -454,10 +453,8 @@ private fun workAreaForWindow(window: java.awt.Window): java.awt.Rectangle {
 }
 
 /**
- * Chinese-capable font for the AWT tray menu. The default AWT menu
- * font on Windows can lack CJK glyphs in a packaged JRE (no font
- * fallback configured), which turned 打开主窗口/退出 into tofu boxes.
- * Prefer the Windows UI CJK fonts by name when installed.
+ * Chinese-capable font for the tray menu. Prefer the Windows UI CJK
+ * fonts by name when installed.
  */
 internal fun trayMenuFontFamily(availableFamilies: Set<String>): String =
     listOf("Microsoft YaHei UI", "Microsoft YaHei", "SimSun")
@@ -465,7 +462,45 @@ internal fun trayMenuFontFamily(availableFamilies: Set<String>): String =
         ?: java.awt.Font.SANS_SERIF
 
 internal fun trayMenuFont(availableFamilies: Set<String>): java.awt.Font =
-    java.awt.Font(trayMenuFontFamily(availableFamilies), java.awt.Font.PLAIN, 12)
+    java.awt.Font(trayMenuFontFamily(availableFamilies), java.awt.Font.PLAIN, 13)
+
+/**
+ * Tray context menu as a Swing [javax.swing.JPopupMenu].
+ *
+ * The AWT PopupMenu route failed on the real device twice: first with
+ * the default font, then with an explicit Microsoft YaHei font set on
+ * the PopupMenu and every MenuItem — the native Windows menu still
+ * rendered 打开主窗口/退出 as tofu boxes (the packaged JRE's AWT peer
+ * does not honour the font for native menus). Swing paints text
+ * itself through Java2D with composite-font CJK fallback, so Chinese
+ * renders reliably. Colours follow the app theme at show time.
+ */
+internal fun createTrayPopupMenu(
+    dark: Boolean,
+    font: java.awt.Font,
+    onOpen: () -> Unit,
+    onExit: () -> Unit,
+): javax.swing.JPopupMenu {
+    val bg = if (dark) java.awt.Color(0x2A, 0x22, 0x22) else java.awt.Color.WHITE
+    val fg = if (dark) java.awt.Color(0xF2, 0xE9, 0xE6) else java.awt.Color(0x2B, 0x24, 0x22)
+    val borderColor = if (dark) java.awt.Color(0x5A, 0x4A, 0x4A) else java.awt.Color(0xC9, 0xC0, 0xBB)
+    val popup = javax.swing.JPopupMenu().apply {
+        background = bg
+        border = javax.swing.BorderFactory.createLineBorder(borderColor)
+    }
+    fun item(label: String, action: () -> Unit) =
+        javax.swing.JMenuItem(label).apply {
+            this.font = font
+            background = bg
+            foreground = fg
+            border = javax.swing.BorderFactory.createEmptyBorder(6, 18, 6, 28)
+            isOpaque = true
+            addActionListener { action() }
+        }
+    popup.add(item("打开主窗口", onOpen))
+    popup.add(item("退出", onExit))
+    return popup
+}
 
 @androidx.compose.runtime.Composable
 private fun AwtTray(onOpen: () -> Unit, onExit: () -> Unit, onFailure: (String) -> Unit) {
@@ -474,36 +509,102 @@ private fun AwtTray(onOpen: () -> Unit, onExit: () -> Unit, onFailure: (String) 
     val failure by rememberUpdatedState(onFailure)
     DisposableEffect(Unit) {
         var trayIcon: java.awt.TrayIcon? = null
+        var owner: javax.swing.JFrame? = null
+        var popup: javax.swing.JPopupMenu? = null
         try {
             val families = java.awt.GraphicsEnvironment
                 .getLocalGraphicsEnvironment()
                 .availableFontFamilyNames.toSet()
             val font = trayMenuFont(families)
-            val popup = java.awt.PopupMenu().apply { this.font = font }
-            popup.add(java.awt.MenuItem("打开主窗口").apply {
-                this.font = font
-                addActionListener { open() }
-            })
-            popup.add(java.awt.MenuItem("退出").apply {
-                this.font = font
-                addActionListener { exit() }
-            })
+            // Hidden owner window: JPopupMenu needs a visible invoker
+            // to take focus (so clicking elsewhere dismisses it) and
+            // to position against. 1x1, undecorated, always on top,
+            // parked at the click point; hidden again when the popup
+            // closes. It never shows in the taskbar (utility type).
+            owner = javax.swing.JFrame().apply {
+                isUndecorated = true
+                type = java.awt.Window.Type.UTILITY
+                isAlwaysOnTop = true
+                setSize(1, 1)
+            }
+            fun showMenu(screenX: Int, screenY: Int) {
+                javax.swing.SwingUtilities.invokeLater {
+                    val frame = owner ?: return@invokeLater
+                    popup?.isVisible = false
+                    val menu = createTrayPopupMenu(
+                        dark = dev.reelisle.ui.ThemeState.isDark,
+                        font = font,
+                        onOpen = { open() },
+                        onExit = { exit() },
+                    )
+                    popup = menu
+                    menu.addPopupMenuListener(object :
+                        javax.swing.event.PopupMenuListener {
+                        override fun popupMenuWillBecomeVisible(
+                            e: javax.swing.event.PopupMenuEvent?,
+                        ) = Unit
+
+                        override fun popupMenuWillBecomeInvisible(
+                            e: javax.swing.event.PopupMenuEvent?,
+                        ) {
+                            frame.isVisible = false
+                        }
+
+                        override fun popupMenuCanceled(
+                            e: javax.swing.event.PopupMenuEvent?,
+                        ) {
+                            frame.isVisible = false
+                        }
+                    })
+                    // Anchor the owner at the click, then pop the menu
+                    // up-left of it (tray sits at the screen corner;
+                    // Swing flips automatically if it would overflow).
+                    frame.setLocation(screenX, screenY)
+                    frame.isVisible = true
+                    frame.toFront()
+                    frame.requestFocus()
+                    val size = menu.preferredSize
+                    menu.show(frame, -size.width, -size.height)
+                }
+            }
+            // No AWT PopupMenu (tofu on Windows); right-click shows the
+            // Swing menu, double-click / action opens the window.
             // Tooltip stays plain ASCII "ReelIsle" — no glyph risk.
-            trayIcon = java.awt.TrayIcon(loadTrayAwtImage(), "ReelIsle", popup).apply {
+            trayIcon = java.awt.TrayIcon(loadTrayAwtImage(), "ReelIsle", null).apply {
                 isImageAutoSize = true
                 addActionListener { open() }
+                addMouseListener(object : java.awt.event.MouseAdapter() {
+                    override fun mousePressed(e: java.awt.event.MouseEvent) {
+                        if (e.isPopupTrigger) showMenu(e.xOnScreen, e.yOnScreen)
+                    }
+
+                    override fun mouseReleased(e: java.awt.event.MouseEvent) {
+                        if (e.isPopupTrigger) showMenu(e.xOnScreen, e.yOnScreen)
+                    }
+
+                    override fun mouseClicked(e: java.awt.event.MouseEvent) {
+                        if (e.button == java.awt.event.MouseEvent.BUTTON1 &&
+                            e.clickCount == 2
+                        ) {
+                            open()
+                        }
+                    }
+                })
             }
             java.awt.SystemTray.getSystemTray().add(trayIcon)
         } catch (e: Throwable) {
             trayIcon?.let {
                 try { java.awt.SystemTray.getSystemTray().remove(it) } catch (_: Throwable) {}
             }
+            owner?.dispose()
             failure(e.message ?: e.javaClass.simpleName)
         }
         onDispose {
+            popup?.isVisible = false
             trayIcon?.let {
                 try { java.awt.SystemTray.getSystemTray().remove(it) } catch (_: Throwable) {}
             }
+            owner?.dispose()
         }
     }
 }

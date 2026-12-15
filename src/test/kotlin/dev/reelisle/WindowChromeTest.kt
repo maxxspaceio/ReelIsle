@@ -62,6 +62,25 @@ class TitleBarDoubleClickTest {
     }
 }
 
+/** Tray menu is Swing (AWT native menu rendered Chinese as tofu). */
+class TrayPopupMenuTest {
+    @org.junit.jupiter.api.Test
+    fun `menu items are chinese with explicit font and theme colours`() {
+        val font = java.awt.Font("Microsoft YaHei UI", java.awt.Font.PLAIN, 13)
+        val light = createTrayPopupMenu(dark = false, font = font, onOpen = {}, onExit = {})
+        val items = light.components.filterIsInstance<javax.swing.JMenuItem>()
+        org.junit.jupiter.api.Assertions.assertEquals(
+            listOf("打开主窗口", "退出"), items.map { it.text },
+        )
+        org.junit.jupiter.api.Assertions.assertTrue(items.all { it.font == font })
+        org.junit.jupiter.api.Assertions.assertEquals(java.awt.Color.WHITE, light.background)
+        val dark = createTrayPopupMenu(dark = true, font = font, onOpen = {}, onExit = {})
+        org.junit.jupiter.api.Assertions.assertNotEquals(
+            light.background, dark.background,
+        )
+    }
+}
+
 /** Tray menu font must pick a CJK family when one is installed. */
 class TrayMenuFontTest {
     @org.junit.jupiter.api.Test
