@@ -32,6 +32,10 @@ AppName=ReelIsle
 AppVersion={#AppVersion}
 AppPublisher=MaxxSpace
 AppPublisherURL=https://github.com/maxxspaceio/Reellsle
+AppSupportURL=https://github.com/maxxspaceio/Reellsle/issues
+AppUpdatesURL=https://github.com/maxxspaceio/Reellsle/releases
+AppCopyright=Copyright (C) 2026 MaxxSpace
+AppComments=ReelIsle local image and video manager with LAN phone access. User data is stored in %USERPROFILE%\.reelisle and is not removed by uninstall.
 DefaultDirName={localappdata}\Programs\ReelIsle
 DefaultGroupName=ReelIsle
 DisableProgramGroupPage=yes
@@ -43,9 +47,20 @@ OutputBaseFilename=ReelIsle-{#AppVersion}
 SetupIconFile=reelisle.ico
 UninstallDisplayIcon={app}\ReelIsle.exe
 UninstallDisplayName=ReelIsle
+; Complete version resource: an unsigned installer with sparse
+; VersionInfo looks worse to download-reputation heuristics
+; (Chrome Safe Browsing / SmartScreen) than one that fully
+; identifies product, company, version and original file name.
+; This does not replace code signing; see docs/windows-signing.md.
 VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
 VersionInfoCompany=MaxxSpace
-VersionInfoDescription=ReelIsle Setup
+VersionInfoDescription=ReelIsle Setup - local image and video manager
+VersionInfoProductName=ReelIsle
+VersionInfoCopyright=Copyright (C) 2026 MaxxSpace
+VersionInfoOriginalFileName=ReelIsle-{#AppVersion}.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -154,23 +169,13 @@ end;
 // as minimise-to-tray: the process (and file locks) survive and the
 // overwrite can fail. Detect a running copy and really close it.
 function IsReelIsleRunning(): Boolean;
-var
-  ResultCode: Integer;
-  Lines: TArrayOfString;
-  TmpFile: String;
-  I: Integer;
 begin
-  Result := False;
-  TmpFile := ExpandConstant('{tmp}\\reelisle-tasklist.txt');
-  if Exec(ExpandConstant('{cmd}'),
-      '/C tasklist /FI "IMAGENAME eq ReelIsle.exe" /NH > "' + TmpFile + '"',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    if LoadStringsFromFile(TmpFile, Lines) then
-      for I := 0 to GetArrayLength(Lines) - 1 do
-        if Pos('ReelIsle.exe', Lines[I]) > 0 then
-          Result := True;
-  end;
+  // Window-title lookup instead of shelling out to cmd/tasklist:
+  // the main window (even hidden to tray) keeps its HWND and title,
+  // and avoiding a hidden cmd.exe with output redirection removes a
+  // pattern download-reputation heuristics dislike. taskkill below
+  // only runs after the user confirms in the prompt.
+  Result := FindWindowByWindowName('ReelIsle') <> 0;
 end;
 
 function CloseRunningReelIsle(): String;
