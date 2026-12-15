@@ -312,7 +312,15 @@ fun ReelIsleApp(
                 StatusBar(state)
             }
         }
+        // 1px window border: an undecorated window has no OS frame, so
+        // without this its edge is indistinguishable from a white page
+        // behind it (real-device report). Non-consuming overlay; the
+        // DWM shadow is added natively in Main. Hidden when maximised.
         if (windowControls != null && !windowControls.isMaximized) {
+            Box(
+                Modifier.fillMaxSize()
+                    .border(1.dp, Color(windowBorderArgb(ThemeState.isDark))),
+            )
             ResizeHandles(windowControls)
         }
         Dialogs(state)

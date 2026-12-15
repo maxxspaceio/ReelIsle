@@ -195,7 +195,21 @@ fun main(args: Array<String>) {
                     }
                 }
                 window.addWindowFocusListener(listener)
-                onDispose { window.removeWindowFocusListener(listener) }
+                // DWM drop shadow for the undecorated window (the usual
+                // borderless-window recipe: extend the DWM frame 1px
+                // into the client area). Needs a realised HWND, so run
+                // on shown and once immediately if already showing.
+                val shadowListener = object : java.awt.event.ComponentAdapter() {
+                    override fun componentShown(e: java.awt.event.ComponentEvent?) {
+                        applyDwmShadow(window)
+                    }
+                }
+                window.addComponentListener(shadowListener)
+                if (window.isShowing) applyDwmShadow(window)
+                onDispose {
+                    window.removeWindowFocusListener(listener)
+                    window.removeComponentListener(shadowListener)
+                }
             }
             // Manual maximise into the screen work area. An undecorated
             // AWT frame maximised via WindowPlacement covers the whole
@@ -512,6 +526,78 @@ private fun loadTrayAwtImage(): java.awt.Image {
     return image
 }
 
+
+/**
+ * Native DWM shadow for the undecorated window.
+ *
+ * An undecorated AWT frame gets no OS shadow, so on a white desktop
+ * background the window edge is invisible (real-device report). The
+ * standard borderless-window approach (Electron/Tauri/Wry) is to ask
+ * DWM to extend its frame 1px into the client area via
+ * DwmExtendFrameIntoClientArea, which makes DWM draw the normal
+ * window shadow around the client area, plus an in-app 1px border
+ * (ReelIsleApp) for edge definition. Margins are {left,right,top,
+ * bottom} = {0,0,1,0}: extending the whole sheet (-1) would turn
+ * the client area into glass and break Compose rendering.
+ *
+ * Windows-only and fully guarded: any failure (non-Windows, DWM off,
+ * JNA native missing) silently leaves the 1px border as the edge.
+ */
+private fun applyDwmShadow(window: java.awt.Window) {
+    if (!System.getProperty("os.name", "").lowercase().contains("win")) return
+    try {
+        val hwnd = com.sun.jna.Native.getWindowPointer(window) ?: return
+        val margins = DwmMargins().apply {
+            cxLeftWidth = 0
+            cxRightWidth = 0
+            cyTopHeight = 1
+            cyBottomHeight = 0
+            write()
+        }
+        DwmApi.INSTANCE.DwmExtendFrameIntoClientArea(hwnd, margins)
+        // SWP_FRAMECHANGED forces DWM to recompute the frame/shadow.
+        User32Api.INSTANCE.SetWindowPos(
+            hwnd, null, 0, 0, 0, 0,
+            0x0001 or 0x0002 or 0x0004 or 0x0020, // NOSIZE|NOMOVE|NOZORDER|FRAMECHANGED
+        )
+    } catch (e: Throwable) {
+        // Border-only fallback; never crash startup for a shadow.
+    }
+}
+
+@com.sun.jna.Structure.FieldOrder("cxLeftWidth", "cxRightWidth", "cyTopHeight", "cyBottomHeight")
+private class DwmMargins : com.sun.jna.Structure() {
+    @JvmField var cxLeftWidth: Int = 0
+    @JvmField var cxRightWidth: Int = 0
+    @JvmField var cyTopHeight: Int = 0
+    @JvmField var cyBottomHeight: Int = 0
+}
+
+private interface DwmApi : com.sun.jna.Library {
+    fun DwmExtendFrameIntoClientArea(
+        hwnd: com.sun.jna.Pointer,
+        margins: DwmMargins,
+    ): Int
+
+    companion object {
+        val INSTANCE: DwmApi =
+            com.sun.jna.Native.load("dwmapi", DwmApi::class.java)
+    }
+}
+
+private interface User32Api : com.sun.jna.Library {
+    fun SetWindowPos(
+        hwnd: com.sun.jna.Pointer,
+        hwndInsertAfter: com.sun.jna.Pointer?,
+        x: Int, y: Int, cx: Int, cy: Int,
+        flags: Int,
+    ): Boolean
+
+    companion object {
+        val INSTANCE: User32Api =
+            com.sun.jna.Native.load("user32", User32Api::class.java)
+    }
+}
 
 private var instanceLockChannel: java.nio.channels.FileChannel? = null
 

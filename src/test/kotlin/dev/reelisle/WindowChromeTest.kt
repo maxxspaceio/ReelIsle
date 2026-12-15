@@ -32,6 +32,36 @@ class WindowChromeTest {
     }
 }
 
+/** Title-bar double-click must not break dragging (non-consuming). */
+class TitleBarDoubleClickTest {
+    @org.junit.jupiter.api.Test
+    fun `second down within window and slop is a double click`() {
+        val tracker = dev.reelisle.ui.DoubleClickTracker()
+        org.junit.jupiter.api.Assertions.assertFalse(tracker.onDown(1_000, 100f, 20f))
+        org.junit.jupiter.api.Assertions.assertTrue(tracker.onDown(1_300, 108f, 24f))
+        // Third click starts a fresh pair, does not toggle again.
+        org.junit.jupiter.api.Assertions.assertFalse(tracker.onDown(1_500, 100f, 20f))
+        org.junit.jupiter.api.Assertions.assertTrue(tracker.onDown(1_700, 100f, 20f))
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `slow or far second down is not a double click`() {
+        val tracker = dev.reelisle.ui.DoubleClickTracker()
+        org.junit.jupiter.api.Assertions.assertFalse(tracker.onDown(0, 100f, 20f))
+        org.junit.jupiter.api.Assertions.assertFalse(tracker.onDown(900, 100f, 20f))
+        org.junit.jupiter.api.Assertions.assertFalse(tracker.onDown(1_000, 300f, 20f))
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `window border colour differs per theme and is opaque`() {
+        val light = dev.reelisle.ui.windowBorderArgb(dark = false)
+        val dark = dev.reelisle.ui.windowBorderArgb(dark = true)
+        org.junit.jupiter.api.Assertions.assertNotEquals(light, dark)
+        org.junit.jupiter.api.Assertions.assertEquals(0xFFL, light ushr 24)
+        org.junit.jupiter.api.Assertions.assertEquals(0xFFL, dark ushr 24)
+    }
+}
+
 /** Tray menu font must pick a CJK family when one is installed. */
 class TrayMenuFontTest {
     @org.junit.jupiter.api.Test

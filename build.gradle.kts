@@ -134,6 +134,10 @@ dependencies {
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.zxing.core)
+    // DWM window shadow for the undecorated window (Windows only at
+    // runtime; every native call is guarded and falls back to the
+    // in-app 1px border).
+    implementation(libs.jna)
     // Local AI inference. The upstream jar bundles ~274 MiB of natives
     // (macOS dSYM alone ~221 MiB); compile against it, ship a stripped
     // win-x64 + linux-x64 jar, keep the full jar for tests only.
