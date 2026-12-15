@@ -33,15 +33,28 @@ class AiService(
     private val repo: LibraryRepository,
     val models: ModelManager,
 ) : AutoCloseable {
-    val store = AiStore(repo.dataDir)
+    /**
+     * Lazy: constructing AiService happens during first composition,
+     * and opening a second SQLite database + schema DDL there stalls
+     * first frame even when AI was never enabled. The store opens on
+     * first real use (background refresh / enabling AI).
+     */
+    private val storeDelegate = lazy { AiStore(repo.dataDir) }
+    val store: AiStore by storeDelegate
+
+    /** True when an AI database already exists (no need to open it). */
+    val storeFileExists: Boolean
+        get() = java.nio.file.Files.exists(repo.dataDir.resolve("ai.db"))
 
     @Volatile
     var enabled: Boolean = false
         private set
 
     @Volatile
-    var paused: Boolean = store.getMeta("paused") == "1"
-        private set
+    private var pausedCache: Boolean? = null
+
+    val paused: Boolean
+        get() = pausedCache ?: (store.getMeta("paused") == "1").also { pausedCache = it }
 
     @Volatile
     var currentLabel: String? = null
@@ -72,7 +85,7 @@ class AiService(
     }
 
     fun setPaused(value: Boolean) {
-        paused = value
+        pausedCache = value
         store.setMeta("paused", if (value) "1" else "0")
         if (!value) startWorker()
         notifyChanged()
@@ -439,7 +452,7 @@ class AiService(
     fun wipeAll() {
         generation++
         enabled = false
-        paused = false
+        pausedCache = false
         stopWorkerAndWait()
         releaseEngines()
         store.clearAll() // also clears persisted paused flag
@@ -461,7 +474,7 @@ class AiService(
         enabled = false
         stopWorkerAndWait()
         releaseEngines()
-        store.close()
+        if (storeDelegate.isInitialized()) store.close()
     }
 
     private companion object {

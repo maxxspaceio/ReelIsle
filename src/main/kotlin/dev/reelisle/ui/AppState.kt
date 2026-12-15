@@ -259,7 +259,9 @@ class AppState(
     var modelDownloadedBytes by mutableStateOf<Map<String, Long>>(emptyMap())
     val ai = AiService(repo, modelManager)
     var aiQueue by mutableStateOf(QueueStats())
-    var aiPaused by mutableStateOf(ai.paused)
+    // Loaded by refreshAiState() in the background; reading ai.paused
+    // here would open the AI database during first composition.
+    var aiPaused by mutableStateOf(false)
     var aiCurrentLabel by mutableStateOf<String?>(null)
     var aiCounts by mutableStateOf<Map<String, Int>>(emptyMap())
     var pendingByCategory by mutableStateOf<Map<String, Int>>(emptyMap())
@@ -343,6 +345,9 @@ class AppState(
                 ai.setEnabled(true)
                 refreshAiState()
             }
+        } else if (ai.storeFileExists) {
+            // Populate persons/counts/paused without blocking startup.
+            refreshAiState()
         }
     }
 
@@ -862,8 +867,14 @@ class AppState(
                 val count = repo.assetCount()
                 val installed = ModelCatalog.packs.associate { it.id to modelManager.isInstalled(it) }
                 val downloaded = ModelCatalog.packs.associate { it.id to modelManager.downloadedBytes(it) }
+                // Don't create/open the AI database on every refresh
+                // when AI was never used.
                 val personIds = try {
-                    ai.store.persons().map { it.id }.toSet()
+                    if (ai.storeFileExists) {
+                        ai.store.persons().map { it.id }.toSet()
+                    } else {
+                        emptySet()
+                    }
                 } catch (e: Exception) {
                     null
                 }

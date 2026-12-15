@@ -43,6 +43,7 @@ import kotlin.concurrent.thread
  *   --seed-demo[=<path>] same as --add-root; bare flag falls back to ~/Pictures
  */
 fun main(args: Array<String>) {
+    StartupTiming.mark("main")
     val options = parseArgs(args)
     val dataDir = options.dataDir
     Files.createDirectories(dataDir)
@@ -61,6 +62,7 @@ fun main(args: Array<String>) {
     }
 
     val repo = createRepository(dataDir)
+    StartupTiming.mark("repository")
     val lan = createLanController(repo)
 
     if (options.seedRoots.isNotEmpty()) {
@@ -88,10 +90,19 @@ fun main(args: Array<String>) {
             System.err.println("ReelIsle auto backup failed: ${e.message}")
         }
     }
-    try {
-        repo.startWatching()
-    } catch (e: Exception) {
-        System.err.println("ReelIsle file watching unavailable: ${e.message}")
+    // Watching registers every subdirectory of every root
+    // (Files.walk over the whole tree) — synchronous on the main
+    // thread this delayed first window by seconds on large libraries
+    // and was a first-launch stall contributor. Register in the
+    // background; events missed during registration are caught by
+    // the watcher's overflow/retry rescan.
+    thread(name = "reelisle-watcher-start", isDaemon = true) {
+        try {
+            repo.startWatching()
+            StartupTiming.mark("watcher-registered")
+        } catch (e: Exception) {
+            System.err.println("ReelIsle file watching unavailable: ${e.message}")
+        }
     }
 
     UiPrefs.load(dataDir)
@@ -181,6 +192,10 @@ fun main(args: Array<String>) {
             state = windowState,
             visible = windowVisible,
         ) {
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                StartupTiming.mark("first-frame")
+                StartupTiming.flush(dataDir)
+            }
             // Clear stuck modifier state when the window loses focus.
             DisposableEffect(window) {
                 window.minimumSize = java.awt.Dimension(960, 620)
@@ -512,10 +527,11 @@ private fun AwtTray(onOpen: () -> Unit, onExit: () -> Unit, onFailure: (String) 
         var owner: javax.swing.JFrame? = null
         var popup: javax.swing.JPopupMenu? = null
         try {
-            val families = java.awt.GraphicsEnvironment
-                .getLocalGraphicsEnvironment()
-                .availableFontFamilyNames.toSet()
-            val font = trayMenuFont(families)
+            // No availableFontFamilyNames enumeration: it scans every
+            // installed font and stalls first composition. Naming the
+            // Windows CJK UI font directly is enough — Swing/Java2D
+            // composite fallback covers systems without it.
+            val font = java.awt.Font("Microsoft YaHei UI", java.awt.Font.PLAIN, 13)
             // Hidden owner window: JPopupMenu needs a visible invoker
             // to take focus (so clicking elsewhere dismisses it) and
             // to position against. 1x1, undecorated, always on top,
@@ -697,6 +713,39 @@ private interface User32Api : com.sun.jna.Library {
     companion object {
         val INSTANCE: User32Api =
             com.sun.jna.Native.load("user32", User32Api::class.java)
+    }
+}
+
+/**
+ * Startup phase timings, appended to `<dataDir>/startup.log` and
+ * stderr. First-launch stalls are otherwise guesswork: this splits
+ * repository open (SQLite native load + schema), tray probe and
+ * first frame so a slow start can be attributed from the log.
+ */
+internal object StartupTiming {
+    private val startMs = System.currentTimeMillis()
+    private val marks = mutableListOf<Pair<String, Long>>()
+
+    @Synchronized
+    fun mark(phase: String) {
+        marks.add(phase to (System.currentTimeMillis() - startMs))
+    }
+
+    @Synchronized
+    fun summary(): String =
+        marks.joinToString(" ") { (phase, ms) -> "$phase=${ms}ms" }
+
+    fun flush(dataDir: Path) {
+        val line = "startup ${java.time.Instant.now()} ${summary()}"
+        System.err.println(line)
+        try {
+            Files.writeString(
+                dataDir.resolve("startup.log"),
+                line + "\n",
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.APPEND,
+            )
+        } catch (e: Exception) { /* diagnostics only */ }
     }
 }
 

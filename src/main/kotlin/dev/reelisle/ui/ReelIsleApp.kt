@@ -226,12 +226,19 @@ fun ReelIsleApp(
     val tab = state.tab
     val focusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(Unit) { state.refresh(); focusRequester.requestFocus() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
     LaunchedEffect(version) { if (version > 0) state.refresh() }
     // Reopening from the tray refreshes LAN/library status and surfaces
     // any notice (e.g. tray unavailable) instead of showing stale state.
+    // The initial composition is not a reopen: the tab-filter effect
+    // below already loads the first page, and firing refresh() from
+    // three effects at startup tripled the first-launch IO.
+    var wasWindowVisible by remember { mutableStateOf(windowVisible) }
     LaunchedEffect(windowVisible, trayNotice) {
-        if (windowVisible) state.onWindowReopened(trayNotice)
+        if (windowVisible && (!wasWindowVisible || trayNotice != null)) {
+            state.onWindowReopened(trayNotice)
+        }
+        wasWindowVisible = windowVisible
     }
     // Window lost focus: modifier mirror must not stick.
     LaunchedEffect(focusClearNonce) {
