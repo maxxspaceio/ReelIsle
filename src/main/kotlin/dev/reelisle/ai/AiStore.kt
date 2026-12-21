@@ -569,10 +569,18 @@ class AiStore(dataDir: Path) : AutoCloseable {
     private val suggestionColumns =
         "asset_id,category,confidence,similarity,status,model,updated_at,file_mtime_ms,file_size_bytes"
 
+    /**
+     * Pending rows below [SuggestionGate.SIMILARITY_FLOOR] are legacy
+     * forced guesses stored before the absolute floor existed; they are
+     * filtered at read time everywhere pending suggestions surface, so
+     * upgrading hides them without deleting data. Accepted/rejected rows
+     * are the user's decisions and are never hidden by the floor.
+     */
     fun suggestionsForAsset(assetId: Long): List<Suggestion> = lock.withLock {
         query(
-            "SELECT $suggestionColumns FROM suggestions WHERE asset_id=? ORDER BY confidence DESC",
-            listOf(assetId), ::mapSuggestion,
+            "SELECT $suggestionColumns FROM suggestions WHERE asset_id=? " +
+                "AND (status!='pending' OR similarity>=?) ORDER BY confidence DESC",
+            listOf(assetId, SuggestionGate.SIMILARITY_FLOOR), ::mapSuggestion,
         )
     }
 
@@ -583,12 +591,14 @@ class AiStore(dataDir: Path) : AutoCloseable {
     ): List<Suggestion> = lock.withLock {
         if (category == null) query(
             "SELECT $suggestionColumns FROM suggestions WHERE status='pending' " +
+                "AND similarity>=? " +
                 "ORDER BY confidence DESC, asset_id, category LIMIT ? OFFSET ?",
-            listOf(limit, offset), ::mapSuggestion,
+            listOf(SuggestionGate.SIMILARITY_FLOOR, limit, offset), ::mapSuggestion,
         ) else query(
             "SELECT $suggestionColumns FROM suggestions WHERE status='pending' AND category=? " +
+                "AND similarity>=? " +
                 "ORDER BY confidence DESC, asset_id, category LIMIT ? OFFSET ?",
-            listOf(category, limit, offset), ::mapSuggestion,
+            listOf(category, SuggestionGate.SIMILARITY_FLOOR, limit, offset), ::mapSuggestion,
         )
     }
 
@@ -606,7 +616,9 @@ class AiStore(dataDir: Path) : AutoCloseable {
 
     fun pendingCountByCategory(): Map<String, Int> = lock.withLock {
         query(
-            "SELECT category, COUNT(*) FROM suggestions WHERE status='pending' GROUP BY category",
+            "SELECT category, COUNT(*) FROM suggestions WHERE status='pending' " +
+                "AND similarity>=? GROUP BY category",
+            listOf(SuggestionGate.SIMILARITY_FLOOR),
         ) { it.getText(0) to it.getLong(1).toInt() }.toMap()
     }
 
@@ -614,8 +626,10 @@ class AiStore(dataDir: Path) : AutoCloseable {
     fun assetIdsForCategory(category: String): List<Long> = lock.withLock {
         query(
             """SELECT asset_id FROM suggestions
-               WHERE category=? AND status IN ('pending','accepted') ORDER BY confidence DESC""",
-            listOf(category),
+               WHERE category=? AND (status='accepted'
+                 OR (status='pending' AND similarity>=?))
+               ORDER BY confidence DESC""",
+            listOf(category, SuggestionGate.SIMILARITY_FLOOR),
         ) { it.getLong(0) }
     }
 

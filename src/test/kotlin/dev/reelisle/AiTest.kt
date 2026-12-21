@@ -1,7 +1,10 @@
 package dev.reelisle
 
+import dev.reelisle.ai.AiCategories
 import dev.reelisle.ai.AiStore
 import dev.reelisle.ai.BertTokenizer
+import dev.reelisle.ai.SuggestionGate
+import dev.reelisle.ai.averageNormalizedEmbeddings
 import dev.reelisle.ai.FaceRecord
 import dev.reelisle.ai.ModelFile
 import dev.reelisle.ai.ModelManager
@@ -74,6 +77,117 @@ class AiTest {
         // Stale pending category dropped.
         assertTrue(after.none { it.category == "交通" })
         assertTrue(store.pendingSuggestions().isEmpty())
+        store.close()
+    }
+
+    @Test fun suggestionGateBlocksUniformLowScores() {
+        // Unrelated image: every category sits in the unrelated band, so
+        // the softmax is uniform (0.10 each) — above the old 0.08 filter,
+        // which used to force three suggestions anyway.
+        val uniform = AiCategories.labels.map { Triple(it, 0.10, 0.30) }
+        assertTrue(SuggestionGate.select(uniform).isEmpty())
+        // Even a clear relative winner below the absolute floor suggests
+        // nothing.
+        val winnerBelowFloor = listOf(Triple("风景", 0.90, 0.33)) +
+            AiCategories.labels.drop(1).map { Triple(it, 0.01, 0.29) }
+        assertTrue(SuggestionGate.select(winnerBelowFloor).isEmpty())
+        // Noise/solid-colour shape measured on the real model: every
+        // category clears the floor (0.37–0.39) but none stands out
+        // (top z < 1.7), so still no suggestion.
+        val noiseSims = listOf(0.394, 0.391, 0.388, 0.385, 0.382, 0.379, 0.376, 0.373, 0.370, 0.367)
+        val noiseConfs = listOf(0.18, 0.15, 0.13, 0.11, 0.10, 0.09, 0.08, 0.07, 0.05, 0.04)
+        val noise = AiCategories.labels.indices.map {
+            Triple(AiCategories.labels[it], noiseConfs[it], noiseSims[it])
+        }
+        assertTrue(SuggestionGate.select(noise).isEmpty())
+    }
+
+    @Test fun suggestionGateKeepsOnlyCategoriesAboveFloor() {
+        // Realistic 10-category shape: two categories above the floor
+        // with a clear standout, the rest in the unrelated band.
+        val scored = listOf(
+            Triple("风景", 0.62, 0.42),
+            Triple("植物", 0.20, 0.36),
+        ) + AiCategories.labels.drop(2).map { Triple(it, 0.0225, 0.30) }
+        assertEquals(
+            listOf("风景", "植物"),
+            SuggestionGate.select(scored).map { it.first },
+        )
+        // Above the floor but negligible relative confidence: trimmed.
+        val dominated = listOf(
+            Triple("风景", 0.95, 0.43),
+            Triple("植物", 0.05, 0.36),
+        )
+        assertEquals(listOf("风景"), SuggestionGate.select(dominated).map { it.first })
+        // At most three suggestions.
+        val many = listOf(
+            Triple("风景", 0.40, 0.48),
+            Triple("植物", 0.20, 0.44),
+            Triple("夜景", 0.15, 0.43),
+        ) + AiCategories.labels.drop(3).map { Triple(it, 0.036, 0.30) }
+        assertEquals(3, SuggestionGate.select(many).size)
+    }
+
+    @Test fun suggestionGateBoundarySimilarityPasses() {
+        val atFloor = listOf(Triple("风景", 0.50, SuggestionGate.SIMILARITY_FLOOR))
+        assertEquals(1, SuggestionGate.select(atFloor).size)
+        val justBelow = listOf(Triple("风景", 0.50, SuggestionGate.SIMILARITY_FLOOR - 0.0001))
+        assertTrue(SuggestionGate.select(justBelow).isEmpty())
+    }
+
+    @Test fun categoryPromptsKeepLabelsAndUseTwoSentences() {
+        // Names/order unchanged: existing counts and accepted tags keep
+        // their meaning; only the prompt sentences changed.
+        assertEquals(
+            listOf("风景", "人物", "食物", "建筑", "动物", "文档", "截图", "交通", "植物", "夜景"),
+            AiCategories.labels,
+        )
+        for ((label, sentences) in AiCategories.prompts) {
+            assertEquals(2, sentences.size, label)
+            assertTrue(sentences.all { it.isNotBlank() }, label)
+            assertEquals(sentences.size, sentences.toSet().size, label)
+        }
+    }
+
+    @Test fun promptEmbeddingsAverageAndRenormalize() {
+        val avg = averageNormalizedEmbeddings(
+            listOf(floatArrayOf(1f, 0f), floatArrayOf(0f, 1f)),
+        )
+        assertEquals(0.7071f, avg[0], 0.0001f)
+        assertEquals(0.7071f, avg[1], 0.0001f)
+        val single = averageNormalizedEmbeddings(listOf(floatArrayOf(3f, 4f)))
+        assertEquals(0.6f, single[0], 0.0001f)
+        assertEquals(0.8f, single[1], 0.0001f)
+    }
+
+    @Test fun legacyLowSimilarityPendingHiddenButDecisionsKept() {
+        val store = AiStore(tmp.resolve("data"))
+        val now = System.currentTimeMillis()
+        // Rows as the pre-floor build stored them: pending below the
+        // floor, pending above it, plus user decisions below the floor.
+        store.saveSuggestions(
+            1L,
+            listOf(
+                Suggestion(1L, "风景", 0.10, 0.30, "pending", "test", now),
+                Suggestion(1L, "植物", 0.40, 0.40, "pending", "test", now),
+                Suggestion(1L, "夜景", 0.10, 0.31, "pending", "test", now),
+                Suggestion(1L, "建筑", 0.10, 0.30, "pending", "test", now),
+            ),
+        )
+        store.setSuggestionStatus(1L, "夜景", "accepted")
+        store.setSuggestionStatus(1L, "建筑", "rejected")
+        // Pending surfaces hide the legacy forced guess only.
+        assertEquals(listOf("植物"), store.pendingSuggestions().map { it.category })
+        assertEquals(listOf("植物"), store.allPendingSuggestions().map { it.category })
+        assertEquals(mapOf("植物" to 1), store.pendingCountByCategory())
+        // Detail view: accepted/rejected kept, low pending hidden.
+        assertEquals(
+            setOf("植物", "夜景", "建筑"),
+            store.suggestionsForAsset(1L).map { it.category }.toSet(),
+        )
+        // Category browsing: accepted counts, low pending does not.
+        assertEquals(listOf(1L), store.assetIdsForCategory("夜景"))
+        assertTrue(store.assetIdsForCategory("风景").isEmpty())
         store.close()
     }
 

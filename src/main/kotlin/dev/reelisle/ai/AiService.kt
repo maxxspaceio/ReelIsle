@@ -338,10 +338,11 @@ class AiService(
             if (generation != gen) return@withClip // wiped mid-inference
             store.saveEmbedding(asset.id, embedding, engine.modelLabel)
             val scored = engine.classify(embedding)
-            // Keep the top-3 suggestions above a minimal relative confidence.
+            // Absolute similarity floor first (see SuggestionGate): an
+            // image unrelated to every category gets no suggestion,
+            // however the relative softmax happens to spread.
             val now = System.currentTimeMillis()
-            val suggestions = scored.take(3)
-                .filter { it.second >= 0.08 }
+            val suggestions = SuggestionGate.select(scored)
                 .map { (label, confidence, similarity) ->
                     Suggestion(
                         asset.id, label, confidence, similarity, "pending",

@@ -289,8 +289,16 @@ class ClipEngine(modelPath: Path, vocabPath: Path) : AutoCloseable {
      * among the offered categories, not an absolute probability.
      */
     fun classify(imageEmbedding: FloatArray): List<Triple<String, Double, Double>> {
-        val catEmbs = categoryEmbeddings ?: textEmbeddings(AiCategories.prompts.map { it.second })
-            .also { categoryEmbeddings = it }
+        // Each category has several prompt sentences: encode them all in
+        // one batch, then average + renormalize per category.
+        val catEmbs = categoryEmbeddings ?: run {
+            val flat = textEmbeddings(AiCategories.prompts.flatMap { it.second })
+            var offset = 0
+            AiCategories.prompts.map { (_, sentences) ->
+                averageNormalizedEmbeddings(flat.subList(offset, offset + sentences.size))
+                    .also { offset += sentences.size }
+            }
+        }.also { categoryEmbeddings = it }
         val sims = catEmbs.map { AiStore.cosine(imageEmbedding, it) }
         val temperature = 30.0
         val maxSim = sims.max()

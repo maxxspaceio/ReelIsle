@@ -117,19 +117,27 @@ object ModelCatalog {
     fun pack(id: String): ModelPack = packs.first { it.id == id }
 }
 
-/** Chinese zero-shot categories: display label -> CLIP prompt. */
+/**
+ * Chinese zero-shot categories: display label -> CLIP prompt sentences.
+ *
+ * Two descriptive sentences per category, text vectors averaged and
+ * renormalized (see [averageNormalizedEmbeddings]); descriptive prompts
+ * separate better than a single short phrase for this model (measured in
+ * PicNest, same Chinese-CLIP pack). Label names and order are unchanged
+ * so existing category counts and accepted tags keep their meaning.
+ */
 object AiCategories {
-    val prompts: List<Pair<String, String>> = listOf(
-        "风景" to "自然风景照片",
-        "人物" to "人物肖像照片",
-        "食物" to "美食食物照片",
-        "建筑" to "建筑城市照片",
-        "动物" to "动物宠物照片",
-        "文档" to "文档纸张照片",
-        "截图" to "手机应用截图",
-        "交通" to "交通工具照片",
-        "植物" to "花草植物照片",
-        "夜景" to "城市夜景照片",
+    val prompts: List<Pair<String, List<String>>> = listOf(
+        "风景" to listOf("美丽的自然风景照片", "山水风光景色"),
+        "人物" to listOf("一个人的肖像照片", "人物特写照片"),
+        "食物" to listOf("美味的食物和饮品", "一桌丰盛的菜肴"),
+        "建筑" to listOf("建筑物和楼房", "城市建筑外观"),
+        "动物" to listOf("一只可爱的动物", "猫狗等宠物动物"),
+        "文档" to listOf("一份纸质文档", "文件和票据特写"),
+        "截图" to listOf("手机或电脑屏幕截图", "应用界面截图"),
+        "交通" to listOf("汽车和交通工具", "一辆汽车"),
+        "植物" to listOf("绿色的植物和花朵", "树木花草"),
+        "夜景" to listOf("夜晚的城市夜景", "夜空和灯光"),
     )
     val labels: List<String> get() = prompts.map { it.first }
 }
