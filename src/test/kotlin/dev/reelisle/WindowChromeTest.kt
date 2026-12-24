@@ -99,3 +99,55 @@ class TrayMenuFontTest {
         )
     }
 }
+
+/** Initial window bounds clamped into the work area (no taskbar occlusion). */
+class InitialWindowBoundsTest {
+
+    // 1920x1080 @125%: user space 1536x864, ~48px taskbar => work height 816.
+    private val work125 = Rectangle(0, 0, 1536, 816)
+    // 1920x1080 @150%: user space 1280x720, work height 672.
+    private val work150 = Rectangle(0, 0, 1280, 672)
+
+    @org.junit.jupiter.api.Test
+    fun `first launch default 1440x900 clamps and centres at 125 percent`() {
+        org.junit.jupiter.api.Assertions.assertEquals(
+            Rectangle(48, 0, 1440, 816), clampWindowBounds(null, work125),
+        )
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `first launch default clamps to work area at 150 percent`() {
+        org.junit.jupiter.api.Assertions.assertEquals(
+            Rectangle(0, 0, 1280, 672), clampWindowBounds(null, work150),
+        )
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `saved bounds partly under taskbar are pulled fully inside`() {
+        // Bottom edge 100+900=1000 > work height 816.
+        org.junit.jupiter.api.Assertions.assertEquals(
+            Rectangle(96, 0, 1440, 816),
+            clampWindowBounds(Rectangle(100, 100, 1440, 900), work125),
+        )
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `saved size larger than work area shrinks to fit`() {
+        org.junit.jupiter.api.Assertions.assertEquals(
+            Rectangle(0, 0, 1280, 672),
+            clampWindowBounds(Rectangle(200, 100, 2000, 1200), work150),
+        )
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `normal saved bounds unchanged and offset work area centres`() {
+        org.junit.jupiter.api.Assertions.assertEquals(
+            Rectangle(100, 50, 1200, 700),
+            clampWindowBounds(Rectangle(100, 50, 1200, 700), work125),
+        )
+        org.junit.jupiter.api.Assertions.assertEquals(
+            Rectangle(1984 + 528, 90, 1440, 900),
+            clampWindowBounds(null, Rectangle(1984, 0, 2496, 1080)),
+        )
+    }
+}

@@ -119,12 +119,22 @@ fun main(args: Array<String>) {
     }
     application {
         // Restore last window bounds, clamped into the current screen
-        // work area so a smaller display never strands the window.
+        // work area (screen minus taskbar) so the window bottom is
+        // never hidden behind the Windows taskbar: the 1440x900
+        // default alone overflows a 1080p display at 125%/150%
+        // scaling. No saved bounds => default size clamped into the
+        // primary work area and centred there.
         val savedBounds = remember { UiPrefs.windowBounds() }
+        val initialBounds = remember { initialWindowBounds(savedBounds) }
         val windowState = rememberWindowState(
-            width = (savedBounds?.get(2) ?: 1440).coerceIn(960, 3840).dp,
-            height = (savedBounds?.get(3) ?: 900).coerceIn(620, 2160).dp,
-            position = if (savedBounds != null) {
+            width = (initialBounds?.width
+                ?: (savedBounds?.get(2) ?: 1440).coerceIn(960, 3840)).dp,
+            height = (initialBounds?.height
+                ?: (savedBounds?.get(3) ?: 900).coerceIn(620, 2160)).dp,
+            position = if (initialBounds != null) {
+                WindowPosition(initialBounds.x.dp, initialBounds.y.dp)
+            } else if (savedBounds != null) {
+                // AWT unavailable (headless): fixed-range fallback only.
                 WindowPosition(
                     savedBounds[0].coerceIn(-200, 3840).dp,
                     savedBounds[1].coerceIn(0, 2160).dp,
@@ -450,6 +460,80 @@ internal fun pickScreenIndex(window: java.awt.Rectangle, screens: List<java.awt.
         }
     }
     return best
+}
+
+/**
+ * Pure clamp of the initial window rectangle into a screen work area.
+ *
+ * Units: saved bounds come from AWT `window.bounds` and are fed back
+ * as Compose dp; on Windows both are the same user-space pixels
+ * (Compose density = the AWT graphics configuration's transform
+ * scale), and `GraphicsConfiguration.bounds` minus
+ * `Toolkit.getScreenInsets` is in that same user space, so the clamp
+ * needs no scaling conversion at any display scale factor.
+ *
+ * [desired] null (first launch) => default size clamped into the
+ * work area and centred. Otherwise size is clamped into the work
+ * area and position pulled fully inside it. Minimum size yields to
+ * a work area smaller than the minimum (never overflow the taskbar).
+ */
+internal fun clampWindowBounds(
+    desired: java.awt.Rectangle?,
+    work: java.awt.Rectangle,
+    defaultWidth: Int = 1440,
+    defaultHeight: Int = 900,
+    minWidth: Int = 960,
+    minHeight: Int = 620,
+): java.awt.Rectangle {
+    val width = (desired?.width ?: defaultWidth)
+        .coerceAtLeast(minWidth).coerceAtMost(work.width)
+    val height = (desired?.height ?: defaultHeight)
+        .coerceAtLeast(minHeight).coerceAtMost(work.height)
+    val x = if (desired == null) {
+        work.x + (work.width - width) / 2
+    } else {
+        desired.x.coerceIn(work.x, work.x + work.width - width)
+    }
+    val y = if (desired == null) {
+        work.y + (work.height - height) / 2
+    } else {
+        desired.y.coerceIn(work.y, work.y + work.height - height)
+    }
+    return java.awt.Rectangle(x, y, width, height)
+}
+
+/**
+ * Initial window bounds clamped into a real work area, or null when
+ * AWT screen info is unavailable (headless) so the caller falls back
+ * to fixed ranges. Saved bounds clamp into the display they mostly
+ * sit on (primary when they intersect none, e.g. monitor unplugged);
+ * first launch centres on the primary display.
+ */
+private fun initialWindowBounds(savedBounds: IntArray?): java.awt.Rectangle? = try {
+    val env = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
+    val devices = env.screenDevices.toList()
+    if (devices.isEmpty()) {
+        null
+    } else {
+        val desired = savedBounds?.let {
+            java.awt.Rectangle(it[0], it[1], it[2], it[3])
+        }
+        val index = if (desired != null) {
+            pickScreenIndex(desired, devices.map { it.defaultConfiguration.bounds })
+        } else {
+            devices.indexOf(env.defaultScreenDevice)
+        }
+        val device = if (index >= 0) devices[index] else env.defaultScreenDevice
+        val config = device.defaultConfiguration
+        val insets = try {
+            java.awt.Toolkit.getDefaultToolkit().getScreenInsets(config)
+        } catch (e: Throwable) {
+            java.awt.Insets(0, 0, 0, 0)
+        }
+        clampWindowBounds(desired, workArea(config.bounds, insets))
+    }
+} catch (e: Throwable) {
+    null
 }
 
 /** Work area of the display the window is on (multi-monitor aware). */
